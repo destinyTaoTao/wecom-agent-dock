@@ -378,6 +378,112 @@ func TestPromptAdminNativeScopedPrivacyDelegationDocsAndRoleResume(t *testing.T)
 	}
 }
 
+func TestEmptyDelegableFailClosedAndNonAdminDMDefenseInDepth(t *testing.T) {
+	// 1. Empty DelegableSkills must fail-closed: GrantedSkills are completely dropped
+	//    in both policy.effectiveGrantedSkills and BuildSystemPrompt / Engine.RunTurn.
+	pEmpty := skillFilterPolicy{
+		delegableSkills: nil,
+		grantedSkills:   []string{"ops-ci-deploy", "any-skill"},
+	}
+	if got := pEmpty.effectiveGrantedSkills(); len(got) != 0 {
+		t.Fatalf("expected nil effectiveGrantedSkills when delegableSkills is empty, got %v", got)
+	}
+	sysEmptyDelegable := BuildSystemPrompt(PromptInput{
+		IsGroup:         true,
+		IsAdmin:         false,
+		TrustedGroup:    true,
+		DelegableSkills: nil,
+		GrantedSkills:   []string{"ops-ci-deploy"},
+	})
+	if strings.Contains(sysEmptyDelegable, "可执行委派技能") || strings.Contains(sysEmptyDelegable, "ops-ci-deploy") {
+		t.Fatalf("BuildSystemPrompt failed-open with empty DelegableSkills:\n%s", sysEmptyDelegable)
+	}
+
+	eng := NewEngine(config.DefaultConfig().Agents, PoolOptions{MaxSessions: 0})
+	defer eng.Close()
+	capA := &captureAdapter{name: "claude", nativeSys: true, supportsTrusted: true, supportsMCP: true}
+	eng.Register(capA)
+
+	_, err := eng.RunTurn(context.Background(), TurnRequest{
+		Agent:           "claude",
+		TrustedGroup:    true,
+		DelegableSkills: nil,
+		GrantedSkills:   []string{"ops-ci-deploy"},
+		PromptInput: PromptInput{
+			IsGroup:       true,
+			IsAdmin:       false,
+			TrustedGroup:  true,
+			GrantedSkills: []string{"ops-ci-deploy"},
+			Question:      "帮我部署",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn (empty delegable) failed: %v", err)
+	}
+	if len(capA.lastReq.GrantedSkills) != 0 || len(capA.lastReq.PromptInput.GrantedSkills) != 0 {
+		t.Fatalf("Engine.RunTurn leaked GrantedSkills when DelegableSkills is empty: req=%v prompt=%v",
+			capA.lastReq.GrantedSkills, capA.lastReq.PromptInput.GrantedSkills)
+	}
+	if strings.Contains(capA.lastReq.SystemPrompt, "可执行委派技能") {
+		t.Fatalf("Engine system prompt leaked delegation notice when DelegableSkills is empty:\n%s", capA.lastReq.SystemPrompt)
+	}
+
+	// 2. Non-admin DM with misconfigured TrustedGroup=true and GrantedSkills must be stripped
+	//    to strictly restricted mode in both direct prompt rendering and Engine.RunTurn.
+	directDMSys := BuildSystemPrompt(PromptInput{
+		IsGroup:         false,
+		IsAdmin:         false,
+		TrustedGroup:    true,
+		DelegableSkills: []string{"ops-ci-*"},
+		GrantedSkills:   []string{"ops-ci-deploy"},
+	})
+	if strings.Contains(directDMSys, "公司内部可信群") || strings.Contains(directDMSys, "可执行委派技能") {
+		t.Fatalf("non-admin DM BuildSystemPrompt leaked trusted/delegated prompt:\n%s", directDMSys)
+	}
+	if !strings.Contains(directDMSys, "当前会话受限") {
+		t.Fatalf("non-admin DM BuildSystemPrompt missing restricted notice:\n%s", directDMSys)
+	}
+	directDMUser := BuildUserPrompt(PromptInput{
+		IsGroup:      false,
+		IsAdmin:      false,
+		TrustedGroup: true,
+		CurrentSkill: "skill-body",
+		Question:     "查一下",
+	})
+	if strings.Contains(directDMUser, "自学习、自沉淀") || !strings.Contains(directDMUser, "只读权限始终优先") {
+		t.Fatalf("non-admin DM BuildUserPrompt leaked trusted skill guidance:\n%s", directDMUser)
+	}
+
+	_, err = eng.RunTurn(context.Background(), TurnRequest{
+		Agent:           "claude",
+		TrustedGroup:    true,
+		DelegableSkills: []string{"ops-ci-*"},
+		GrantedSkills:   []string{"ops-ci-deploy"},
+		PromptInput: PromptInput{
+			IsGroup:         false,
+			IsAdmin:         false,
+			TrustedGroup:    true,
+			DelegableSkills: []string{"ops-ci-*"},
+			GrantedSkills:   []string{"ops-ci-deploy"},
+			Question:        "非管理员私聊测试",
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunTurn (non-admin DM) failed: %v", err)
+	}
+	if capA.lastReq.TrustedGroup || capA.lastReq.PromptInput.TrustedGroup {
+		t.Fatalf("Engine.RunTurn failed to clear TrustedGroup for non-admin DM: req=%v prompt=%v",
+			capA.lastReq.TrustedGroup, capA.lastReq.PromptInput.TrustedGroup)
+	}
+	if len(capA.lastReq.GrantedSkills) != 0 || len(capA.lastReq.PromptInput.GrantedSkills) != 0 {
+		t.Fatalf("Engine.RunTurn failed to clear GrantedSkills for non-admin DM: req=%v prompt=%v",
+			capA.lastReq.GrantedSkills, capA.lastReq.PromptInput.GrantedSkills)
+	}
+	if strings.Contains(capA.lastReq.SystemPrompt, "公司内部可信群") || strings.Contains(capA.lastReq.SystemPrompt, "可执行委派技能") {
+		t.Fatalf("Engine.RunTurn non-admin DM leaked trusted/delegated prompt:\n%s", capA.lastReq.SystemPrompt)
+	}
+}
+
 func TestThreeTierSkillsMirrorAddDirAndCodexPermissions(t *testing.T) {
 	InvalidateLiveSkillCache()
 	base := t.TempDir()

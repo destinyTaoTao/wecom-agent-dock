@@ -283,7 +283,7 @@ func (p skillFilterPolicy) allowed(name string) bool {
 }
 
 func (p skillFilterPolicy) effectiveGrantedSkills() []string {
-	if len(p.grantedSkills) == 0 {
+	if len(p.grantedSkills) == 0 || len(p.delegableSkills) == 0 {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(p.grantedSkills))
@@ -299,7 +299,7 @@ func (p skillFilterPolicy) effectiveGrantedSkills() []string {
 		if config.MatchSkillPattern(name, p.privilegedSkills) {
 			continue
 		}
-		if len(p.delegableSkills) > 0 && !config.MatchSkillPattern(name, p.delegableSkills) {
+		if !config.MatchSkillPattern(name, p.delegableSkills) {
 			continue
 		}
 		low := strings.ToLower(name)

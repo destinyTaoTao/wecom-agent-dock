@@ -189,9 +189,10 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 
 	caps := adapter.Capabilities()
 	if req.scoped() {
-		if !caps.SupportsTrustedGroup {
+		if !caps.SupportsTrustedGroup || !req.trustedOperator() {
 			req.TrustedGroup = false
 			req.PromptInput.TrustedGroup = false
+			req.GrantedSkills = nil
 		}
 		if !caps.SupportsScopedMCP {
 			req.ReadOnlyMCP = nil
@@ -202,13 +203,13 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 		if len(req.DelegableSkills) == 0 && len(req.PromptInput.DelegableSkills) > 0 {
 			req.DelegableSkills = slices.Clone(req.PromptInput.DelegableSkills)
 		}
-		if len(req.GrantedSkills) == 0 && len(req.PromptInput.GrantedSkills) > 0 {
-			req.GrantedSkills = slices.Clone(req.PromptInput.GrantedSkills)
-		}
-		if !req.TrustedGroup {
-			req.GrantedSkills = nil
-		} else {
+		if req.trustedOperator() {
+			if len(req.GrantedSkills) == 0 && len(req.PromptInput.GrantedSkills) > 0 {
+				req.GrantedSkills = slices.Clone(req.PromptInput.GrantedSkills)
+			}
 			req.GrantedSkills = req.skillPolicy().effectiveGrantedSkills()
+		} else {
+			req.GrantedSkills = nil
 		}
 		req.PromptInput.PrivilegedSkills = req.PrivilegedSkills
 		req.PromptInput.DelegableSkills = req.DelegableSkills
