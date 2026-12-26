@@ -539,7 +539,7 @@ func TestSkillGrantsIsolationExpiryRevokeAndPersistence(t *testing.T) {
 		t.Fatalf("voice /grant not blocked: %q", tr.latest())
 	}
 	sendMsg(b, tr, "g1", "group", "admin1", "sg-q1", "/revoke ops-api-test", "quoted")
-	if !strings.Contains(tr.latest(), "不要使用语音或引用") {
+	if !strings.Contains(tr.latest(), "不要使用语音、引用或附件") {
 		t.Fatalf("quoted /revoke not blocked: %q", tr.latest())
 	}
 
@@ -1020,5 +1020,273 @@ func TestStructuredMultilineInitTemplateStatusHelpAndParallelSync(t *testing.T) 
 		if strings.Contains(memHelp, forbid) {
 			t.Fatalf("member /help leaked admin command %q:\n%s", forbid, memHelp)
 		}
+	}
+}
+
+func TestReloadDisablingTakeoverCancelsInFlightElevatedTurns(t *testing.T) {
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	cfgPath := filepath.Join(tmp, "config.yaml")
+
+	writeCfg := func(takeover bool) {
+		t.Helper()
+		body := fmt.Sprintf(`data_dir: %q
+project_root: %q
+admins: ["admin1"]
+admin_group_takeover: %v
+admin_takeover_max_minutes: 15
+default_agent: "codex"
+group_mode: "trusted"
+bots:
+  - name: "main"
+    bot_id: "b1"
+    bot_secret: "s1"
+    default_agent: "codex"
+concurrency:
+  max_global: 4
+  max_per_group: 3
+  max_warm_sessions: 4
+  warm_idle_minutes: 5
+`, filepath.ToSlash(dataDir), filepath.ToSlash(tmp), takeover)
+		if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeCfg(true)
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(tmp, "bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	eng := agent.NewEngine(cfg.Agents, agent.PoolOptions{MaxSessions: 4, IdleTTL: 5 * time.Minute})
+	defer eng.Close()
+
+	execStarted := make(chan struct{})
+	takeoverStarted := make(chan struct{})
+	normalStarted := make(chan struct{})
+	releaseNormal := make(chan struct{})
+	var execOnce, takeoverOnce, normalOnce sync.Once
+
+	// One-shot codex adapter proves cancellation reaches the scheduler/turnCtx even without a warm session!
+	codexAdp := &scenarioAdapter{
+		name: "codex",
+		fn: func(ctx context.Context, req agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+			switch req.PromptInput.Question {
+			case "long-oneshot-exec":
+				execOnce.Do(func() { close(execStarted) })
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "long-takeover-turn":
+				takeoverOnce.Do(func() { close(takeoverStarted) })
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case "unrelated-normal-turn":
+				normalOnce.Do(func() { close(normalStarted) })
+				select {
+				case <-releaseNormal:
+					return &agent.TurnResult{ThreadID: "t-norm", Answer: "normal-ok"}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			default:
+				return &agent.TurnResult{ThreadID: "t-def", Answer: "ok"}, nil
+			}
+		},
+	}
+	eng.Register(codexAdp)
+
+	b, err := New(cfg, st, workspace.NewManager(cfg.DataDir, cfg.AdminDisplayName), eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+	b.SetConfigPath(cfgPath)
+
+	tr := &mockTransport{}
+	sendMsg(b, tr, "g1", "group", "admin1", "rl-init1", "/init", "")
+	sendMsg(b, tr, "g2", "group", "admin1", "rl-init2", "/init", "")
+	sendMsg(b, tr, "g2", "group", "admin1", "rl-to2", "/takeover 10", "")
+
+	trExec := &mockTransport{}
+	trTakeover := &mockTransport{}
+	trNormal := &mockTransport{}
+	execDone := make(chan struct{})
+	takeoverDone := make(chan struct{})
+	normalDone := make(chan struct{})
+
+	go func() {
+		defer close(execDone)
+		sendMsg(b, trExec, "g1", "group", "admin1", "rl-exec", "/exec long-oneshot-exec", "")
+	}()
+	go func() {
+		defer close(takeoverDone)
+		sendMsg(b, trTakeover, "g2", "group", "admin1", "rl-takeover", "long-takeover-turn", "")
+	}()
+	go func() {
+		defer close(normalDone)
+		sendMsg(b, trNormal, "g1", "group", "alice", "rl-normal", "unrelated-normal-turn", "")
+	}()
+
+	for name, ch := range map[string]chan struct{}{"exec": execStarted, "takeover": takeoverStarted, "normal": normalStarted} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s turn did not start", name)
+		}
+	}
+
+	// Disabling admin_group_takeover via /reload must immediately cancel BOTH in-flight elevated turns
+	// while leaving alice's unrelated normal turn running!
+	writeCfg(false)
+	if _, err := b.ReloadConfig(); err != nil {
+		t.Fatalf("ReloadConfig failed: %v", err)
+	}
+
+	for name, ch := range map[string]chan struct{}{"exec": execDone, "takeover": takeoverDone} {
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("in-flight %s turn was NOT cancelled promptly by ReloadConfig(admin_group_takeover=false)", name)
+		}
+	}
+	select {
+	case <-normalDone:
+		t.Fatal("unrelated normal turn should NOT have been cancelled by disabling admin_group_takeover")
+	default:
+	}
+
+	close(releaseNormal)
+	select {
+	case <-normalDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("unrelated normal turn did not complete")
+	}
+	if !strings.Contains(trNormal.latest(), "normal-ok") {
+		t.Fatalf("unrelated normal turn failed: %q", trNormal.latest())
+	}
+	if strings.Contains(trExec.latest(), "ok") || strings.Contains(trTakeover.latest(), "ok") {
+		t.Fatalf("cancelled elevated turns should not report success: exec=%q takeover=%q", trExec.latest(), trTakeover.latest())
+	}
+}
+
+func TestOneShotExecEvictsWarmProcessImmediatelyAndTakeoverRetainsUntilOff(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.DataDir = tmp
+	cfg.ProjectRoot = tmp
+	cfg.Admins = []string{"admin1"}
+	cfg.AdminGroupTakeover = true
+	cfg.GroupMode = "trusted"
+	cfg.DefaultAgent = "claude"
+	cfg.Bots = []config.BotConfig{{Name: "main", BotID: "b1", BotSecret: "s1", DefaultAgent: "claude"}}
+	cfg.Concurrency.RateLimitPerMin = 100
+	cfg.ApplyDefaults()
+
+	st, err := store.Open(filepath.Join(tmp, "bot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	eng := agent.NewEngine(cfg.Agents, agent.PoolOptions{MaxSessions: 4, IdleTTL: 5 * time.Minute})
+	defer eng.Close()
+	adp := &warmTestAdapter{name: "claude"}
+	eng.Register(adp)
+
+	b, err := New(cfg, st, workspace.NewManager(tmp, "负责人"), eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Stop()
+
+	tr := &mockTransport{}
+	sendMsg(b, tr, "g1", "group", "admin1", "oz-init", "/init", "")
+
+	// 1. One-shot /exec without active /takeover must close and evict its :exec warm session on exit (zero residual).
+	sendMsg(b, tr, "g1", "group", "admin1", "oz-exec", "/exec 一次性高权检查", "")
+	sExec := adp.latestSession("g1:admin1:claude:exec")
+	if sExec == nil {
+		t.Fatal("expected :exec session to have been opened")
+	}
+	if !sExec.closed.Load() {
+		t.Fatal("one-shot /exec left privileged :exec warm process alive in pool after completion")
+	}
+	if ps := eng.PoolStats(); ps.Current != 0 {
+		t.Fatalf("expected 0 residual warm sessions after one-shot /exec, got %+v", ps)
+	}
+
+	// 2. Active /takeover window DOES reuse :exec warm session across turns, then evicts on /takeover off.
+	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-on", "/takeover 5", "")
+	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-1", "接管第一轮", "")
+	sTakeover := adp.latestSession("g1:admin1:claude:exec")
+	if sTakeover == nil || sTakeover.closed.Load() {
+		t.Fatal("expected :exec warm session to stay alive during active /takeover")
+	}
+	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-2", "接管第二轮", "")
+	if eng.PoolStats().Hits != 1 || sTakeover.closed.Load() {
+		t.Fatalf("expected warm hit during active /takeover, hits=%d closed=%v", eng.PoolStats().Hits, sTakeover.closed.Load())
+	}
+	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-off", "/takeover off", "")
+	if !sTakeover.closed.Load() || eng.PoolStats().Current != 0 {
+		t.Fatalf("/takeover off did not evict :exec warm session: closed=%v stats=%+v", sTakeover.closed.Load(), eng.PoolStats())
+	}
+}
+
+func TestMediaAttachmentsWithTakeoverGrantRevokeRejectedAtZeroTokenLayer(t *testing.T) {
+	homeDir := t.TempDir()
+	setTestHomeDir(t, homeDir)
+	createFakeLocalSkill(t, homeDir, "ops-api-test")
+
+	b, adp, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+		c.AdminGroupTakeover = true
+		c.DelegableSkills = []string{"ops-*"}
+	})
+	sendMsg(b, tr, "g1", "group", "admin1", "ma-init", "/init", "")
+
+	img := []wecom.MediaAttachment{{Kind: "image", FileName: "screen.png", Data: []byte("fake-png")}}
+	for i, tc := range []struct {
+		user string
+		text string
+		want string
+	}{
+		{"admin1", "/takeover 10", "附件"},
+		{"admin1", "/接管 5", "附件"},
+		{"admin1", "/grant ops-api-test 30m", "附件"},
+		{"admin1", "/授权技能 ops-api-test 30m", "附件"},
+		{"admin1", "/revoke ops-api-test", "附件"},
+		{"admin1", "/撤销技能 ops-api-test", "附件"},
+		{"alice", "/takeover 10", "仅管理员"},
+		{"alice", "/grant ops-api-test 30m", "仅管理员"},
+		{"alice", "/revoke ops-api-test", "仅管理员"},
+	} {
+		b.HandleMessage(context.Background(), tr, &wecom.IncomingMessage{
+			BotName:  "main",
+			ChatID:   "g1",
+			ChatType: "group",
+			UserID:   tc.user,
+			MsgID:    fmt.Sprintf("ma-%d", i),
+			Text:     tc.text,
+			Images:   img,
+			ReplyCtx: wecom.ReplyContext{ReqID: fmt.Sprintf("req-ma-%d", i), ChatID: "g1", ChatType: "group", UserID: tc.user},
+		})
+		if !strings.Contains(tr.latest(), tc.want) {
+			t.Fatalf("case (%s, %q) expected %q, got %q", tc.user, tc.text, tc.want, tr.latest())
+		}
+	}
+
+	if calls := adp.snapshotCalls(); len(calls) != 0 {
+		t.Fatalf("media-attached admin commands bypassed zero-token command interceptor and invoked LLM: %d calls", len(calls))
+	}
+	if b.isTakeoverActive("g1", "admin1") {
+		t.Fatal("media-attached /takeover unexpectedly activated takeover")
+	}
+	if got := b.effectiveChatGrants(b.config(), "g1"); len(got) != 0 {
+		t.Fatalf("media-attached /grant unexpectedly created grants: %+v", got)
 	}
 }

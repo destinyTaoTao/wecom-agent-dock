@@ -263,9 +263,14 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return summary
 	}
 
-	// Reject state-changing commands coming from voice transcription or quotes (except /pin which reads quoted answer).
-	if isStateChangingCommand(cmd) && (msg.FromVoice || (msg.HasQuote && cmd.name != "/pin")) {
-		return "⚠️ 为避免误操作，管理指令请直接发送文字，不要使用语音或引用消息（`/pin` 除外）。"
+	if isAdminOnlyCommand(cmd.name) && !isAdmin {
+		return "🔒 该指令仅管理员可用。"
+	}
+
+	// Reject state-changing commands coming from voice transcription, quotes (except /pin),
+	// or media attachments (except /doc and /pin).
+	if isStateChangingCommand(cmd) && (msg.FromVoice || (msg.HasQuote && cmd.name != "/pin") || (msg.HasMedia() && cmd.name != "/doc" && cmd.name != "/pin")) {
+		return "⚠️ 为避免误操作，管理指令请直接发送文字，不要使用语音、引用或附件消息（`/pin` 与 `/doc` 除外）。"
 	}
 
 	// Commands that do not mutate per-room group config transactions must never
@@ -315,10 +320,6 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		room.mu.Lock()
 		defer room.mu.Unlock()
 		return b.handleResetCommand(msg, cmd.arg, isAdmin)
-	}
-
-	if isAdminOnlyCommand(cmd.name) && !isAdmin {
-		return "🔒 该指令仅管理员可用。"
 	}
 
 	// Read-only or Git-network commands manage room.mu only around short DB/state

@@ -655,7 +655,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		adminElevated = true
 		elevatedMode = "exec"
 		msg.Text = instr
-	} else if ok && (!msg.HasMedia() || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth") {
+	} else if ok && (!msg.HasMedia() || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth" || cmd.name == "/takeover" || cmd.name == "/grant" || cmd.name == "/revoke") {
 		if !isGroup && !b.allowDM(msg.UserID, isAdmin) && cmd.name != "/pair" && cmd.name != "/whoami" && cmd.name != "/help" {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。")
 			return
@@ -797,6 +797,11 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	capturedEpoch := g.Epoch
 	var admitted bool
 	var batch *pendingMedia
+
+	if adminElevated {
+		releaseElevated := b.beginElevatedTurn(msg.ChatID, msg.UserID)
+		defer releaseElevated()
+	}
 
 	cfg := b.config()
 	queueTimeout := time.Duration(cfg.Concurrency.TurnTimeoutSeconds) * time.Second

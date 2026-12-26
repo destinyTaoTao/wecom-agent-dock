@@ -211,6 +211,7 @@ func (b *Bot) bindMember(msg *wecom.IncomingMessage, arg string, admin bool) str
 	if err := b.store.SetKV(memberKey(args[0]), role); err != nil {
 		return "成员角色保存失败。"
 	}
+	b.evictExecUserAllChats(args[0])
 	b.sched.CancelUserAllChats(args[0])
 	if b.engine != nil {
 		b.engine.EvictUserAllChats(args[0])

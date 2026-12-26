@@ -56,6 +56,15 @@ func (b *Bot) executeTurn(
 	if adminElevated {
 		sessionAgent = effAgent + ":exec"
 		audit.Agent = sessionAgent
+		// One-shot /exec must leave zero privileged warm process behind after completion
+		// unless an explicit /takeover window is currently active for this admin.
+		if elevatedMode == "exec" {
+			defer func() {
+				if !b.isTakeoverActive(msg.ChatID, msg.UserID) {
+					b.evictExecSessions(msg.ChatID, msg.UserID)
+				}
+			}()
+		}
 	}
 	// Limit invalidation to changes in the actual access policy. A model-only
 	// reload must not discard an answer that has already been computed.
