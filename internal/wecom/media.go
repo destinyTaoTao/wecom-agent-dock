@@ -29,6 +29,7 @@ var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 type mediaDownloadOptions struct {
 	transport http.RoundTripper
 	lookupIP  func(ctx context.Context, host string) ([]net.IPAddr, error)
+	proxyFunc func(*http.Request) (*url.URL, error)
 	allowHTTP bool
 	timeout   time.Duration
 	skipProxy bool
@@ -212,6 +213,10 @@ func downloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string, o
 	if lookup == nil {
 		lookup = net.DefaultResolver.LookupIPAddr
 	}
+	resolveProxy := opts.proxyFunc
+	if resolveProxy == nil && !opts.skipProxy {
+		resolveProxy = http.ProxyFromEnvironment
+	}
 
 	var redirectedFromPublic atomic.Bool
 	transport := opts.transport
@@ -225,29 +230,24 @@ func downloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string, o
 
 		var proxyMu sync.RWMutex
 		proxyAddrs := make(map[string]struct{})
-		if opts.skipProxy {
+		if resolveProxy == nil {
 			tr.Proxy = nil
 		} else {
 			tr.Proxy = func(r *http.Request) (*url.URL, error) {
-				p, err := http.ProxyFromEnvironment(r)
-				if err == nil && p != nil && p.Host != "" {
-					proxyMu.Lock()
-					proxyAddrs[p.Host] = struct{}{}
-					if _, _, splitErr := net.SplitHostPort(p.Host); splitErr != nil {
-						if strings.EqualFold(p.Scheme, "https") {
-							proxyAddrs[net.JoinHostPort(p.Host, "443")] = struct{}{}
-						} else {
-							proxyAddrs[net.JoinHostPort(p.Host, "80")] = struct{}{}
-						}
+				p, err := resolveProxy(r)
+				if err == nil && p != nil {
+					if key := canonicalProxyAddr(p); key != "" {
+						proxyMu.Lock()
+						proxyAddrs[key] = struct{}{}
+						proxyMu.Unlock()
 					}
-					proxyMu.Unlock()
 				}
 				return p, err
 			}
 		}
 		isProxyAddr := func(addr string) bool {
 			proxyMu.RLock()
-			_, ok := proxyAddrs[addr]
+			_, ok := proxyAddrs[normalizeDialAddr(addr)]
 			proxyMu.RUnlock()
 			return ok
 		}
@@ -326,8 +326,8 @@ func downloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string, o
 			targetHost := req.URL.Hostname()
 			if anyPublic || (isLoopbackHost(parsedURL.Hostname()) && !isLoopbackHost(targetHost)) {
 				viaProxy := false
-				if opts.transport == nil && !opts.skipProxy {
-					if p, err := http.ProxyFromEnvironment(req); err == nil && p != nil {
+				if opts.transport == nil && resolveProxy != nil {
+					if p, err := resolveProxy(req); err == nil && p != nil {
 						viaProxy = true
 					}
 				}
@@ -405,6 +405,43 @@ func validateMediaURL(rawURL string, allowAnyHTTP bool) (*url.URL, error) {
 		}
 	}
 	return u, nil
+}
+
+func canonicalProxyAddr(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.String()
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func normalizeDialAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return strings.ToLower(strings.TrimSpace(addr))
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.String()
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func isLocalhostName(host string) bool {

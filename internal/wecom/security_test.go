@@ -2,11 +2,13 @@ package wecom
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -232,6 +234,81 @@ func TestDownloadMediaBlocksHTTPSDowngradeAndSSRFRedirects(t *testing.T) {
 	})
 	if err != nil || string(data) != "public payload" || name != "final.txt" {
 		t.Fatalf("expected public HTTPS redirect to succeed: data=%q name=%q err=%v", data, name, err)
+	}
+}
+
+func TestDownloadMediaProxyAddrNormalization(t *testing.T) {
+	cases := []struct {
+		name     string
+		proxyURL string
+		dialAddr string
+		want     string
+	}{
+		{"uppercase_domain_with_port", "http://PROXY.CORP:8080", "proxy.corp:8080", "proxy.corp:8080"},
+		{"uppercase_domain_http_default", "http://PROXY.CORP", "proxy.corp:80", "proxy.corp:80"},
+		{"uppercase_domain_https_default", "https://PROXY.CORP", "proxy.corp:443", "proxy.corp:443"},
+		{"uppercase_domain_socks5_default", "socks5://PROXY.CORP", "proxy.corp:1080", "proxy.corp:1080"},
+		{"uppercase_domain_socks5h_default", "socks5h://PROXY.CORP", "proxy.corp:1080", "proxy.corp:1080"},
+		{"portless_ipv6_http", "http://[::1]", "[::1]:80", "[::1]:80"},
+		{"portless_ipv6_https", "https://[::1]", "[::1]:443", "[::1]:443"},
+		{"portless_ipv6_socks5", "socks5://[::1]", "[::1]:1080", "[::1]:1080"},
+		{"portless_ipv6_socks5h", "socks5h://[::1]", "[::1]:1080", "[::1]:1080"},
+		{"ipv6_with_port", "http://[::1]:7890", "[::1]:7890", "[::1]:7890"},
+		{"ipv6_uppercase_hex_portless", "http://[2001:DB8::1]", "[2001:db8::1]:80", "[2001:db8::1]:80"},
+		{"ipv6_expanded_loopback", "http://[0:0:0:0:0:0:0:1]:8080", "[::1]:8080", "[::1]:8080"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := url.Parse(tc.proxyURL)
+			if err != nil {
+				t.Fatalf("parse %q: %v", tc.proxyURL, err)
+			}
+			got := canonicalProxyAddr(u)
+			if got != tc.want {
+				t.Fatalf("canonicalProxyAddr(%q) = %q, want %q", tc.proxyURL, got, tc.want)
+			}
+			if norm := normalizeDialAddr(tc.dialAddr); norm != got {
+				t.Fatalf("normalizeDialAddr(%q) = %q != canonicalProxyAddr %q", tc.dialAddr, norm, got)
+			}
+		})
+	}
+
+	// End-to-end check: uppercase proxy host ("LOCALHOST:<port>") must still match
+	// net/http's lowercased DialContext address after a public redirect (even when
+	// the proxy closes the first connection so DialContext runs again on hop 2).
+	var hits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		if hits.Add(1) == 1 {
+			http.Redirect(w, r, "http://cdn2.example.invalid/final.txt", http.StatusFound)
+			return
+		}
+		w.Header().Set("Content-Disposition", `attachment; filename="via-proxy.txt"`)
+		_, _ = w.Write([]byte("proxied payload"))
+	}))
+	defer proxySrv.Close()
+
+	parsedProxy, err := url.Parse(proxySrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperProxy := &url.URL{
+		Scheme: "http",
+		Host:   "LOCALHOST:" + parsedProxy.Port(),
+	}
+
+	data, name, _, err := downloadMedia(context.Background(), "http://cdn1.example.invalid/start", "", "fallback.bin", mediaDownloadOptions{
+		allowHTTP: true,
+		proxyFunc: func(*http.Request) (*url.URL, error) { return upperProxy, nil },
+		lookupIP: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+			return nil, errors.New("offline dns behind corporate proxy")
+		},
+	})
+	if err != nil {
+		t.Fatalf("redirected download via uppercase proxy failed: %v", err)
+	}
+	if string(data) != "proxied payload" || name != "via-proxy.txt" || hits.Load() != 2 {
+		t.Fatalf("unexpected proxied download result: data=%q name=%q hits=%d", data, name, hits.Load())
 	}
 }
 
