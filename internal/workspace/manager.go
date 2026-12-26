@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,11 +23,53 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
+const (
+	defaultInspectCacheTTL = 15 * time.Second
+	maxContextDocNames     = 20
+	maxInspectCacheEntries = 256
+	maxShortCommitEntries  = 512
+)
+
+type worktreeInspectKey struct {
+	repo             string
+	dir              string
+	branch           string
+	headSHA          string
+	indexExists      bool
+	indexMtime       int64
+	indexSize        int64
+	worktreeDirMtime int64
+}
+
+type worktreeInspectCacheEntry struct {
+	key        worktreeInspectKey
+	commit     string
+	verifiedAt time.Time
+}
+
+type worktreeMeta struct {
+	gitDir           string
+	wtCommonDir      string
+	repoCommonDir    string
+	headSHA          string
+	indexExists      bool
+	indexMtime       int64
+	indexSize        int64
+	worktreeDirMtime int64
+}
+
 type Manager struct {
 	dataDir          string
 	adminDisplayName string
 	mu               sync.Mutex
 	syncLocks        map[string]*sync.Mutex
+
+	cacheMu         sync.Mutex
+	inspectCacheTTL time.Duration
+	inspectCache    map[string]worktreeInspectCacheEntry
+	shortCommits    map[string]string
+	nowFunc         func() time.Time
+	gitRun          func(ctx context.Context, dir string, args ...string) (string, error)
 }
 
 type SyncResult struct {
@@ -42,6 +85,30 @@ type StagedMedia struct {
 	FilePaths  []string
 }
 
+// ContextBundle holds a single-pass snapshot of a group's CONTEXT.md, FAQ.md,
+// archived docs/ filenames, and unified ContextHash.
+type ContextBundle struct {
+	ContextMD string
+	FAQMD     string
+	DocNames  []string
+	Hash      string
+}
+
+// ProjectSummary identifies a repository alias and optional branch bound to a group.
+type ProjectSummary struct {
+	Alias  string
+	Branch string
+}
+
+// ContextTemplateSpec defines structured inputs for rendering a group's CONTEXT.md.
+type ContextTemplateSpec struct {
+	Projects   []ProjectSummary
+	Iteration  string
+	EnvNote    string
+	Background string
+	Role       string
+}
+
 func NewManager(dataDir, adminDisplayName string) *Manager {
 	adminDisplayName = strings.TrimSpace(adminDisplayName)
 	if adminDisplayName == "" {
@@ -51,7 +118,33 @@ func NewManager(dataDir, adminDisplayName string) *Manager {
 		dataDir:          dataDir,
 		adminDisplayName: adminDisplayName,
 		syncLocks:        make(map[string]*sync.Mutex),
+		inspectCacheTTL:  defaultInspectCacheTTL,
+		inspectCache:     make(map[string]worktreeInspectCacheEntry),
+		shortCommits:     make(map[string]string),
+		nowFunc:          time.Now,
 	}
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
+}
+
+func (m *Manager) execGit(ctx context.Context, dir string, args ...string) (string, error) {
+	if m.gitRun != nil {
+		return m.gitRun(ctx, dir, args...)
+	}
+	return runGit(ctx, dir, args...)
+}
+
+func (m *Manager) isGitRepo(ctx context.Context, dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	_, err := m.execGit(ctx, dir, "rev-parse", "--git-dir")
+	return err == nil
 }
 
 // SetAdminDisplayName updates the escalation display name used in new CONTEXT.md templates.
@@ -142,28 +235,102 @@ func (m *Manager) EnsureGroupLayout(chatID string) (string, error) {
 
 // DefaultContextTemplate generates a concise, high-signal CONTEXT.md with escalation ticket rules.
 func (m *Manager) DefaultContextTemplate(project, branch, envNote string) string {
+	var spec ContextTemplateSpec
+	if p := strings.TrimSpace(project); p != "" {
+		spec.Projects = []ProjectSummary{{Alias: p, Branch: strings.TrimSpace(branch)}}
+	}
+	spec.EnvNote = strings.TrimSpace(envNote)
+	return m.RenderContextTemplate(spec)
+}
+
+// RenderContextTemplate renders a clear, concise, structured CONTEXT.md template.
+func (m *Manager) RenderContextTemplate(spec ContextTemplateSpec) string {
 	var b strings.Builder
 	b.WriteString("# 群背景\n")
-	if project != "" {
-		b.WriteString("- 项目：" + project)
-		if branch != "" {
-			b.WriteString(" | 绑定分支：" + branch)
-		}
-		b.WriteString("\n")
+	if projLine := formatProjectSummaries(spec.Projects); projLine != "" {
+		b.WriteString("- 绑定项目：" + projLine + "\n")
 	}
-	if envNote != "" {
-		b.WriteString("- 环境与迭代说明：" + envNote + "\n")
+	if iter := formatInlineText(spec.Iteration); iter != "" {
+		b.WriteString("- 当前迭代：" + iter + "\n")
 	}
-	b.WriteString("- 接口/需求文档目录：`docs/` | 历史高频结论：`FAQ.md`\n\n")
-	b.WriteString("# 排查规则\n")
-	b.WriteString("1. 优先参考本文件、`FAQ.md`、`docs/`，结合接口定义和只读日志/数据库/配置工具按类或接口精准定位，避免无目的全仓扫描。\n")
-	b.WriteString("2. 区分已验证的事实、代码逻辑与未验证项；给出关键文件:行号、表名、配置键或 TraceId 作为证据。\n")
-	b.WriteString(fmt.Sprintf("3. 若排查确认属于【后端真实 Bug 需改代码】、【需求逻辑歧义】或【缺少环境权限】，不要猜测，按以下格式输出升级单并提醒 @%s 介入：\n", m.AdminDisplayName()))
+	if env := formatInlineText(spec.EnvNote); env != "" {
+		b.WriteString("- 环境说明：" + env + "\n")
+	}
+	if role := formatRoleLabel(spec.Role); role != "" {
+		b.WriteString("- 默认视角：" + role + "\n")
+	}
+	b.WriteString("- 群内资料：需求/接口文档见 `docs/`，历史高频结论见 `FAQ.md`\n")
+
+	if bg := normalizeMultilineText(spec.Background); bg != "" {
+		b.WriteString("\n# 业务与联调说明\n")
+		b.WriteString(bg + "\n")
+	}
+
+	b.WriteString("\n# 排查规则\n")
+	b.WriteString("1. 优先参考本文件、`FAQ.md` 与 `docs/`，结合接口定义和只读日志/数据库/配置工具按类或接口精准定位，避免无目的全仓扫描。\n")
+	b.WriteString("2. 结论优先，明确区分【已验证事实】、【代码推理】与【待确认项】，给出关键 `文件:行号`、表名、配置键或 `TraceId` 作为证据。\n")
+	b.WriteString(fmt.Sprintf("3. 若排查确认属于【代码缺陷需修复】、【需求逻辑歧义】或【缺少环境权限】，不要猜测，按以下格式输出升级单并提醒 @%s 介入：\n", m.AdminDisplayName()))
 	b.WriteString("   - 现象与触发条件：\n")
-	b.WriteString("   - 已查证位置（文件:行号 / TraceId）：\n")
+	b.WriteString("   - 已查证证据（文件:行号 / TraceId / SQL）：\n")
 	b.WriteString("   - 根因判断：\n")
-	b.WriteString("   - 建议修改点或需确认事项：\n")
+	b.WriteString("   - 建议修改点或待确认事项：\n")
 	return b.String()
+}
+
+func formatProjectSummaries(projects []ProjectSummary) string {
+	parts := make([]string, 0, len(projects))
+	for _, p := range projects {
+		alias := strings.TrimSpace(p.Alias)
+		branch := strings.TrimSpace(p.Branch)
+		switch {
+		case alias != "" && branch != "":
+			parts = append(parts, fmt.Sprintf("`%s` @ `%s`", alias, branch))
+		case alias != "":
+			parts = append(parts, fmt.Sprintf("`%s`", alias))
+		case branch != "":
+			parts = append(parts, fmt.Sprintf("`%s`", branch))
+		}
+	}
+	return strings.Join(parts, "、")
+}
+
+func formatRoleLabel(role string) string {
+	trimmed := strings.TrimSpace(role)
+	switch strings.ToLower(trimmed) {
+	case "", "auto":
+		return ""
+	case "dev":
+		return "研发（dev）"
+	case "qa":
+		return "测试（qa）"
+	case "pm":
+		return "产品（pm）"
+	default:
+		return singleLine(trimmed)
+	}
+}
+
+func normalizeMultilineText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.TrimSpace(s)
+}
+
+func formatInlineText(s string) string {
+	s = normalizeMultilineText(s)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "\n") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) != "" {
+			lines[i] = "  " + lines[i]
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m *Manager) ReadContext(chatID string) string {
@@ -243,16 +410,55 @@ func (m *Manager) ClearFAQ(chatID string) (string, error) {
 	return m.ContextHash(chatID), nil
 }
 
-func (m *Manager) ContextHash(chatID string) string {
+// ReadContextBundle reads CONTEXT.md, FAQ.md, and docs/ metadata in a single pass
+// and computes the unified ContextHash. DocNames contains up to 20 regular, non-hidden
+// archived filenames sorted by newest modification time first (tie-broken by name).
+func (m *Manager) ReadContextBundle(chatID string) ContextBundle {
 	h := sha256.New()
+	var bundle ContextBundle
 	if b, err := os.ReadFile(m.ContextFile(chatID)); err == nil {
 		h.Write(b)
+		bundle.ContextMD = strings.TrimSpace(string(b))
 	}
 	h.Write([]byte{0})
 	if b, err := os.ReadFile(m.FAQFile(chatID)); err == nil {
 		h.Write(b)
+		bundle.FAQMD = strings.TrimSpace(string(b))
 	}
-	return hex.EncodeToString(h.Sum(nil))[:16]
+	h.Write([]byte{0})
+	if docs, err := m.scanDocs(chatID); err == nil && len(docs) > 0 {
+		// Feed all regular docs in deterministic filename order so adding, modifying,
+		// or deleting any archived file reliably changes the hash.
+		byName := make([]DocInfo, len(docs))
+		copy(byName, docs)
+		sort.Slice(byName, func(i, j int) bool {
+			return byName[i].Name < byName[j].Name
+		})
+		for _, d := range byName {
+			fmt.Fprintf(h, "%s\x00%d\x00%d\n", d.Name, d.Size, d.ModTime.UnixNano())
+		}
+
+		sort.Slice(docs, func(i, j int) bool {
+			if !docs[i].ModTime.Equal(docs[j].ModTime) {
+				return docs[i].ModTime.After(docs[j].ModTime)
+			}
+			return docs[i].Name < docs[j].Name
+		})
+		limit := len(docs)
+		if limit > maxContextDocNames {
+			limit = maxContextDocNames
+		}
+		bundle.DocNames = make([]string, limit)
+		for i := 0; i < limit; i++ {
+			bundle.DocNames[i] = docs[i].Name
+		}
+	}
+	bundle.Hash = hex.EncodeToString(h.Sum(nil))[:16]
+	return bundle
+}
+
+func (m *Manager) ContextHash(chatID string) string {
+	return m.ReadContextBundle(chatID).Hash
 }
 
 // IsGitRepo checks whether dir is inside a valid git repository.
@@ -293,50 +499,367 @@ func (m *Manager) EnsureWorktree(ctx context.Context, chatID, repo, branch strin
 	return dir, res, err
 }
 
+func normalizeCachePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+// InvalidateWorktreeCache clears any cached read-only validation entry for dir.
+func (m *Manager) InvalidateWorktreeCache(dir string) {
+	normDir := normalizeCachePath(dir)
+	if normDir == "" {
+		return
+	}
+	m.cacheMu.Lock()
+	delete(m.inspectCache, normDir)
+	m.cacheMu.Unlock()
+}
+
+func makeInspectKey(repo, dir, branch string, meta worktreeMeta) worktreeInspectKey {
+	return worktreeInspectKey{
+		repo:             normalizeCachePath(repo),
+		dir:              normalizeCachePath(dir),
+		branch:           branch,
+		headSHA:          meta.headSHA,
+		indexExists:      meta.indexExists,
+		indexMtime:       meta.indexMtime,
+		indexSize:        meta.indexSize,
+		worktreeDirMtime: meta.worktreeDirMtime,
+	}
+}
+
+func (m *Manager) lookupWorktreeCache(normDir string, key worktreeInspectKey) (string, bool) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.inspectCacheTTL <= 0 || m.inspectCache == nil {
+		return "", false
+	}
+	entry, ok := m.inspectCache[normDir]
+	if !ok || entry.key != key {
+		return "", false
+	}
+	if m.now().Sub(entry.verifiedAt) >= m.inspectCacheTTL {
+		delete(m.inspectCache, normDir)
+		return "", false
+	}
+	return entry.commit, true
+}
+
+func (m *Manager) storeWorktreeCache(repo, dir, branch string, meta worktreeMeta, commit string) {
+	if commit == "" {
+		return
+	}
+	key := makeInspectKey(repo, dir, branch, meta)
+	if key.dir == "" {
+		return
+	}
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.inspectCacheTTL <= 0 {
+		return
+	}
+	if m.inspectCache == nil {
+		m.inspectCache = make(map[string]worktreeInspectCacheEntry)
+	}
+	if len(m.inspectCache) >= maxInspectCacheEntries {
+		if _, exists := m.inspectCache[key.dir]; !exists {
+			clear(m.inspectCache)
+		}
+	}
+	m.inspectCache[key.dir] = worktreeInspectCacheEntry{
+		key:        key,
+		commit:     commit,
+		verifiedAt: m.now(),
+	}
+}
+
+func shortCommitKey(repoCommonDir, headSHA string) string {
+	return normalizeCachePath(repoCommonDir) + "\x00" + strings.ToLower(headSHA)
+}
+
+func (m *Manager) lookupShortCommit(repoCommonDir, headSHA string) (string, bool) {
+	k := shortCommitKey(repoCommonDir, headSHA)
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.shortCommits == nil {
+		return "", false
+	}
+	v, ok := m.shortCommits[k]
+	return v, ok
+}
+
+func (m *Manager) storeShortCommit(repoCommonDir, headSHA, shortCommit string) {
+	if repoCommonDir == "" || headSHA == "" || shortCommit == "" {
+		return
+	}
+	k := shortCommitKey(repoCommonDir, headSHA)
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	if m.shortCommits == nil {
+		m.shortCommits = make(map[string]string)
+	}
+	if len(m.shortCommits) >= maxShortCommitEntries {
+		if _, exists := m.shortCommits[k]; !exists {
+			clear(m.shortCommits)
+		}
+	}
+	m.shortCommits[k] = shortCommit
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseGitDirFile(baseDir string, raw []byte) (string, bool) {
+	line := strings.TrimRight(string(raw), "\r\n")
+	if line == "" || strings.ContainsAny(line, "\r\n\x00") || !strings.HasPrefix(line, "gitdir:") {
+		return "", false
+	}
+	rest := strings.TrimLeft(strings.TrimPrefix(line, "gitdir:"), " \t")
+	if rest == "" {
+		return "", false
+	}
+	rest = filepath.FromSlash(rest)
+	if !filepath.IsAbs(rest) {
+		rest = filepath.Join(baseDir, rest)
+	}
+	rest = filepath.Clean(rest)
+	st, err := os.Stat(rest)
+	if err != nil || !st.IsDir() {
+		return "", false
+	}
+	return rest, true
+}
+
+func readCommonDirFromGitDir(gitDir string) (string, os.FileInfo, bool) {
+	raw, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return "", nil, false
+	}
+	line := strings.TrimRight(string(raw), "\r\n")
+	if line == "" || strings.ContainsAny(line, "\r\n\x00") {
+		return "", nil, false
+	}
+	p := filepath.FromSlash(line)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(gitDir, p)
+	}
+	p = filepath.Clean(p)
+	st, err := os.Stat(p)
+	if err != nil || !st.IsDir() {
+		return "", nil, false
+	}
+	return p, st, true
+}
+
+func (m *Manager) resolveRepoCommonDir(ctx context.Context, repo string) (string, os.FileInfo, error) {
+	// Fast pure-Go path for normal repositories, linked worktrees, and bare repositories.
+	repoGit := filepath.Join(repo, ".git")
+	if fi, err := os.Lstat(repoGit); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			fi, err = os.Stat(repoGit)
+		}
+		if err == nil && fi.IsDir() {
+			if _, herr := os.Stat(filepath.Join(repoGit, "HEAD")); herr == nil {
+				if cd, cdSt, ok := readCommonDirFromGitDir(repoGit); ok {
+					return cd, cdSt, nil
+				}
+				return filepath.Clean(repoGit), fi, nil
+			}
+		} else if err == nil && fi.Mode().IsRegular() && fi.Size() <= 64*1024 {
+			if raw, rerr := os.ReadFile(repoGit); rerr == nil {
+				if gd, ok := parseGitDirFile(repo, raw); ok {
+					if cd, cdSt, ok := readCommonDirFromGitDir(gd); ok {
+						return cd, cdSt, nil
+					}
+					if gdSt, serr := os.Stat(gd); serr == nil && gdSt.IsDir() {
+						return gd, gdSt, nil
+					}
+				}
+			}
+		}
+	}
+	if _, herr := os.Stat(filepath.Join(repo, "HEAD")); herr == nil {
+		if objSt, oerr := os.Stat(filepath.Join(repo, "objects")); oerr == nil && objSt.IsDir() {
+			if repoSt, serr := os.Stat(repo); serr == nil && repoSt.IsDir() {
+				return filepath.Clean(repo), repoSt, nil
+			}
+		}
+	}
+	// Fallback when repo points to a subdirectory inside a repository or custom layout.
+	raw, err := m.execGit(ctx, repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return "", nil, err
+	}
+	cd := filepath.Clean(strings.TrimSpace(raw))
+	st, err := os.Stat(cd)
+	if err != nil {
+		return "", nil, err
+	}
+	return cd, st, nil
+}
+
+// readWorktreeMeta verifies worktree .git file, gitdir, commondir matching the
+// source repository, and detached HEAD SHA purely via filesystem metadata (0 git subprocesses).
+func (m *Manager) readWorktreeMeta(ctx context.Context, repo, dir string) (worktreeMeta, error) {
+	gitFile := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(gitFile)
+	if err != nil || !fi.Mode().IsRegular() {
+		return worktreeMeta{}, errors.New("非独立 worktree，拒绝同步")
+	}
+	if fi.Size() > 64*1024 {
+		return worktreeMeta{}, errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	raw, err := os.ReadFile(gitFile)
+	if err != nil {
+		return worktreeMeta{}, errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	gitDir, ok := parseGitDirFile(dir, raw)
+	if !ok {
+		return worktreeMeta{}, errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	wtCommonDir, wtCommonStat, ok := readCommonDirFromGitDir(gitDir)
+	if !ok {
+		return worktreeMeta{}, errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	repoCommonDir, repoCommonStat, err := m.resolveRepoCommonDir(ctx, repo)
+	if err != nil {
+		return worktreeMeta{}, err
+	}
+	if !os.SameFile(repoCommonStat, wtCommonStat) {
+		return worktreeMeta{}, errors.New("工作树与源仓库不匹配，请重新 /init")
+	}
+	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return worktreeMeta{}, errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	head := strings.TrimSpace(string(headRaw))
+	if strings.HasPrefix(head, "ref:") {
+		return worktreeMeta{}, errors.New("工作树未处于 detached HEAD，拒绝覆盖")
+	}
+	if !isHexSHA(head) {
+		return worktreeMeta{}, errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	dirStat, err := os.Stat(dir)
+	if err != nil || !dirStat.IsDir() {
+		return worktreeMeta{}, errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	meta := worktreeMeta{
+		gitDir:           gitDir,
+		wtCommonDir:      wtCommonDir,
+		repoCommonDir:    repoCommonDir,
+		headSHA:          strings.ToLower(head),
+		worktreeDirMtime: dirStat.ModTime().UnixNano(),
+	}
+	if idxStat, idxErr := os.Stat(filepath.Join(gitDir, "index")); idxErr == nil {
+		meta.indexExists = true
+		meta.indexMtime = idxStat.ModTime().UnixNano()
+		meta.indexSize = idxStat.Size()
+	} else if !errors.Is(idxErr, os.ErrNotExist) {
+		return worktreeMeta{}, idxErr
+	}
+	return meta, nil
+}
+
+func parsePorcelainV2Status(out string) (oid, headName string, dirty bool) {
+	normalized := strings.ReplaceAll(out, "\r\n", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "# ") {
+			if strings.HasPrefix(line, "# branch.oid ") {
+				oid = strings.TrimSpace(strings.TrimPrefix(line, "# branch.oid "))
+			} else if strings.HasPrefix(line, "# branch.head ") {
+				headName = strings.TrimSpace(strings.TrimPrefix(line, "# branch.head "))
+			}
+			continue
+		}
+		return oid, headName, true
+	}
+	return oid, headName, false
+}
+
+func (m *Manager) validateWorktreeStatus(ctx context.Context, dir string, meta worktreeMeta) error {
+	statusOut, err := m.execGit(ctx, dir, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
+	if err != nil {
+		return errors.New("工作树存在本地改动或状态未知，拒绝覆盖")
+	}
+	oid, headName, dirty := parsePorcelainV2Status(statusOut)
+	if dirty {
+		return errors.New("工作树存在本地改动或状态未知，拒绝覆盖")
+	}
+	if headName != "(detached)" {
+		return errors.New("工作树未处于 detached HEAD，拒绝覆盖")
+	}
+	if !isHexSHA(oid) || !strings.EqualFold(oid, meta.headSHA) {
+		return errors.New("工作树信息不完整，拒绝覆盖")
+	}
+	return nil
+}
+
+// validateWorktreeFull combines pure-Go metadata checks with a single porcelain-v2
+// status call to guarantee detached-HEAD identity and a strictly clean worktree.
+func (m *Manager) validateWorktreeFull(ctx context.Context, repo, dir string) (worktreeMeta, error) {
+	meta, err := m.readWorktreeMeta(ctx, repo, dir)
+	if err != nil {
+		return worktreeMeta{}, err
+	}
+	if err := m.validateWorktreeStatus(ctx, dir, meta); err != nil {
+		return worktreeMeta{}, err
+	}
+	return meta, nil
+}
+
+func (m *Manager) resolveShortCommit(ctx context.Context, dir string, meta worktreeMeta) (string, error) {
+	if short, ok := m.lookupShortCommit(meta.repoCommonDir, meta.headSHA); ok {
+		return short, nil
+	}
+	out, err := m.execGit(ctx, dir, "rev-parse", "--short", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	short := strings.TrimSpace(out)
+	if short == "" {
+		return "", errors.New("Git 提交不可读")
+	}
+	m.storeShortCommit(meta.repoCommonDir, meta.headSHA, short)
+	return short, nil
+}
+
 func validateWorktree(ctx context.Context, repo, dir string) error {
-	_, err := validateWorktreeCommit(ctx, repo, dir)
+	_, err := (&Manager{}).validateWorktreeFull(ctx, repo, dir)
 	return err
 }
 
 // validateWorktreeCommit verifies detached-HEAD identity and clean working tree
-// in minimal git subprocesses (2 rev-parse + 1 status instead of 5 calls) and
-// returns the verified short commit hash.
+// and returns the verified short commit hash.
 func validateWorktreeCommit(ctx context.Context, repo, dir string) (string, error) {
-	meta, err := os.Lstat(filepath.Join(dir, ".git"))
-	if err != nil || !meta.Mode().IsRegular() {
-		return "", errors.New("非独立 worktree，拒绝同步")
-	}
-	repoCommonRaw, err := runGit(ctx, repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	tmpMgr := &Manager{}
+	meta, err := tmpMgr.validateWorktreeFull(ctx, repo, dir)
 	if err != nil {
 		return "", err
 	}
-	a, err := os.Stat(strings.TrimSpace(repoCommonRaw))
-	if err != nil {
-		return "", err
-	}
-	dirInfoRaw, err := runGit(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir", "--abbrev-ref", "HEAD", "--short", "HEAD")
-	if err != nil {
-		return "", err
-	}
-	lines := strings.Split(strings.TrimSpace(dirInfoRaw), "\n")
-	if len(lines) < 3 {
-		return "", errors.New("工作树信息不完整，拒绝覆盖")
-	}
-	b, err := os.Stat(strings.TrimSpace(lines[0]))
-	if err != nil {
-		return "", err
-	}
-	if !os.SameFile(a, b) {
-		return "", errors.New("工作树与源仓库不匹配，请重新 /init")
-	}
-	if strings.TrimSpace(lines[1]) != "HEAD" {
-		return "", errors.New("工作树未处于 detached HEAD，拒绝覆盖")
-	}
-	status, err := runGit(ctx, dir, "status", "--porcelain", "--untracked-files=normal")
-	if err != nil || status != "" {
-		return "", errors.New("工作树存在本地改动或状态未知，拒绝覆盖")
-	}
-	return strings.TrimSpace(lines[2]), nil
+	return tmpMgr.resolveShortCommit(ctx, dir, meta)
 }
 
 func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch string, last int64, ttl time.Duration, force bool) (SyncResult, error) {
@@ -347,22 +870,30 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 	if dir != m.WorktreeDir(chatID) && dir != m.branchDir(chatID, repo, branch) {
 		return empty, errors.New("工作树路径与项目绑定不符")
 	}
-	if !IsGitRepo(ctx, repo) || branch == "" || strings.HasPrefix(branch, "-") {
+	// Always clear any cached inspection state before validating or mutating the worktree.
+	m.InvalidateWorktreeCache(dir)
+	if !m.isGitRepo(ctx, repo) || branch == "" || strings.HasPrefix(branch, "-") {
 		return empty, errors.New("源仓库或分支无效")
 	}
-	if _, err := runGit(ctx, repo, "check-ref-format", "refs/heads/"+branch); err != nil {
+	if _, err := m.execGit(ctx, repo, "check-ref-format", "refs/heads/"+branch); err != nil {
 		return empty, errors.New("Git 分支名无效")
 	}
 	_, err := os.Lstat(dir)
 	exists := err == nil
+	var existingMeta worktreeMeta
 	if exists {
-		if err = validateWorktree(ctx, repo, dir); err != nil {
+		existingMeta, err = m.validateWorktreeFull(ctx, repo, dir)
+		if err != nil {
 			return empty, err
 		}
-		if !force && ttl > 0 && last > 0 && time.Since(time.Unix(last, 0)) < ttl {
-			res := currentCommitInfo(ctx, dir, branch)
+		if !force && ttl > 0 && last > 0 && m.now().Sub(time.Unix(last, 0)) < ttl {
+			fullHash, res := m.currentCommitInfoFull(ctx, dir, branch)
 			if res.Commit == "" {
 				return empty, errors.New("无法读取已绑定提交")
+			}
+			if strings.EqualFold(fullHash, existingMeta.headSHA) {
+				m.storeShortCommit(existingMeta.repoCommonDir, existingMeta.headSHA, res.Commit)
+				m.storeWorktreeCache(repo, dir, branch, existingMeta, res.Commit)
 			}
 			return res, nil
 		}
@@ -370,14 +901,14 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 		return empty, err
 	}
 	ref := "refs/heads/" + branch
-	remotes, err := runGit(ctx, repo, "remote")
+	remotes, err := m.execGit(ctx, repo, "remote")
 	if err != nil {
 		return empty, err
 	}
 	for _, name := range strings.Fields(remotes) {
 		if name == "origin" {
 			target := "refs/remotes/origin/" + branch
-			if _, err = runGit(ctx, repo, "fetch", "--no-tags", "origin", "+"+ref+":"+target); err != nil {
+			if _, err = m.execGit(ctx, repo, "fetch", "--no-tags", "origin", "+"+ref+":"+target); err != nil {
 				if ctx.Err() != nil {
 					return empty, fmt.Errorf("远端分支拉取失败: %w", ctx.Err())
 				}
@@ -387,46 +918,79 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 			break
 		}
 	}
-	hash, err := runGit(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
+	hash, err := m.execGit(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
 	if err != nil {
 		return empty, errors.New("未找到目标提交")
 	}
-	hash = strings.TrimSpace(hash)
+	hash = strings.ToLower(strings.TrimSpace(hash))
+
+	if exists && existingMeta.headSHA == hash {
+		// Worktree is already verified clean and detached at the exact target commit;
+		// skip redundant `git checkout --detach`.
+		fullHash, res := m.currentCommitInfoFull(ctx, dir, ref)
+		if res.Commit == "" || !strings.EqualFold(fullHash, hash) {
+			return empty, errors.New("工作树提交不可读")
+		}
+		res.Synced = true
+		m.storeShortCommit(existingMeta.repoCommonDir, hash, res.Commit)
+		if freshMeta, ferr := m.readWorktreeMeta(ctx, repo, dir); ferr == nil && freshMeta.headSHA == hash {
+			m.storeWorktreeCache(repo, dir, branch, freshMeta, res.Commit)
+		}
+		return res, nil
+	}
+
+	m.InvalidateWorktreeCache(dir)
 	if exists {
-		_, err = runGit(ctx, dir, "checkout", "--detach", hash)
+		_, err = m.execGit(ctx, dir, "checkout", "--detach", hash)
 	} else {
 		if err = os.MkdirAll(filepath.Dir(dir), 0700); err == nil {
-			_, err = runGit(ctx, repo, "worktree", "add", "--detach", dir, hash)
+			_, err = m.execGit(ctx, repo, "worktree", "add", "--detach", dir, hash)
 		}
 	}
 	if err != nil {
+		m.InvalidateWorktreeCache(dir)
 		return empty, err
 	}
-	actual, err := runGit(ctx, dir, "rev-parse", "HEAD")
-	if err != nil || strings.TrimSpace(actual) != hash {
+	fullHash, res := m.currentCommitInfoFull(ctx, dir, ref)
+	if !strings.EqualFold(fullHash, hash) {
+		m.InvalidateWorktreeCache(dir)
 		return empty, errors.New("工作树提交校验失败")
 	}
-	res := currentCommitInfo(ctx, dir, ref)
 	if res.Commit == "" {
+		m.InvalidateWorktreeCache(dir)
 		return empty, errors.New("工作树提交不可读")
 	}
 	res.Synced = true
+	if freshMeta, ferr := m.readWorktreeMeta(ctx, repo, dir); ferr == nil && freshMeta.headSHA == hash {
+		m.storeShortCommit(freshMeta.repoCommonDir, hash, res.Commit)
+		m.storeWorktreeCache(repo, dir, branch, freshMeta, res.Commit)
+	}
 	return res, nil
 }
 
-func currentCommitInfo(ctx context.Context, gitDir, ref string) SyncResult {
-	out, err := runGit(ctx, gitDir, "log", "-1", "--format=%h%x09%s")
+func (m *Manager) currentCommitInfoFull(ctx context.Context, gitDir, ref string) (string, SyncResult) {
+	out, err := m.execGit(ctx, gitDir, "log", "-1", "--format=%H%x09%h%x09%s")
 	if err != nil {
-		return SyncResult{Ref: ref}
+		return "", SyncResult{Ref: ref}
 	}
-	parts := strings.SplitN(strings.TrimSpace(out), "\t", 2)
+	line := strings.TrimRight(out, "\r\n")
+	parts := strings.SplitN(line, "\t", 3)
 	res := SyncResult{Ref: ref}
+	full := ""
 	if len(parts) > 0 {
-		res.Commit = parts[0]
+		full = strings.ToLower(strings.TrimSpace(parts[0]))
 	}
 	if len(parts) > 1 {
-		res.Subject = parts[1]
+		res.Commit = strings.TrimSpace(parts[1])
 	}
+	if len(parts) > 2 {
+		res.Subject = strings.TrimSpace(parts[2])
+	}
+	return full, res
+}
+
+func currentCommitInfo(ctx context.Context, gitDir, ref string) SyncResult {
+	_, res := (&Manager{}).currentCommitInfoFull(ctx, gitDir, ref)
 	return res
 }
 
@@ -585,8 +1149,7 @@ func archiveDoc(dir, name string, data []byte) (string, error) {
 	return "", fmt.Errorf("归档文件名冲突过多: %s", name)
 }
 
-// ListDocs returns archived files in groups/<chat>/docs/ sorted by newest first.
-func (m *Manager) ListDocs(chatID string) ([]DocInfo, error) {
+func (m *Manager) scanDocs(chatID string) ([]DocInfo, error) {
 	entries, err := os.ReadDir(m.DocsDir(chatID))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -594,24 +1157,32 @@ func (m *Manager) ListDocs(chatID string) ([]DocInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []DocInfo
+	out := make([]DocInfo, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
 		info, err := e.Info()
-		if err != nil {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		out = append(out, DocInfo{Name: e.Name(), Size: info.Size(), ModTime: info.ModTime()})
 	}
-	for i := 0; i < len(out); i++ {
-		for j := i + 1; j < len(out); j++ {
-			if out[j].ModTime.After(out[i].ModTime) {
-				out[i], out[j] = out[j], out[i]
-			}
-		}
+	return out, nil
+}
+
+// ListDocs returns archived files in groups/<chat>/docs/ sorted by newest first.
+func (m *Manager) ListDocs(chatID string) ([]DocInfo, error) {
+	out, err := m.scanDocs(chatID)
+	if err != nil || len(out) == 0 {
+		return out, err
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ModTime.Equal(out[j].ModTime) {
+			return out[i].ModTime.After(out[j].ModTime)
+		}
+		return out[i].Name < out[j].Name
+	})
 	return out, nil
 }
 
@@ -851,12 +1422,31 @@ func truncateRunes(s string, maxRunes int) string {
 }
 
 func (m *Manager) InspectWorktree(ctx context.Context, repo, dir, branch string) (SyncResult, error) {
-	commit, err := validateWorktreeCommit(ctx, repo, dir)
+	if err := ctx.Err(); err != nil {
+		return SyncResult{}, err
+	}
+	meta, err := m.readWorktreeMeta(ctx, repo, dir)
+	if err != nil {
+		m.InvalidateWorktreeCache(dir)
+		return SyncResult{}, err
+	}
+	key := makeInspectKey(repo, dir, branch, meta)
+	if commit, ok := m.lookupWorktreeCache(key.dir, key); ok {
+		return SyncResult{Commit: commit, Ref: branch}, nil
+	}
+	if err := m.validateWorktreeStatus(ctx, dir, meta); err != nil {
+		m.InvalidateWorktreeCache(dir)
+		return SyncResult{}, err
+	}
+	commit, err := m.resolveShortCommit(ctx, dir, meta)
 	if err != nil {
 		return SyncResult{}, err
 	}
 	if commit == "" {
 		return SyncResult{}, errors.New("Git 提交不可读")
+	}
+	if freshMeta, ferr := m.readWorktreeMeta(ctx, repo, dir); ferr == nil && freshMeta.headSHA == meta.headSHA {
+		m.storeWorktreeCache(repo, dir, branch, freshMeta, commit)
 	}
 	return SyncResult{Commit: commit, Ref: branch}, nil
 }
