@@ -1,0 +1,418 @@
+package wecom
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Transport is the minimal interface StreamResponder needs, making it trivially testable.
+type Transport interface {
+	ReplyStreamFrame(ctx context.Context, rctx ReplyContext, streamID, content string, finish, attachFeedback bool) error
+	SendMarkdownConfirmed(ctx context.Context, chatID, content string) (confirmed, total int, err error)
+}
+
+const (
+	DefaultStreamWindow       = 5 * time.Minute
+	DefaultStreamGraceWindow  = 5*time.Minute + 30*time.Second
+	DefaultStreamDetachGuard  = 3 * time.Second
+	DefaultProgressMinSpacing = 2500 * time.Millisecond
+	DefaultMaxStreamBytes     = 18000
+	DefaultReplyTimeout       = 90 * time.Second
+)
+
+type StreamConfig struct {
+	StreamWindow      time.Duration
+	StreamGraceWindow time.Duration
+	StreamDetachGuard time.Duration
+	ProgressInterval  time.Duration
+	MinUpdateSpacing  time.Duration
+	MaxStreamBytes    int
+	EnableFeedback    bool
+	MentionPrefix     string // optional "<@userid> " prefix for group replies
+	MentionDetached   bool   // prepend MentionPrefix on detached (>5m) proactive messages
+	MentionInline     bool   // prepend MentionPrefix on inline stream final answers
+}
+
+func defaultStreamConfig(progressInterval time.Duration, enableFeedback bool) StreamConfig {
+	if progressInterval <= 0 {
+		progressInterval = 12 * time.Second
+	}
+	return StreamConfig{
+		StreamWindow:      DefaultStreamWindow,
+		StreamGraceWindow: DefaultStreamGraceWindow,
+		StreamDetachGuard: DefaultStreamDetachGuard,
+		ProgressInterval:  progressInterval,
+		MinUpdateSpacing:  DefaultProgressMinSpacing,
+		MaxStreamBytes:    DefaultMaxStreamBytes,
+		EnableFeedback:    enableFeedback,
+	}
+}
+
+// StreamResponder manages one WeCom callback stream lifecycle:
+//   - Emits immediate progress placeholder with feedback_id on frame #1
+//   - Throttles live stage updates within WeCom's outbound quota
+//   - Seals the stream bubble at the 5-minute safe cutoff (before WeCom's 6m expiry)
+//     and delivers late or >18KB answers via ACK-confirmed proactive messages
+type StreamResponder struct {
+	wire         sync.Mutex // serialize progress, timed detach and final ACK on one req_id
+	mu           sync.Mutex
+	transport    Transport
+	rctx         ReplyContext
+	cfg          StreamConfig
+	streamID     string
+	started      time.Time
+	lastSent     time.Time
+	stage        string
+	preview      string
+	timer        *time.Timer
+	sent         bool
+	detached     bool
+	streamClosed bool
+	done         bool
+	runCtx       context.Context
+}
+
+func NewStreamResponder(runCtx context.Context, tr Transport, rctx ReplyContext, progressInterval time.Duration, enableFeedback bool) *StreamResponder {
+	return NewStreamResponderWithConfig(runCtx, tr, rctx, defaultStreamConfig(progressInterval, enableFeedback))
+}
+
+func NewStreamResponderWithConfig(runCtx context.Context, tr Transport, rctx ReplyContext, cfg StreamConfig) *StreamResponder {
+	return &StreamResponder{
+		transport: tr,
+		rctx:      rctx,
+		cfg:       cfg,
+		streamID:  newStreamID(),
+		started:   time.Now(),
+		runCtx:    runCtx,
+	}
+}
+
+func (s *StreamResponder) StreamID() string { return s.streamID }
+func (s *StreamResponder) Tag() string      { return "📌 " + s.streamID[:6] + " · " }
+
+func (s *StreamResponder) Detached() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.detached
+}
+
+// Start sends the initial progress frame immediately (within <1s) and schedules periodic updates.
+func (s *StreamResponder) Start(initialStage string) {
+	s.mu.Lock()
+	if s.done || s.detached {
+		s.mu.Unlock()
+		return
+	}
+	s.stage = initialStage
+	s.started = time.Now()
+	s.mu.Unlock()
+
+	s.sendProgressNow()
+}
+
+// UpdateStage updates the live status label; pushes immediately if spacing allows,
+// otherwise schedules the timer right at the next allowed slot.
+func (s *StreamResponder) UpdateStage(stage string) {
+	if stage == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done || s.detached || s.runCtx.Err() != nil {
+		return
+	}
+	if s.stage == stage && s.preview == "" {
+		return
+	}
+	s.stage = stage
+	s.preview = ""
+	if s.timer != nil && s.sent {
+		delay := s.clampToWindowLocked(time.Until(s.lastSent.Add(s.cfg.MinUpdateSpacing)))
+		s.timer.Reset(delay)
+	}
+}
+
+// UpdatePreview streams partial answer text into the active WeCom bubble so
+// users start reading long answers immediately while generation continues.
+// Redact the full accumulated text BEFORE truncating so sensitive blocks whose
+// closing delimiter lies beyond the preview cutoff can never leak.
+func (s *StreamResponder) UpdatePreview(text string) {
+	text = strings.TrimSpace(RedactSecrets(text))
+	if text == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done || s.detached || s.runCtx.Err() != nil {
+		return
+	}
+	const maxPreviewBytes = 12000
+	if len(text) > maxPreviewBytes {
+		text = SplitByBytes(text, maxPreviewBytes)[0] + "\n…"
+	}
+	if s.preview == text {
+		return
+	}
+	s.preview = text
+	if s.timer != nil && s.sent {
+		delay := s.clampToWindowLocked(time.Until(s.lastSent.Add(s.cfg.MinUpdateSpacing)))
+		s.timer.Reset(delay)
+	}
+}
+
+func (s *StreamResponder) sendProgressNow() {
+	s.wire.Lock()
+	defer s.wire.Unlock()
+	s.mu.Lock()
+	if s.done || s.streamClosed || s.runCtx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	untilDetach := time.Until(s.started.Add(s.cfg.StreamWindow))
+	if untilDetach <= 0 {
+		s.detached = true
+		s.mu.Unlock()
+		c, cancel := context.WithTimeout(s.runCtx, 25*time.Second)
+		defer cancel()
+		notice := s.Tag() + "排查耗时较长，已转后台继续处理，完成后会在本会话另发结果。发送 `/stop` 可取消。"
+		if err := s.seal(c, notice); err != nil {
+			slog.Warn("wecom stream detach frame failed", "stream", s.streamID, "err", err)
+			// Retry only the status seal while the callback is still valid. Never
+			// automatically replay a final answer with unknown delivery status.
+			s.mu.Lock()
+			if time.Since(s.started)+2*time.Second < s.cfg.StreamGraceWindow {
+				s.timer = time.AfterFunc(2*time.Second, s.sendProgressNow)
+			}
+			s.mu.Unlock()
+		} else {
+			s.mu.Lock()
+			s.streamClosed = true
+			s.mu.Unlock()
+		}
+		return
+	}
+	if s.detached || (s.sent && untilDetach <= s.cfg.StreamDetachGuard) {
+		s.resetTimerLocked(untilDetach)
+		s.mu.Unlock()
+		return
+	}
+	var label string
+	if s.preview != "" {
+		label = s.preview + "\n\n⏳ 正在生成回答…"
+	} else {
+		label = "⏳ " + s.stage
+		if s.sent {
+			elapsed := int(time.Since(s.started).Seconds())
+			if elapsed > 0 {
+				label = fmt.Sprintf("⏳ %s（已用 %ds）", s.stage, elapsed)
+			}
+		}
+	}
+	attachFB := s.cfg.EnableFeedback && !s.sent
+	s.mu.Unlock()
+
+	c, cancel := context.WithTimeout(s.runCtx, 8*time.Second)
+	err := s.transport.ReplyStreamFrame(c, s.rctx, s.streamID, label, false, attachFB)
+	cancel()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done || s.detached {
+		return
+	}
+	// After an uncertain write assume the bubble may have opened and seal it.
+	if errors.Is(err, errThrottled) || errors.Is(err, errOffline) {
+		slog.Debug("wecom progress frame skipped", "stream", s.streamID, "err", err)
+	} else {
+		s.sent = true
+		s.lastSent = time.Now()
+		if errors.Is(err, ErrAckTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			// A late ACK for this progress frame could collide with a later
+			// inline final frame on the same req_id. Switch this turn's final
+			// delivery to proactive aibot_send_msg (fresh unique req_id)
+			// without tearing down the shared WebSocket for other chats.
+			slog.Warn("wecom progress ACK timed out; switching this turn to proactive final delivery",
+				"stream", s.streamID, "err", err)
+			s.detached = true
+			// Keep the cutoff alive even when there will be no more progress frames.
+			s.resetTimerLocked(s.clampToWindowLocked(s.cfg.StreamWindow))
+			return
+		}
+		if err != nil {
+			slog.Debug("wecom progress frame failed", "stream", s.streamID, "err", err)
+		}
+	}
+	s.resetTimerLocked(s.clampToWindowLocked(s.cfg.ProgressInterval))
+}
+
+// A status seal is never proof of answer delivery. Its ACK may even belong
+// to a previous progress frame with the same callback ID.
+func (s *StreamResponder) seal(ctx context.Context, notice string) error {
+	rctx := s.rctx
+	rctx.statusOnly = true
+	return s.transport.ReplyStreamFrame(ctx, rctx, s.streamID, notice, true, false)
+}
+
+func (s *StreamResponder) clampToWindowLocked(want time.Duration) time.Duration {
+	delay := max(0, want)
+	until := time.Until(s.started.Add(s.cfg.StreamWindow))
+	if until < delay {
+		delay = max(0, until)
+	}
+	return delay
+}
+
+func (s *StreamResponder) resetTimerLocked(delay time.Duration) {
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.timer = time.AfterFunc(delay, s.sendProgressNow)
+}
+
+// Finish delivers the final answer, sealing the stream bubble or switching cleanly
+// to ACK-confirmed proactive markdown chunks if detached or >18KB.
+func (s *StreamResponder) Finish(parent context.Context, content string) (deliveredInline bool, err error) {
+	s.wire.Lock()
+	defer s.wire.Unlock()
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		return false, nil
+	}
+	s.done = true
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	sent := s.sent
+	detached := s.detached
+	streamClosed := s.streamClosed
+	elapsed := time.Since(s.started)
+	inlineBody := content
+	if s.cfg.MentionInline {
+		inlineBody = prependMention(s.cfg.MentionPrefix, content)
+	}
+	size := len(RepairBoldFlanking(RedactSecrets(inlineBody)))
+
+	if content == "" {
+		if !sent || streamClosed {
+			s.mu.Unlock()
+			return false, nil
+		}
+		content = "本次处理已停止。"
+	}
+
+	if !detached && elapsed >= s.cfg.StreamWindow {
+		canInline := sent && !streamClosed && size <= s.cfg.MaxStreamBytes && elapsed < s.cfg.StreamGraceWindow
+		if !canInline {
+			s.detached = true
+			detached = true
+		}
+	}
+	s.mu.Unlock()
+
+	if detached || size > s.cfg.MaxStreamBytes {
+		if sent && !streamClosed {
+			notice := s.Tag() + "回复内容较长，正在分段发送…"
+			if detached {
+				notice = s.Tag() + "排查已完成，结果另发如下。"
+			}
+			// Best-effort seal: if the callback req_id already expired (e.g. >6m)
+			// or ACK times out, still deliver the completed answer via aibot_send_msg.
+			sealTimeout := min(DefaultReplyTimeout, 15*time.Second)
+			ctx, cancel := context.WithTimeout(parent, sealTimeout)
+			if closeErr := s.seal(ctx, notice); closeErr != nil {
+				slog.Warn("wecom stream seal failed before proactive delivery, continuing",
+					"stream", s.streamID, "err", closeErr)
+			} else {
+				s.mu.Lock()
+				s.streamClosed = true
+				s.mu.Unlock()
+			}
+			cancel()
+		}
+		out := content
+		if detached {
+			prefix := s.Tag()
+			if s.cfg.MentionDetached && s.cfg.MentionPrefix != "" {
+				prefix = s.cfg.MentionPrefix + prefix
+			}
+			out = prependMention(prefix, out)
+		} else if s.cfg.MentionInline && s.cfg.MentionPrefix != "" {
+			out = prependMention(s.cfg.MentionPrefix, out)
+		}
+		return false, s.sendProactive(parent, out)
+	}
+
+	ctx, cancel := context.WithTimeout(parent, DefaultReplyTimeout)
+	defer cancel()
+	attachFB := s.cfg.EnableFeedback && !sent
+	out := content
+	if s.cfg.MentionInline && s.cfg.MentionPrefix != "" {
+		out = prependMention(s.cfg.MentionPrefix, out)
+	}
+	if err := s.transport.ReplyStreamFrame(ctx, s.rctx, s.streamID, out, true, attachFB); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *StreamResponder) sendProactive(parent context.Context, out string) error {
+	ctxAll, stop := context.WithTimeout(parent, 3*time.Minute)
+	defer stop()
+	confirmed, total, err := s.transport.SendMarkdownConfirmed(ctxAll, s.rctx.ChatID, out)
+	if err == nil {
+		return nil
+	}
+	wrapped := fmt.Errorf("wecom confirmed %d/%d parts: %w", confirmed, total, err)
+	if parent.Err() != nil || errors.Is(err, context.Canceled) || total == 0 {
+		return wrapped
+	}
+	notice := s.Tag() + fmt.Sprintf("回复共 %d 段，已确认 %d 段，第 %d 段发送未确认。可在 30 分钟内发 /last 重发完整答案。", total, confirmed, confirmed+1)
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultReplyTimeout)
+	defer cancel()
+	_, _, _ = s.transport.SendMarkdownConfirmed(ctx, s.rctx.ChatID, notice)
+	return wrapped
+}
+
+func newStreamID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// prependMention inserts a newline instead of a single space when content starts
+// with a Markdown block leader (# heading, > quote, - list, | table, ``` fence,
+// or numbered list) so WeCom renders both the @mention and Markdown cleanly.
+func prependMention(prefix, content string) string {
+	if prefix == "" || content == "" {
+		return prefix + content
+	}
+	trimmed := strings.TrimLeft(content, " \t")
+	blockStart := strings.HasPrefix(trimmed, "#") ||
+		strings.HasPrefix(trimmed, ">") ||
+		strings.HasPrefix(trimmed, "- ") ||
+		strings.HasPrefix(trimmed, "* ") ||
+		strings.HasPrefix(trimmed, "|") ||
+		strings.HasPrefix(trimmed, "```") ||
+		strings.HasPrefix(trimmed, "~~~")
+	if !blockStart && len(trimmed) >= 3 && trimmed[0] >= '0' && trimmed[0] <= '9' {
+		i := 0
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' {
+			i++
+		}
+		if i < len(trimmed)-1 && trimmed[i] == '.' && trimmed[i+1] == ' ' {
+			blockStart = true
+		}
+	}
+	if blockStart {
+		return strings.TrimRight(prefix, " ") + "\n" + content
+	}
+	return prefix + content
+}

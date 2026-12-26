@@ -1,0 +1,176 @@
+# WeCom Agent Dock 配置模板
+# 复制本文件为 config.yaml（已被 .gitignore 忽略），填入新申请的企业微信智能机器人凭证即可启动。
+# 凭证支持直接填写，或用 ${ENV_VAR} 引用环境变量。
+
+# 数据与状态目录（存放 bot.db、各群 CONTEXT.md / FAQ.md / docs / worktree / tmp）
+data_dir: "~/.wecom-agent-dock"
+
+# 本机项目根目录（群未绑定具体仓库时，Agent 按需自动在此目录下定位项目代码）
+project_root: "~/projects"  # 请改为实际存在的项目根目录。避免使用整个用户目录或机器人配置目录。
+# 先匹配 repos 别名，再检查根目录直属子目录和以下相对布局。
+repo_patterns: []
+# repo_patterns: ["services/{name}", "modules/{name}/{name}"]
+
+# 管理员企微 userid 列表（拥有 /init /on /off /agent /pin /sync /allow /deny /stats 等最高权限）
+# 如果还不确定自己的企微 userid，可以先留空 []：
+# 启动后控制台会打印 6 位配对码，在企微私聊机器人发送 `/pair <配对码>` 自动绑定；
+# 也可以随时发 `/whoami` 查看自己的 userid。
+admins: []
+#  - "你的企微userid"
+
+# 升级单中提醒介入的展示名（用于 CONTEXT.md 模板中的 @提醒）
+admin_display_name: "项目负责人"
+
+# 私聊策略：admin_only（默认，仅管理员可私聊） | allowlist（白名单） | open（全员可私聊）
+dm_policy: "admin_only"
+allowed_dm_users: []
+
+# 群聊安全模式：
+# - "restricted"（默认）：严格隔离 private/ 目录，Claude 仅开放 Read/Glob/Grep + read_only_mcp
+# - "trusted"（公司内部可控群）：群内所有已授权成员可使用本机只读排查技能（日志、配置、数据与代码查询），MCP 仍走回环只读代理校验；非管理员私聊始终保持隔离。
+group_mode: "restricted"
+
+# trusted 群原生技能自己的缓存目录，填用户主目录下的专用隐藏子目录名。
+trusted_state_dirs: []
+# trusted_state_dirs: [".skill-state", ".tool-cache"]
+
+# 展示权限独立于管理员、群开关、白名单和私聊准入。原文会被同群所有人看到。
+access:
+  wecom_cli: ""     # 留空关闭通讯录和私聊 /auth。启用时填 wecom-cli 或绝对路径。
+  positions:                 # 仅匹配完整职务，不根据群昵称或问句授权
+    研发: dev
+    开发: dev
+    软件工程师: dev
+    研发工程师: dev
+    开发工程师: dev
+    后端开发工程师: dev
+    前端开发工程师: dev
+    Java开发工程师: dev
+    高级开发工程师: dev
+    高级研发工程师: dev
+    测试: qa
+    测试工程师: qa
+    高级测试工程师: qa
+    产品经理: pm
+  lookup_keywords: {}        # 可按成员账号提供搜索词，仍须唯一且账号完全一致
+  users: {}                  # 通讯录未识别时的本地角色，可以在管理员私聊用 /member 维护
+  raw_roles: []    # 默认全部业务脱敏。填 [admin, dev, qa] 允许管理员、研发和测试展示业务原文。
+
+
+# 可选：group_mode=trusted 镜像本机技能时排除仅限桌面 IDE/个人端的前缀（留空 [] 表示全量镜像）
+# trusted_skill_exclude_prefixes: ["desktop-", "personal-"]
+
+# 全局默认 AI 引擎（codex | claude | opencode），每个群可通过 `/claude` `/codex` `/opencode` 随时切换
+default_agent: "claude"
+
+# 群默认回复角色（dev 研发视角 | pm 产品业务视角 | qa 测试视角），每群可通过 `/role` 切换
+default_role: "dev"
+
+# 非工作内容拦截：true 时群内普通成员问明显与工作无关的闲聊/娱乐问题将不调工具直接一句话礼貌拒绝（管理员不受限）
+work_only: true
+
+# 群回复主动 @提问者 策略：always（默认，每条群最终回复带 <@userid>）| detached（仅超 5 分钟后台回复时 @）| never
+mention_mode: "always"
+
+# 回复末尾附加 1 行耗时、引擎与追问提示
+show_footer: true
+
+# 企业微信智能机器人列表（支持单进程挂 1 个或多个机器人；每个机器人可指定独立默认引擎）
+bots:
+  - name: "dev-assistant"
+    # 也可删除下面两行，用仓库外的双字段 YAML 文件代替，详见接入指南。
+    # credentials_file: "~/.wecom-agent-dock/secrets/primary.yaml"
+    bot_id: "${WECOM_BOT_ID}"
+    bot_secret: "${WECOM_BOT_SECRET}"
+    ws_url: "wss://openws.work.weixin.qq.com"
+    # default_agent: "codex"  # 可选，留空继承全局引擎
+  # 如需同一进程挂第二个机器人（如专门 @Claude），取消下面注释即可：
+  # - name: "claude-assistant"
+  #   bot_id: "${WECOM_CLAUDE_BOT_ID}"
+  #   bot_secret: "${WECOM_CLAUDE_BOT_SECRET}"
+  #   default_agent: "claude"
+
+# 常用本地 Git 仓库别名（用于 `/init <别名> <分支>` 快速创建独立 worktree，或 `/dir <别名>` 快速绑定）
+repos: {}
+# repos:
+#   orders: "~/projects/orders"
+
+# 并发、队列、超时与流式进度设置
+concurrency:
+  merge_window_ms: 2500       # 同一人单独发附件后等待下一条纯文字的毫秒数（推荐 2000~2500），0 关闭，上限 3000
+  max_global: 4               # 全局同时执行的 Agent 进程上限（跨群跨人并发）
+  max_per_group: 3            # 单个群最多同时执行数（防单群打满全局槽位）
+  max_queue_per_user: 3       # 单人同时允许 1 个运行中 + 2 个排队中（严格同人串行 FIFO）
+  turn_timeout_seconds: 600   # 排队与执行分别计时（秒，默认各 10 分钟）。排队过期不执行，执行超时回收进程树
+  rate_limit_per_min: 6       # 普通成员每分钟最多提问次数（管理员不受限）
+  progress_interval_seconds: 12 # 流式进度刷新周期（秒）
+  max_warm_sessions: 4        # LRU 热会话池上限（Claude Code 活跃用户复用常驻进程，续聊省 1~2s；0 为关闭）
+  warm_idle_minutes: 10       # 热会话空闲自动回收时间（分钟）
+
+# Git worktree 自动同步、会话新鲜度与定期清理
+sync:
+  ttl_minutes: 5              # 超过 5 分钟未同步时，提问前自动静默拉取群绑定分支最新代码
+  session_idle_minutes: 120   # 超过 120 分钟无追问自动开启干净新会话（引用历史消息除外），避免旧上下文拖慢速度
+  session_max_turns: 20       # 同一会话达到 20 轮自动轮换新会话，防止上下文无限膨胀
+  cleanup_tmp_days: 7         # 自动清理超过 7 天的临时截图/附件
+  cleanup_session_days: 14    # 自动清理超过 14 天未活跃的冷门会话记录
+
+# 群聊和非管理员私聊默认不加载个人 MCP。Claude / Codex 可逐项授权只读 HTTP 工具。
+# 先核实服务端使用只读账号，禁止通配符。
+# scopes 留空表示所有受限会话均挂载；配置 scopes 后仅当群 CONTEXT.md / 分支或当前提问命中对应环境词时才挂载，显著降低 Token 与首轮耗时。
+# bearer_token_env_var 仅允许服务名对应前缀的环境变量（如 <SERVER_UPPER>_TOKEN / _MCP_TOKEN / _API_TOKEN / _BEARER_TOKEN）。
+read_only_mcp: {}
+# read_only_mcp:
+#   docs:
+#     url: "https://example.invalid/mcp"
+#     tools: ["search"]
+#     bearer_token_env_var: DOCS_MCP_TOKEN
+#   toolbox-stage:
+#     url: "http://127.0.0.1:8003/mcp"
+#     scopes: ["stage", "预发布"]  # 首项为环境名，其余为别名，供 /env 与提问匹配
+#     tools: ["orders-list-tables", "redis-get"]
+
+# 只读参考技能放在 <data_dir>/skills/<技能名>/SKILL.md。trusted 模式另外镜像本机原生技能。
+read_only_skills: {}
+# read_only_skills:
+#   order-guide: "订单查询"
+read_only_skill_triggers: {}
+# 多个规则为 OR，规则内用 + 表示 AND。
+# read_only_skill_triggers:
+#   order-guide: ["订单+查询", "订单状态"]
+
+# 模型与可执行程序适用于全部会话。权限、额外参数和环境覆盖仅用于管理员私聊。
+agents:
+  codex:
+    binary: "codex"
+    # model: ""               # 留空使用 ~/.codex/config.toml 默认模型
+    # effort: ""              # 可选 low | medium | high | xhigh
+    sandbox_mode: "read-only" # 管理员私聊默认只读，可显式选择 workspace-write 或 yolo
+    # codex_home: ""          # 留空直接复用 ~/.codex；如需隔离专用 MCP 配置，可填 "~/.wecom-agent-dock/codex-home"
+    extra_args: []
+    env: {}
+
+  claude:
+    binary: "claude"
+    use_model_settings: false # 受限会话按需读取 ~/.claude/settings.json 中的模型与认证项
+    # model: ""               # 留空使用本机 Claude Code 默认模型（如 opus / sonnet）
+    # effort: ""              # 可选 low | medium | high | xhigh | max
+    permission_mode: "dontAsk" # 仅管理员私聊。群聊始终使用独立的工具策略
+    extra_args: []
+    env: {}
+
+  opencode:
+    binary: "opencode"
+    # model: ""               # 留空使用 OpenCode 默认模型（格式：provider/model）
+    # agent_name: ""          # 可选指定 OpenCode 内置/自定义 agent 名
+    extra_args: []
+    env: {}
+
+observability:
+  health_addr: "127.0.0.1:18900" # 本机回环只读健康/状态监控（/healthz 与 /status），填 "off" 关闭
+
+logging:
+  level: "info"               # debug | info | warn | error
+  # file: ""                  # 留空默认写入 <data_dir>/bot.log
+  max_size_mb: 10             # 单日志文件大小上限（MB），超过自动轮转
+  max_backups: 3              # 最多保留历史日志份数

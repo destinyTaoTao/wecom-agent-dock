@@ -1,0 +1,807 @@
+package wecom
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	wsPingInterval   = 30 * time.Second
+	wsMaxMissedPong  = 2
+	wsMaxBackoff     = 30 * time.Second
+	wsAckTimeout     = 6 * time.Second
+	wsPartWaitBudget = 90 * time.Second
+	wsReconnectWait  = 20 * time.Second
+	wsChunkMaxBytes  = 2000 - utf8.UTFMax + 1
+	wsMaxMessageAge  = 10 * time.Minute
+)
+
+var (
+	ErrAckTimeout = errors.New("wecom: ack timeout")
+	errOffline    = errors.New("wecom: offline")
+)
+
+type MessageHandler func(*Client, *IncomingMessage)
+type FeedbackHandler func(*Client, *FeedbackEvent)
+type StatusHandler func(botName, status string, err error)
+
+type ClientOptions struct {
+	Name       string
+	BotID      string
+	BotSecret  string
+	WSURL      string
+	OnMessage  MessageHandler
+	OnFeedback FeedbackHandler
+	OnStatus   StatusHandler
+}
+
+type ackResult struct {
+	frame Frame
+	err   error
+}
+
+type Client struct {
+	orderMu       sync.Mutex
+	tails         map[[2]string]chan struct{}
+	opts          ClientOptions
+	writeMu       sync.Mutex
+	conn          *websocket.Conn
+	onlineMu      sync.Mutex
+	onlineCh      chan struct{} // closed while subscribed & connected; open while disconnected
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	reqSeq        atomic.Int64
+	missedPong    atomic.Int32
+	connected     atomic.Bool
+	kickedByOther atomic.Bool
+	pendingAcks   sync.Map // req_id -> chan ackResult
+	pacer         *OutboundPacer
+	stopOnce      sync.Once
+}
+
+func NewClient(opts ClientOptions) *Client {
+	if strings.TrimSpace(opts.WSURL) == "" {
+		opts.WSURL = DefaultWSEndpoint
+	}
+	return &Client{
+		opts:     opts,
+		tails:    make(map[[2]string]chan struct{}),
+		onlineCh: make(chan struct{}),
+		pacer:    NewOutboundPacer(20, 900),
+	}
+}
+
+func (c *Client) setOnline(on bool) {
+	c.onlineMu.Lock()
+	defer c.onlineMu.Unlock()
+	was := c.connected.Swap(on)
+	if on && !was {
+		close(c.onlineCh)
+	} else if !on && was {
+		c.onlineCh = make(chan struct{})
+	}
+}
+
+// WaitConnected blocks until the WebSocket is subscribed or maxWait/ctx expires,
+// preventing final replies from being dropped during brief network/VPN reconnects.
+func (c *Client) WaitConnected(ctx context.Context, maxWait time.Duration) error {
+	if c.connected.Load() {
+		return nil
+	}
+	c.onlineMu.Lock()
+	ch := c.onlineCh
+	already := c.connected.Load()
+	c.onlineMu.Unlock()
+	if already {
+		return nil
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errors.New("wecom: timed out waiting for websocket reconnect")
+	}
+}
+
+func (c *Client) Name() string  { return c.opts.Name }
+func (c *Client) BotID() string { return c.opts.BotID }
+func (c *Client) Connected() bool {
+	return c.connected.Load()
+}
+
+func (c *Client) Start(parent context.Context) error {
+	if strings.TrimSpace(c.opts.BotID) == "" || strings.TrimSpace(c.opts.BotSecret) == "" {
+		return errors.New("wecom: bot_id and bot_secret are required")
+	}
+	c.ctx, c.cancel = context.WithCancel(parent)
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.connectLoop()
+	}()
+	return nil
+}
+
+func (c *Client) Stop() error {
+	c.stopOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+		c.writeMu.Lock()
+		conn := c.conn
+		c.writeMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		c.wg.Wait()
+	})
+	return nil
+}
+
+func (c *Client) nextReqID(prefix string) string {
+	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixMilli(), c.reqSeq.Add(1))
+}
+
+func (c *Client) emitStatus(status string, err error) {
+	if c.opts.OnStatus != nil {
+		c.opts.OnStatus(c.opts.Name, status, err)
+	}
+}
+
+func (c *Client) connectLoop() {
+	backoff := time.Second
+	for {
+		if c.ctx.Err() != nil {
+			return
+		}
+		started := time.Now()
+		err := c.runOnce()
+		c.setOnline(false)
+		if c.ctx.Err() != nil {
+			c.emitStatus("stopped", nil)
+			return
+		}
+		if time.Since(started) > 2*wsPingInterval {
+			backoff = time.Second
+		}
+		if c.kickedByOther.Swap(false) && backoff < 10*time.Second {
+			backoff = 10 * time.Second
+		}
+		c.emitStatus("reconnecting", err)
+		slog.Warn("wecom ws disconnected, retrying", "bot", c.opts.Name, "backoff", backoff, "err", err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-c.ctx.Done():
+			timer.Stop()
+			return
+		}
+		backoff *= 2
+		if backoff > wsMaxBackoff {
+			backoff = wsMaxBackoff
+		}
+	}
+}
+
+func (c *Client) runOnce() error {
+	slog.Info("wecom ws dialing", "bot", c.opts.Name, "url", c.opts.WSURL)
+	conn, _, err := websocket.DefaultDialer.DialContext(c.ctx, c.opts.WSURL, nil)
+	if err != nil {
+		return fmt.Errorf("dial: %w", err)
+	}
+
+	c.writeMu.Lock()
+	c.conn = conn
+	c.writeMu.Unlock()
+
+	defer func() {
+		c.writeMu.Lock()
+		c.conn = nil
+		c.writeMu.Unlock()
+		_ = conn.Close()
+		c.drainPendingAcks(errors.New("wecom: connection closed"))
+	}()
+
+	subReqID := c.nextReqID("aibot_subscribe")
+	subFrame := map[string]any{
+		"cmd":     "aibot_subscribe",
+		"headers": map[string]string{"req_id": subReqID},
+		"body": map[string]string{
+			"bot_id": c.opts.BotID,
+			"secret": c.opts.BotSecret,
+		},
+	}
+	if err := c.writeJSON(c.ctx, subFrame); err != nil {
+		return fmt.Errorf("subscribe write: %w", err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	var subResp Frame
+	if err := conn.ReadJSON(&subResp); err != nil {
+		return fmt.Errorf("subscribe read: %w", err)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	if subResp.Headers.ReqID != subReqID {
+		return errors.New("wecom: invalid subscription ACK")
+	}
+	if subResp.ErrCode == nil || *subResp.ErrCode != 0 {
+		code := -1
+		if subResp.ErrCode != nil {
+			code = *subResp.ErrCode
+		}
+		return fmt.Errorf("subscribe rejected: errcode=%d", code)
+	}
+
+	c.missedPong.Store(0)
+	c.setOnline(true)
+	c.emitStatus("connected", nil)
+	slog.Info("wecom ws subscribed", "bot", c.opts.Name, "bot_id", maskBotID(c.opts.BotID))
+
+	hbCtx, hbCancel := context.WithCancel(c.ctx)
+	defer hbCancel()
+	go c.heartbeat(hbCtx, conn)
+
+	for {
+		if c.ctx.Err() != nil {
+			return c.ctx.Err()
+		}
+		_ = conn.SetReadDeadline(time.Now().Add((wsMaxMissedPong + 2) * wsPingInterval))
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return fmt.Errorf("read: %w", err)
+		}
+		var frame Frame
+		if err := json.Unmarshal(raw, &frame); err != nil {
+			slog.Warn("wecom ws invalid json frame", "bot", c.opts.Name, "err", err)
+			continue
+		}
+		c.handleFrame(frame)
+	}
+}
+
+func (c *Client) heartbeat(ctx context.Context, conn *websocket.Conn) {
+	ticker := time.NewTicker(wsPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if c.missedPong.Load() >= wsMaxMissedPong {
+				slog.Warn("wecom ws heartbeat missed threshold, closing", "bot", c.opts.Name)
+				_ = conn.Close()
+				return
+			}
+			c.missedPong.Add(1)
+			ping := map[string]any{
+				"cmd":     "ping",
+				"headers": map[string]string{"req_id": c.nextReqID("ping")},
+			}
+			if err := c.writeJSON(ctx, ping); err != nil {
+				slog.Warn("wecom ws ping failed", "bot", c.opts.Name, "err", err)
+				_ = conn.Close()
+				return
+			}
+		}
+	}
+}
+
+func (c *Client) drainPendingAcks(err error) {
+	var keys []any
+	c.pendingAcks.Range(func(k, v any) bool {
+		if ch, ok := v.(chan ackResult); ok {
+			select {
+			case ch <- ackResult{err: err}:
+			default:
+			}
+		}
+		keys = append(keys, k)
+		return true
+	})
+	for _, k := range keys {
+		c.pendingAcks.Delete(k)
+	}
+}
+
+func (c *Client) handleFrame(frame Frame) {
+	switch frame.Cmd {
+	case "aibot_msg_callback":
+		c.handleMsgCallback(frame)
+	case "aibot_event_callback":
+		c.handleEventCallback(frame)
+	case "":
+		reqID := frame.Headers.ReqID
+		if strings.HasPrefix(reqID, "ping_") {
+			if frame.ErrCode != nil && *frame.ErrCode != 0 {
+				c.closeCurrent()
+				return
+			}
+			c.missedPong.Store(0)
+			return
+		}
+		var ackErr error
+		if frame.ErrCode == nil {
+			ackErr = errors.New("wecom: missing ACK status")
+		} else if *frame.ErrCode != 0 {
+			ackErr = fmt.Errorf("wecom ack errcode=%d", *frame.ErrCode)
+		}
+		if chVal, ok := c.pendingAcks.LoadAndDelete(reqID); ok {
+			if ch, ok := chVal.(chan ackResult); ok {
+				select {
+				case ch <- ackResult{frame: frame, err: ackErr}:
+				default:
+				}
+			}
+		}
+	default:
+		slog.Debug("wecom ws ignoring cmd", "bot", c.opts.Name, "cmd", frame.Cmd)
+	}
+}
+
+func (c *Client) handleMsgCallback(frame Frame) {
+	var body MsgCallbackBody
+	if err := json.Unmarshal(frame.Body, &body); err != nil {
+		slog.Warn("wecom ws parse msg callback failed", "bot", c.opts.Name, "err", err)
+		return
+	}
+	if body.CreateTime > 0 {
+		ts := body.CreateTime
+		if ts > 1e12 {
+			ts /= 1000
+		}
+		if time.Since(time.Unix(ts, 0)) > wsMaxMessageAge {
+			slog.Debug("wecom ws dropping stale message", "bot", c.opts.Name, "msgid", body.MsgID)
+			return
+		}
+	}
+	chatID := strings.TrimSpace(body.ChatID)
+	if body.ChatType == "group" && chatID == "" {
+		return
+	}
+	if chatID == "" {
+		chatID = body.From.UserID
+	}
+	rctx := ReplyContext{
+		ReqID:    frame.Headers.ReqID,
+		ChatID:   chatID,
+		ChatType: body.ChatType,
+		UserID:   body.From.UserID,
+	}
+
+	key := [2]string{chatID, body.From.UserID}
+	c.orderMu.Lock()
+	prev := c.tails[key]
+	next := make(chan struct{})
+	c.tails[key] = next
+	c.orderMu.Unlock()
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		release := sync.OnceFunc(func() {
+			c.orderMu.Lock()
+			if c.tails[key] == next {
+				delete(c.tails, key)
+			}
+			close(next)
+			c.orderMu.Unlock()
+		})
+		defer release()
+		if prev != nil {
+			select {
+			case <-prev:
+			case <-c.ctx.Done():
+				return
+			}
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("wecom message handler panic recovered",
+					"bot", c.opts.Name, "msgid", body.MsgID, "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
+		msg := c.buildIncomingMessage(&body, rctx)
+		if msg == nil {
+			return
+		}
+		msg.release = release
+		if c.opts.OnMessage != nil {
+			c.opts.OnMessage(c, msg)
+		}
+	}()
+}
+
+func (c *Client) handleEventCallback(frame Frame) {
+	var body EventCallbackBody
+	if err := json.Unmarshal(frame.Body, &body); err != nil {
+		slog.Warn("wecom ws parse event callback failed", "bot", c.opts.Name, "err", err)
+		return
+	}
+	switch body.Event.EventType {
+	case "feedback_event":
+		fb := body.Event.FeedbackEvent
+		if fb == nil || fb.ID == "" || c.opts.OnFeedback == nil {
+			return
+		}
+		chatID := strings.TrimSpace(body.ChatID)
+		if chatID == "" {
+			chatID = body.From.UserID
+		}
+		ev := &FeedbackEvent{
+			BotName:    c.opts.Name,
+			MsgID:      body.MsgID,
+			ChatID:     chatID,
+			ChatType:   body.ChatType,
+			Voter:      body.From.UserID,
+			StreamID:   fb.ID,
+			Rating:     fb.Type,
+			Reasons:    fb.InaccurateReasonList,
+			Comment:    CleanText(fb.Content),
+			CreateTime: body.CreateTime,
+		}
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("wecom feedback handler panic recovered",
+						"bot", c.opts.Name, "panic", r, "stack", string(debug.Stack()))
+				}
+			}()
+			c.opts.OnFeedback(c, ev)
+		}()
+	case "disconnected_event":
+		c.kickedByOther.Store(true)
+		c.closeCurrent()
+		slog.Warn("wecom ws server sent disconnected_event (another instance may be using the same bot_id; backing off 10s)", "bot", c.opts.Name)
+	default:
+		slog.Debug("wecom ws ignoring event", "bot", c.opts.Name, "event", body.Event.EventType)
+	}
+}
+
+type mediaRef struct {
+	payload   MediaPayload
+	kind      string
+	fromQuote bool
+}
+
+func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) *IncomingMessage {
+	var curTexts, quoteTexts []string
+	var refs []mediaRef
+	fromVoice := body.MsgType == "voice"
+
+	addText := func(dst *[]string, s string) {
+		if t := CleanText(s); t != "" {
+			*dst = append(*dst, t)
+		}
+	}
+	addMedia := func(p *MediaPayload, kind string, fromQuote bool) {
+		if p != nil && strings.TrimSpace(p.URL) != "" {
+			refs = append(refs, mediaRef{payload: *p, kind: kind, fromQuote: fromQuote})
+		}
+	}
+
+	if body.Mixed != nil && len(body.Mixed.MsgItem) > 0 {
+		for _, item := range body.Mixed.MsgItem {
+			switch item.MsgType {
+			case "text":
+				if item.Text != nil {
+					addText(&curTexts, item.Text.Content)
+				}
+			case "image":
+				addMedia(item.Image, "image", false)
+			case "file":
+				addMedia(item.File, "file", false)
+			}
+		}
+		// Some callbacks carry top-level file/image alongside mixed items.
+		if body.MsgType == "file" {
+			addMedia(body.File, "file", false)
+		}
+		if body.MsgType == "image" {
+			addMedia(body.Image, "image", false)
+		}
+	} else {
+		switch body.MsgType {
+		case "voice":
+			addText(&curTexts, body.Voice.EffectiveText())
+		default:
+			addText(&curTexts, body.Text.Content)
+		}
+		addMedia(body.Image, "image", false)
+		if body.MsgType == "file" {
+			addMedia(body.File, "file", false)
+		}
+	}
+
+	hasQuote := body.Quote != nil
+	if q := body.Quote; q != nil {
+		switch q.MsgType {
+		case "text":
+			if q.Text != nil {
+				addText(&quoteTexts, q.Text.Content)
+			}
+		case "voice":
+			if q.Voice != nil {
+				addText(&quoteTexts, q.Voice.Content)
+			}
+		case "image":
+			addMedia(q.Image, "image", true)
+			quoteTexts = append(quoteTexts, "[引用图片]")
+		case "file":
+			addMedia(q.File, "file", true)
+			quoteTexts = append(quoteTexts, "[引用文件]")
+		case "mixed":
+			if q.Mixed != nil {
+				for _, item := range q.Mixed.MsgItem {
+					switch item.MsgType {
+					case "text":
+						if item.Text != nil {
+							addText(&quoteTexts, item.Text.Content)
+						}
+					case "image":
+						addMedia(item.Image, "image", true)
+						quoteTexts = append(quoteTexts, "[引用图片]")
+					case "file":
+						addMedia(item.File, "file", true)
+						quoteTexts = append(quoteTexts, "[引用文件]")
+					}
+				}
+			}
+		}
+	}
+
+	rawText := strings.Join(curTexts, "\n")
+	text := rawText
+	if body.ChatType == "group" {
+		text = StripLeadingMention(rawText, c.opts.BotID, body.AibotID)
+	} else {
+		text = CleanText(rawText)
+	}
+	quoteText := strings.Join(quoteTexts, "\n")
+
+	if text == "" && quoteText == "" && len(refs) == 0 {
+		return nil
+	}
+	return &IncomingMessage{
+		BotName:    c.opts.Name,
+		BotID:      c.opts.BotID,
+		MsgID:      body.MsgID,
+		ChatID:     rctx.ChatID,
+		ChatType:   body.ChatType,
+		UserID:     body.From.UserID,
+		Text:       text,
+		RawText:    rawText,
+		QuoteText:  quoteText,
+		HasQuote:   hasQuote,
+		FromVoice:  fromVoice,
+		CreateTime: body.CreateTime,
+		media:      refs,
+		ReplyCtx:   rctx,
+	}
+}
+
+func (c *Client) writeJSON(ctx context.Context, frame any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.conn == nil {
+		return errors.New("wecom: not connected")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = c.conn.SetWriteDeadline(deadline)
+	defer c.conn.SetWriteDeadline(time.Time{})
+	err := c.conn.WriteJSON(frame)
+	if err != nil {
+		_ = c.conn.Close()
+	}
+	return err
+}
+
+// ReplyStreamFrame sends one aibot_respond_msg stream frame.
+// Final frames wait briefly for a transient WS reconnect so completed answers are not lost.
+func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, streamID, content string, finish, attachFeedback bool) error {
+	if rctx.ReqID == "" || streamID == "" || content == "" {
+		return errors.New("wecom: invalid stream reply parameters")
+	}
+	if finish {
+		if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
+			return err
+		}
+	}
+	if !finish {
+		if !c.Connected() {
+			return errOffline
+		}
+		if !c.pacer.TryProgress(rctx.ChatID) {
+			return errThrottled
+		}
+	} else if err := c.pacer.Wait(ctx, rctx.ChatID); err != nil {
+		return err
+	}
+	streamBody := map[string]any{
+		"id":      streamID,
+		"finish":  finish,
+		"content": RepairBoldFlanking(RedactSecrets(content)),
+	}
+	if attachFeedback {
+		streamBody["feedback"] = map[string]string{"id": streamID}
+	}
+	frame := map[string]any{
+		"cmd":     "aibot_respond_msg",
+		"headers": map[string]string{"req_id": rctx.ReqID},
+		"body": map[string]any{
+			"msgtype": "stream",
+			"stream":  streamBody,
+		},
+	}
+	// Only reset the shared WS on an ambiguous final-frame ACK; a timed-out
+	// progress frame is isolated to its own StreamResponder instead of dropping
+	// every active group on this connection.
+	return c.writeAndWaitAck(ctx, frame, rctx.ReqID, wsAckTimeout, finish && !rctx.statusOnly)
+}
+
+// ReplyText sends a quick single-frame final stream reply.
+func (c *Client) ReplyText(ctx context.Context, rctx ReplyContext, content string) error {
+	return c.ReplyStreamFrame(ctx, rctx, c.nextReqID("reply"), content, true, false)
+}
+
+// SendMarkdownConfirmed sends proactive markdown messages via aibot_send_msg,
+// chunked safely under WeCom's 2000-byte limit with per-chunk ACK verification.
+func (c *Client) SendMarkdownConfirmed(ctx context.Context, chatID, content string) (int, int, error) {
+	if chatID == "" || content == "" {
+		return 0, 0, errors.New("wecom: invalid proactive send parameters")
+	}
+	parts := SplitByBytes(RepairBoldFlanking(RedactSecrets(content)), wsChunkMaxBytes)
+	for i, part := range parts {
+		if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
+			return i, len(parts), err
+		}
+		if err := c.pacer.Wait(ctx, chatID); err != nil {
+			return i, len(parts), err
+		}
+		reqID := c.nextReqID("aibot_send_msg")
+		frame := map[string]any{
+			"cmd":     "aibot_send_msg",
+			"headers": map[string]string{"req_id": reqID},
+			"body": map[string]any{
+				"chatid":  chatID,
+				"msgtype": "markdown",
+				"markdown": map[string]string{
+					"content": part,
+				},
+			},
+		}
+		partCtx, cancel := context.WithTimeout(ctx, wsPartWaitBudget)
+		err := c.writeAndWaitAck(partCtx, frame, reqID, wsAckTimeout, false)
+		cancel()
+		if err != nil {
+			return i, len(parts), err
+		}
+	}
+	return len(parts), len(parts), nil
+}
+
+func (c *Client) writeAndWaitAck(ctx context.Context, frame any, reqID string, timeout time.Duration, resetOnExpire bool) error {
+	if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
+		return err
+	}
+	ch := make(chan ackResult, 1)
+	if _, busy := c.pendingAcks.LoadOrStore(reqID, ch); busy {
+		return errors.New("wecom: duplicate pending ACK")
+	}
+	c.writeMu.Lock()
+	original := c.conn
+	c.writeMu.Unlock()
+	if err := c.writeJSON(ctx, frame); err != nil {
+		c.pendingAcks.Delete(reqID)
+		return err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case res := <-ch:
+		return res.err
+	case <-ctx.Done():
+		c.expireAck(reqID, original, resetOnExpire)
+		return ctx.Err()
+	case <-timer.C:
+		c.expireAck(reqID, original, resetOnExpire)
+		return ErrAckTimeout
+	}
+}
+
+func maskBotID(id string) string {
+	r := []rune(strings.TrimSpace(id))
+	if len(r) <= 10 {
+		return "***"
+	}
+	return string(r[:6]) + "..." + string(r[len(r)-4:])
+}
+
+// LoadMedia runs only after deduplication, authorization and scheduler admission.
+func (m *IncomingMessage) LoadMedia(ctx context.Context) error {
+	if len(m.media) > 8 {
+		return errors.New("每次最多接收 8 个附件")
+	}
+	refs := m.media
+	if len(refs) > 0 {
+		dlCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		for i, ref := range refs {
+			data, name, mime, err := DownloadMedia(dlCtx, ref.payload.URL, ref.payload.Aeskey, ref.payload.FileName)
+			if err != nil {
+				return errors.New("附件下载或解密失败，请重新发送")
+			}
+			if name == "" {
+				if ref.kind == "image" {
+					name = fmt.Sprintf("image_%d%s", i+1, ImageExtForMime(mime))
+				} else {
+					name = fmt.Sprintf("attachment_%d.bin", i+1)
+				}
+			}
+			att := MediaAttachment{
+				Kind:      ref.kind,
+				FileName:  name,
+				MimeType:  mime,
+				Data:      data,
+				FromQuote: ref.fromQuote,
+			}
+			if ref.kind == "image" {
+				m.Images = append(m.Images, att)
+			} else {
+				m.Files = append(m.Files, att)
+			}
+		}
+	}
+
+	m.media = nil
+	return nil
+}
+
+// Progress and final frames share the callback req_id. Reset the connection
+// only when requested (e.g., an ambiguous final-frame ACK); non-critical
+// progress timeouts detach only their own StreamResponder to proactive send.
+func (c *Client) expireAck(id string, original *websocket.Conn, resetConn bool) {
+	c.pendingAcks.Delete(id)
+	if !resetConn || strings.HasPrefix(id, "aibot_send_msg_") {
+		return
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.conn != nil && c.conn == original {
+		c.setOnline(false)
+		_ = original.Close()
+	}
+}
+func (c *Client) closeCurrent() {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+}

@@ -1,0 +1,45 @@
+package bot
+
+import (
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
+)
+
+// Match known credentials even if an agent echoed a bare value without a label.
+// A reload can leave the old identity connected until the next process restart.
+func credentialFilter(cfg *config.Config, live map[string]botRuntimeConfig) *strings.Replacer {
+	var values []string
+	for _, bc := range cfg.Bots {
+		values = append(values, bc.BotID, bc.BotSecret)
+	}
+	for _, rt := range live {
+		values = append(values, rt.botID, rt.botSecret)
+	}
+	for _, key := range cfg.ReadOnlyMCPBearerEnvVars() {
+		values = append(values, os.Getenv(key))
+	}
+	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+	var pairs []string
+	for _, value := range values {
+		// Very short strings (e.g. test fixtures) must not corrupt ordinary words.
+		// Labeled credentials are redacted independently of length by ReplyText.
+		if len(value) >= 8 {
+			pairs = append(pairs, value, "[REDACTED]")
+		}
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func (b *Bot) replyText(text string, original bool) string {
+	b.cfgMu.RLock()
+	filter := b.credentialFilter
+	b.cfgMu.RUnlock()
+	if filter != nil {
+		text = filter.Replace(text)
+	}
+	return wecom.ReplyText(text, original)
+}

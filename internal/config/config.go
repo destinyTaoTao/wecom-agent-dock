@@ -1,0 +1,684 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultWSURL            = "wss://openws.work.weixin.qq.com"
+	DefaultAgent            = "codex"
+	DefaultRole             = "dev"
+	DefaultDMPolicy         = "admin_only"
+	DefaultGroupMode        = "restricted"
+	DefaultMaxGlobal        = 4
+	DefaultMaxPerGroup      = 3
+	DefaultMaxQueuePerUser  = 3
+	DefaultTurnTimeoutSec   = 600
+	DefaultRateLimitPerMin  = 6
+	DefaultSyncTTLMinutes   = 5
+	DefaultCleanupTmpDays   = 7
+	DefaultCleanupSessDays  = 14
+	DefaultProgressInterval = 12
+	DefaultSessionIdleMins  = 120
+	DefaultSessionMaxTurns  = 20
+	DefaultMentionMode      = "always"
+	DefaultMaxWarmSessions  = 4
+	DefaultWarmIdleMinutes  = 10
+	DefaultHealthAddr       = "127.0.0.1:18900"
+	DefaultLogMaxSizeMB     = 10
+	DefaultLogMaxBackups    = 3
+)
+
+type ReadOnlyServer struct {
+	BearerEnv     string   `yaml:"bearer_token_env_var"`
+	DisabledTools []string `yaml:"disabled_tools"`
+	URL           string   `yaml:"url"`
+	Tools         []string `yaml:"tools"`
+	Scopes        []string `yaml:"scopes"` // optional environment/context keywords (empty = always mounted in restricted mode)
+}
+type Config struct {
+	RepoPatterns                []string                  `yaml:"repo_patterns"`
+	Access                      AccessConfig              `yaml:"access"`
+	TrustedStateDirs            []string                  `yaml:"trusted_state_dirs"`
+	ReadOnlySkills              map[string]string         `yaml:"read_only_skills"`
+	ReadOnlySkillTriggers       map[string][]string       `yaml:"read_only_skill_triggers"` // optional keyword rules per skill (use "a+b" for AND)
+	ReadOnlyMCP                 map[string]ReadOnlyServer `yaml:"read_only_mcp"`
+	TrustedSkillExcludePrefixes []string                  `yaml:"trusted_skill_exclude_prefixes"` // excluded when mirroring trusted skills
+	DataDir                     string                    `yaml:"data_dir"`
+	ProjectRoot                 string                    `yaml:"project_root"`
+	Admins                      []string                  `yaml:"admins"`
+	AdminDisplayName            string                    `yaml:"admin_display_name"`
+	DMPolicy                    string                    `yaml:"dm_policy"`  // admin_only | allowlist | open
+	GroupMode                   string                    `yaml:"group_mode"` // restricted (default) | trusted
+	AllowedDMUsers              []string                  `yaml:"allowed_dm_users"`
+	DefaultAgent                string                    `yaml:"default_agent"` // codex | claude | opencode
+	DefaultRole                 string                    `yaml:"default_role"`  // dev | pm | qa
+	WorkOnly                    *bool                     `yaml:"work_only"`     // default true: politely refuse non-work chatter from non-admins in group chats
+	MentionMode                 string                    `yaml:"mention_mode"`  // always | detached | never
+	ShowFooter                  *bool                     `yaml:"show_footer"`   // default true: compact 1-line latency/engine/hint footer
+	Bots                        []BotConfig               `yaml:"bots"`
+	Repos                       map[string]string         `yaml:"repos"`
+	Concurrency                 ConcurrencyConfig         `yaml:"concurrency"`
+	Sync                        SyncConfig                `yaml:"sync"`
+	Agents                      AgentsConfig              `yaml:"agents"`
+	Observability               ObservabilityConfig       `yaml:"observability"`
+	Logging                     LoggingConfig             `yaml:"logging"`
+}
+
+type BotConfig struct {
+	Name            string   `yaml:"name"`
+	BotID           string   `yaml:"bot_id"`
+	BotSecret       string   `yaml:"bot_secret"`
+	CredentialsFile string   `yaml:"credentials_file"`
+	WSURL           string   `yaml:"ws_url"`
+	DefaultAgent    string   `yaml:"default_agent"`
+	AllowFrom       []string `yaml:"allow_from"`
+}
+
+type ConcurrencyConfig struct {
+	MergeWindowMS           int `yaml:"merge_window_ms"` // 0 disables screenshot + text coalescing
+	MaxGlobal               int `yaml:"max_global"`
+	MaxPerGroup             int `yaml:"max_per_group"`
+	MaxQueuePerUser         int `yaml:"max_queue_per_user"`
+	TurnTimeoutSeconds      int `yaml:"turn_timeout_seconds"`
+	RateLimitPerMin         int `yaml:"rate_limit_per_min"`
+	ProgressIntervalSeconds int `yaml:"progress_interval_seconds"`
+	MaxWarmSessions         int `yaml:"max_warm_sessions"` // LRU warm persistent sessions (0 disables warm pool)
+	WarmIdleMinutes         int `yaml:"warm_idle_minutes"` // idle timeout before reaping a warm session process
+}
+
+type SyncConfig struct {
+	TTLMinutes         int `yaml:"ttl_minutes"`
+	CleanupTmpDays     int `yaml:"cleanup_tmp_days"`
+	CleanupSessionDays int `yaml:"cleanup_session_days"`
+	SessionIdleMinutes int `yaml:"session_idle_minutes"` // auto-start fresh session after idle timeout (0 = never expire by idle)
+	SessionMaxTurns    int `yaml:"session_max_turns"`    // auto-rotate session after N turns to keep responses fast (0 = unlimited)
+}
+
+type AgentsConfig struct {
+	Codex    CodexConfig    `yaml:"codex"`
+	Claude   ClaudeConfig   `yaml:"claude"`
+	OpenCode OpenCodeConfig `yaml:"opencode"`
+}
+
+type CodexConfig struct {
+	Binary      string            `yaml:"binary"`
+	Model       string            `yaml:"model"`
+	Effort      string            `yaml:"effort"`       // low | medium | high | xhigh
+	SandboxMode string            `yaml:"sandbox_mode"` // yolo | workspace-write | read-only (default)
+	CodexHome   string            `yaml:"codex_home"`   // empty = use default ~/.codex
+	ExtraArgs   []string          `yaml:"extra_args"`
+	Env         map[string]string `yaml:"env"`
+}
+
+type ClaudeConfig struct {
+	UseModelSettings bool              `yaml:"use_model_settings"`
+	Binary           string            `yaml:"binary"`
+	Model            string            `yaml:"model"`
+	Effort           string            `yaml:"effort"`          // low | medium | high | xhigh | max
+	PermissionMode   string            `yaml:"permission_mode"` // bypassPermissions | dontAsk (default) | plan | auto
+	ExtraArgs        []string          `yaml:"extra_args"`
+	Env              map[string]string `yaml:"env"`
+}
+
+type OpenCodeConfig struct {
+	Binary    string            `yaml:"binary"`
+	Model     string            `yaml:"model"` // provider/model
+	AgentName string            `yaml:"agent_name"`
+	ExtraArgs []string          `yaml:"extra_args"`
+	Env       map[string]string `yaml:"env"`
+}
+
+type ObservabilityConfig struct {
+	HealthAddr string `yaml:"health_addr"` // loopback HTTP endpoint e.g. "127.0.0.1:18900" (empty or "off" disables)
+}
+
+type LoggingConfig struct {
+	Level      string `yaml:"level"` // debug | info | warn | error
+	File       string `yaml:"file"`
+	MaxSizeMB  int    `yaml:"max_size_mb"`
+	MaxBackups int    `yaml:"max_backups"`
+}
+
+var envPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// ExpandEnvVars replaces ${VAR} placeholders using current environment values.
+func ExpandEnvVars(raw []byte) []byte {
+	return envPattern.ReplaceAllFunc(raw, func(match []byte) []byte {
+		sub := envPattern.FindSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		if val, ok := os.LookupEnv(string(sub[1])); ok {
+			return []byte(val)
+		}
+		return match
+	})
+}
+
+// ExpandHome replaces a leading "~/" or "~\" with the current user's home dir.
+func ExpandHome(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return filepath.Clean(p)
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func (c *Config) WorkOnlyEnabled() bool {
+	return c.WorkOnly == nil || *c.WorkOnly
+}
+
+func (c *Config) ShowFooterEnabled() bool {
+	return c.ShowFooter == nil || *c.ShowFooter
+}
+
+func (c *Config) IsTrustedGroupMode() bool {
+	return strings.EqualFold(strings.TrimSpace(c.GroupMode), "trusted")
+}
+
+func DefaultConfig() *Config {
+	return &Config{
+		DataDir:      ExpandHome("~/.wecom-agent-dock"),
+		DMPolicy:     DefaultDMPolicy,
+		GroupMode:    DefaultGroupMode,
+		DefaultAgent: DefaultAgent,
+		DefaultRole:  DefaultRole,
+		WorkOnly:     boolPtr(true),
+		MentionMode:  DefaultMentionMode,
+		ShowFooter:   boolPtr(true),
+		Repos:        map[string]string{},
+		Concurrency: ConcurrencyConfig{
+			MergeWindowMS:           800,
+			MaxGlobal:               DefaultMaxGlobal,
+			MaxPerGroup:             DefaultMaxPerGroup,
+			MaxQueuePerUser:         DefaultMaxQueuePerUser,
+			TurnTimeoutSeconds:      DefaultTurnTimeoutSec,
+			RateLimitPerMin:         DefaultRateLimitPerMin,
+			ProgressIntervalSeconds: DefaultProgressInterval,
+			MaxWarmSessions:         DefaultMaxWarmSessions,
+			WarmIdleMinutes:         DefaultWarmIdleMinutes,
+		},
+		Sync: SyncConfig{
+			TTLMinutes:         DefaultSyncTTLMinutes,
+			CleanupTmpDays:     DefaultCleanupTmpDays,
+			CleanupSessionDays: DefaultCleanupSessDays,
+			SessionIdleMinutes: DefaultSessionIdleMins,
+			SessionMaxTurns:    DefaultSessionMaxTurns,
+		},
+		Agents: AgentsConfig{
+			Codex: CodexConfig{
+				Binary:      "codex",
+				SandboxMode: "read-only",
+			},
+			Claude: ClaudeConfig{
+				Binary:         "claude",
+				PermissionMode: "dontAsk",
+			},
+			OpenCode: OpenCodeConfig{
+				Binary: "opencode",
+			},
+		},
+		Observability: ObservabilityConfig{
+			HealthAddr: DefaultHealthAddr,
+		},
+		Logging: LoggingConfig{
+			Level:      "info",
+			MaxSizeMB:  DefaultLogMaxSizeMB,
+			MaxBackups: DefaultLogMaxBackups,
+		},
+	}
+}
+
+func Load(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+	cfg, err := Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	for i := range cfg.Bots {
+		if err := cfg.Bots[i].loadCredentials(filepath.Dir(path)); err != nil {
+			return nil, fmt.Errorf("config: bots[%d]: %w", i, err)
+		}
+	}
+	return cfg, nil
+}
+
+func Parse(raw []byte) (*Config, error) {
+	cfg := DefaultConfig()
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse yaml: %w", err)
+	}
+	// Parse the structure first. A backslash, quote, #, or embedded newline
+	// from the environment must remain data, never a new YAML directive.
+	rememberBotKeys(&doc)
+	expandValues(&doc)
+	if err := doc.Decode(cfg); err != nil {
+		// yaml.TypeError includes snippets of the input and expanded credentials.
+		return nil, errors.New("config: invalid YAML field type or duplicate key")
+	}
+	cfg.ApplyDefaults()
+	return cfg, nil
+}
+
+func (c *Config) ApplyDefaults() {
+	c.Access.WeComCLI = ExpandHome(c.Access.WeComCLI)
+	if strings.TrimSpace(c.DataDir) == "" {
+		c.DataDir = ExpandHome("~/.wecom-agent-dock")
+	} else {
+		c.DataDir = ExpandHome(c.DataDir)
+	}
+	if strings.TrimSpace(c.ProjectRoot) != "" {
+		c.ProjectRoot = ExpandHome(c.ProjectRoot)
+	}
+	c.DMPolicy = normalizeDMPolicy(c.DMPolicy)
+	switch strings.ToLower(strings.TrimSpace(c.GroupMode)) {
+	case "trusted", "restricted":
+		c.GroupMode = strings.ToLower(strings.TrimSpace(c.GroupMode))
+	default:
+		c.GroupMode = DefaultGroupMode
+	}
+	c.DefaultAgent = NormalizeAgent(c.DefaultAgent)
+	if c.DefaultAgent == "" {
+		c.DefaultAgent = DefaultAgent
+	}
+	c.DefaultRole = NormalizeRole(c.DefaultRole)
+	if c.DefaultRole == "" {
+		c.DefaultRole = DefaultRole
+	}
+	if c.WorkOnly == nil {
+		c.WorkOnly = boolPtr(true)
+	}
+	if c.ShowFooter == nil {
+		c.ShowFooter = boolPtr(true)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.MentionMode)) {
+	case "always", "detached", "never":
+		c.MentionMode = strings.ToLower(strings.TrimSpace(c.MentionMode))
+	default:
+		c.MentionMode = DefaultMentionMode
+	}
+	if c.Repos == nil {
+		c.Repos = map[string]string{}
+	}
+	for k, v := range c.Repos {
+		c.Repos[k] = ExpandHome(v)
+	}
+
+	if c.Concurrency.MaxGlobal <= 0 {
+		c.Concurrency.MaxGlobal = DefaultMaxGlobal
+	}
+	if c.Concurrency.MaxPerGroup <= 0 {
+		c.Concurrency.MaxPerGroup = DefaultMaxPerGroup
+	}
+	if c.Concurrency.MaxPerGroup > c.Concurrency.MaxGlobal {
+		c.Concurrency.MaxPerGroup = c.Concurrency.MaxGlobal
+	}
+	if c.Concurrency.MaxQueuePerUser <= 0 {
+		c.Concurrency.MaxQueuePerUser = DefaultMaxQueuePerUser
+	}
+	if c.Concurrency.TurnTimeoutSeconds <= 0 {
+		c.Concurrency.TurnTimeoutSeconds = DefaultTurnTimeoutSec
+	}
+	if c.Concurrency.RateLimitPerMin <= 0 {
+		c.Concurrency.RateLimitPerMin = DefaultRateLimitPerMin
+	}
+	if c.Concurrency.ProgressIntervalSeconds <= 0 {
+		c.Concurrency.ProgressIntervalSeconds = DefaultProgressInterval
+	}
+	if c.Concurrency.MaxWarmSessions < 0 {
+		c.Concurrency.MaxWarmSessions = DefaultMaxWarmSessions
+	}
+	if c.Concurrency.WarmIdleMinutes <= 0 {
+		c.Concurrency.WarmIdleMinutes = DefaultWarmIdleMinutes
+	}
+
+	if c.Sync.TTLMinutes < 0 {
+		c.Sync.TTLMinutes = DefaultSyncTTLMinutes
+	}
+	if c.Sync.CleanupTmpDays <= 0 {
+		c.Sync.CleanupTmpDays = DefaultCleanupTmpDays
+	}
+	if c.Sync.CleanupSessionDays <= 0 {
+		c.Sync.CleanupSessionDays = DefaultCleanupSessDays
+	}
+	if c.Sync.SessionIdleMinutes < 0 {
+		c.Sync.SessionIdleMinutes = DefaultSessionIdleMins
+	}
+	if c.Sync.SessionMaxTurns < 0 {
+		c.Sync.SessionMaxTurns = DefaultSessionMaxTurns
+	}
+
+	if strings.TrimSpace(c.Agents.Codex.Binary) == "" {
+		c.Agents.Codex.Binary = "codex"
+	}
+	if strings.TrimSpace(c.Agents.Codex.SandboxMode) == "" {
+		c.Agents.Codex.SandboxMode = "read-only"
+	}
+	if strings.TrimSpace(c.Agents.Codex.CodexHome) != "" {
+		c.Agents.Codex.CodexHome = ExpandHome(c.Agents.Codex.CodexHome)
+	}
+	if strings.TrimSpace(c.Agents.Claude.Binary) == "" {
+		c.Agents.Claude.Binary = "claude"
+	}
+	if strings.TrimSpace(c.Agents.Claude.PermissionMode) == "" {
+		c.Agents.Claude.PermissionMode = "dontAsk"
+	}
+	if strings.TrimSpace(c.Agents.OpenCode.Binary) == "" {
+		c.Agents.OpenCode.Binary = "opencode"
+	}
+	if strings.TrimSpace(c.Logging.Level) == "" {
+		c.Logging.Level = "info"
+	}
+	if strings.TrimSpace(c.Logging.File) != "" {
+		c.Logging.File = ExpandHome(c.Logging.File)
+	}
+	if c.Logging.MaxSizeMB <= 0 {
+		c.Logging.MaxSizeMB = DefaultLogMaxSizeMB
+	}
+	if c.Logging.MaxBackups <= 0 {
+		c.Logging.MaxBackups = DefaultLogMaxBackups
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Observability.HealthAddr), "off") {
+		c.Observability.HealthAddr = ""
+	}
+
+	for i := range c.Bots {
+		if strings.TrimSpace(c.Bots[i].Name) == "" {
+			c.Bots[i].Name = fmt.Sprintf("bot-%d", i+1)
+		}
+		if strings.TrimSpace(c.Bots[i].WSURL) == "" {
+			c.Bots[i].WSURL = DefaultWSURL
+		}
+		if a := NormalizeAgent(c.Bots[i].DefaultAgent); a != "" {
+			c.Bots[i].DefaultAgent = a
+		} else {
+			c.Bots[i].DefaultAgent = c.DefaultAgent
+		}
+	}
+}
+
+var validMCPNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
+
+func validMCPServerName(name string) bool {
+	return validMCPNamePattern.MatchString(name) && !strings.Contains(name, "__")
+}
+
+// AllowedBearer restricts an MCP server's bearer token variable to a
+// server-scoped name derived from the server identifier, preventing unrelated
+// secrets (such as bot credentials or another server's token) from being
+// exposed to restricted agent subprocesses.
+func AllowedBearer(name, key string) bool {
+	if !validMCPServerName(name) || key == "" {
+		return false
+	}
+	prefix := strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+	switch key {
+	case prefix + "_TOKEN", prefix + "_MCP_TOKEN", prefix + "_API_TOKEN", prefix + "_BEARER_TOKEN":
+		return true
+	default:
+		return false
+	}
+}
+
+// ReadOnlyMCPBearerEnvVars returns deduplicated, sorted bearer token environment
+// variable names across all configured read_only_mcp servers (names only, never values),
+// used to strip upstream credentials from scoped CLI subprocess environments even when
+// a server is unselected or no MCP is mounted for the current turn.
+func (c *Config) ReadOnlyMCPBearerEnvVars() []string {
+	if c == nil || len(c.ReadOnlyMCP) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(c.ReadOnlyMCP))
+	out := make([]string, 0, len(c.ReadOnlyMCP))
+	for _, srv := range c.ReadOnlyMCP {
+		k := strings.TrimSpace(srv.BearerEnv)
+		if k == "" {
+			continue
+		}
+		norm := strings.ToUpper(k)
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, k)
+	}
+	slicesSortStrings(out)
+	return out
+}
+
+func slicesSortStrings(ss []string) {
+	for i := 1; i < len(ss); i++ {
+		for j := i; j > 0 && ss[j] < ss[j-1]; j-- {
+			ss[j], ss[j-1] = ss[j-1], ss[j]
+		}
+	}
+}
+
+// SelectReadOnlyMCP filters configured read-only MCP servers for a restricted
+// turn: servers without scopes are always included; scoped servers are included
+// when any scope token matches the group context/branch or current question.
+func (c *Config) SelectReadOnlyMCP(contextText, questionText string) map[string]ReadOnlyServer {
+	if len(c.ReadOnlyMCP) == 0 {
+		return nil
+	}
+	haystack := strings.ToLower(contextText + "\n" + questionText)
+	out := make(map[string]ReadOnlyServer, len(c.ReadOnlyMCP))
+	for name, srv := range c.ReadOnlyMCP {
+		if len(srv.Scopes) == 0 {
+			out[name] = srv
+			continue
+		}
+		for _, sc := range srv.Scopes {
+			if MatchesScopeToken(haystack, strings.ToLower(strings.TrimSpace(sc))) {
+				out[name] = srv
+				break
+			}
+		}
+	}
+	return out
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// MatchesScopeToken checks whether tokenLower appears in haystackLower with
+// ASCII alphanumeric word boundaries so tokens like "sit1" never match "sit10".
+func MatchesScopeToken(haystackLower, tokenLower string) bool {
+	return ScopeIndex(haystackLower, tokenLower) >= 0
+}
+
+// ScopeIndex returns the first matching whole scope token in a lower-case string.
+func ScopeIndex(haystackLower, tokenLower string) int {
+	if tokenLower == "" || haystackLower == "" {
+		return -1
+	}
+	startAlphaNum := isASCIIAlphaNum(tokenLower[0])
+	endAlphaNum := isASCIIAlphaNum(tokenLower[len(tokenLower)-1])
+	offset := 0
+	for offset <= len(haystackLower)-len(tokenLower) {
+		idx := strings.Index(haystackLower[offset:], tokenLower)
+		if idx < 0 {
+			return -1
+		}
+		pos := offset + idx
+		beforeOK := !startAlphaNum || pos == 0 || !isASCIIAlphaNum(haystackLower[pos-1])
+		end := pos + len(tokenLower)
+		afterOK := !endAlphaNum || end == len(haystackLower) || !isASCIIAlphaNum(haystackLower[end])
+		if beforeOK && afterOK {
+			return pos
+		}
+		offset = pos + 1
+	}
+	return -1
+}
+
+func (c *Config) ValidateForRun() error {
+	if err := c.validateAccess(); err != nil {
+		return err
+	}
+	for _, pattern := range c.RepoPatterns {
+		if !strings.Contains(pattern, "{name}") || !filepath.IsLocal(pattern) {
+			return errors.New("config: repo_patterns requires relative paths containing {name}")
+		}
+	}
+	if c.Concurrency.MergeWindowMS < 0 || c.Concurrency.MergeWindowMS > 3000 {
+		return errors.New("config: merge_window_ms must be 0..3000")
+	}
+	if len(c.Bots) == 0 {
+		return errors.New("config: at least one bot entry is required under 'bots'")
+	}
+	for name, description := range c.ReadOnlySkills {
+		if !filepath.IsLocal(name) || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" || strings.TrimSpace(description) == "" {
+			return errors.New("config: invalid read_only_skills entry")
+		}
+		root := filepath.Join(c.DataDir, "skills", name)
+		for _, path := range []string{filepath.Dir(root), root, filepath.Join(root, "SKILL.md")} {
+			info, err := os.Lstat(path)
+			if err != nil || info.Mode()&os.ModeSymlink != 0 || (path == filepath.Join(root, "SKILL.md") && !info.Mode().IsRegular()) {
+				return fmt.Errorf("config: invalid or missing local skill %s", name)
+			}
+		}
+	}
+	for name, patterns := range c.ReadOnlySkillTriggers {
+		if !filepath.IsLocal(name) || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" {
+			return errors.New("config: invalid read_only_skill_triggers entry")
+		}
+		for _, p := range patterns {
+			if strings.TrimSpace(p) == "" {
+				return errors.New("config: empty read_only_skill_triggers pattern")
+			}
+		}
+	}
+	for name, server := range c.ReadOnlyMCP {
+		if !validMCPServerName(name) {
+			return errors.New("config: invalid read_only_mcp server name")
+		}
+		if k := server.BearerEnv; k != "" && (!AllowedBearer(name, k) || strings.TrimSpace(os.Getenv(k)) == "") {
+			return errors.New("config: unsupported or missing read_only_mcp bearer environment variable")
+		}
+		for _, sc := range server.Scopes {
+			if strings.TrimSpace(sc) == "" {
+				return errors.New("config: empty read_only_mcp scope")
+			}
+		}
+		u, err := url.Parse(server.URL)
+		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || (u.Scheme != "https" && u.Scheme != "http") || len(server.Tools) == 0 {
+			return errors.New("config: read_only_mcp needs an HTTP endpoint and explicit tools")
+		}
+		seenTools := map[string]bool{}
+		for _, tool := range append(append([]string{}, server.Tools...), server.DisabledTools...) {
+			if seenTools[tool] {
+				return errors.New("config: duplicate or conflicting MCP tool")
+			}
+			seenTools[tool] = true
+			if tool == "" || strings.Contains(tool, "__") || strings.Trim(tool, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
+				return errors.New("config: exact MCP tool names required")
+			}
+		}
+	}
+	seenName := make(map[string]bool)
+	seenID := make(map[string]bool, len(c.Bots))
+	for i, b := range c.Bots {
+		if strings.TrimSpace(b.BotID) == "" || envPattern.MatchString(b.BotID) {
+			return fmt.Errorf("config: bots[%d] (%s) missing bot_id", i, b.Name)
+		}
+		if strings.TrimSpace(b.BotSecret) == "" || envPattern.MatchString(b.BotSecret) {
+			return fmt.Errorf("config: bots[%d] (%s) missing bot_secret", i, b.Name)
+		}
+		if seenName[b.Name] {
+			return errors.New("config: duplicate bot name")
+		}
+		seenName[b.Name] = true
+		if seenID[b.BotID] {
+			return fmt.Errorf("config: duplicate bot_id at bots[%d]", i)
+		}
+		seenID[b.BotID] = true
+	}
+	return nil
+}
+
+func (c *Config) ResolveRepoAlias(alias string) (string, bool) {
+	trimmed := strings.TrimSpace(alias)
+	if trimmed == "" {
+		return "", false
+	}
+	for k, v := range c.Repos {
+		if strings.EqualFold(k, trimmed) {
+			return v, true
+		}
+	}
+	if c.ProjectRoot != "" && !filepath.IsAbs(trimmed) && !strings.ContainsAny(trimmed, `/\`) && trimmed != "." && trimmed != ".." {
+		candidates := []string{filepath.Join(c.ProjectRoot, trimmed)}
+		for _, pattern := range c.RepoPatterns {
+			rel := strings.ReplaceAll(pattern, "{name}", trimmed)
+			if filepath.IsLocal(rel) {
+				candidates = append(candidates, filepath.Join(c.ProjectRoot, rel))
+			}
+		}
+		for _, cand := range candidates {
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				return filepath.Clean(cand), true
+			}
+		}
+	}
+	return "", false
+}
+
+func NormalizeAgent(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "codex", "gpt":
+		return "codex"
+	case "claude", "claude-code", "claudecode", "cc":
+		return "claude"
+	case "opencode", "oc":
+		return "opencode"
+	default:
+		return ""
+	}
+}
+
+func NormalizeRole(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "dev", "tech", "研发", "技术":
+		return "dev"
+	case "pm", "product", "产品", "业务":
+		return "pm"
+	case "qa", "test", "测试":
+		return "qa"
+	default:
+		return ""
+	}
+}
+
+func normalizeDMPolicy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "open", "allowlist", "admin_only":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return DefaultDMPolicy
+	}
+}

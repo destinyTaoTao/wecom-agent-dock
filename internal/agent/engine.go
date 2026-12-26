@@ -1,0 +1,223 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+)
+
+// Engine is the single intermediate abstraction layer hiding all Agent CLI
+// differences (flags, system prompt injection, JSONL formats, warm session
+// pooling, stale-session recovery) from upper layers.
+type Engine struct {
+	mu       sync.RWMutex
+	adapters map[string]Adapter
+	order    []string
+	pool     *SessionPool
+}
+
+func NewEngine(cfg config.AgentsConfig, poolOpts PoolOptions) *Engine {
+	e := &Engine{
+		adapters: make(map[string]Adapter),
+		pool:     NewSessionPool(poolOpts),
+	}
+	e.Register(NewCodexAdapter(cfg.Codex))
+	e.Register(NewClaudeAdapter(cfg.Claude))
+	e.Register(NewOpenCodeAdapter(cfg.OpenCode))
+	return e
+}
+
+func (e *Engine) Register(a Adapter) {
+	if a == nil {
+		return
+	}
+	name := a.Name()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, exists := e.adapters[name]; !exists {
+		e.order = append(e.order, name)
+	}
+	e.adapters[name] = a
+}
+
+func (e *Engine) Get(name string) (Adapter, error) {
+	norm := config.NormalizeAgent(name)
+	if norm == "" {
+		norm = name
+	}
+	e.mu.RLock()
+	a, ok := e.adapters[norm]
+	e.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("不支持的 Agent 引擎 %q（可选：codex / claude / opencode）", name)
+	}
+	return a, nil
+}
+
+func (e *Engine) DisplayName(name string) string {
+	if a, err := e.Get(name); err == nil {
+		return a.DisplayName()
+	}
+	return name
+}
+
+func (e *Engine) Capabilities(name string) Capabilities {
+	if a, err := e.Get(name); err == nil {
+		return a.Capabilities()
+	}
+	return Capabilities{}
+}
+
+func (e *Engine) PoolStats() PoolStats {
+	return e.pool.Stats()
+}
+
+func (e *Engine) EvictSession(sessionKey string) {
+	e.pool.Evict(sessionKey)
+}
+
+func (e *Engine) EvictUser(chatID, userID string) {
+	e.pool.EvictPrefix(chatID + ":" + userID + ":")
+}
+
+func (e *Engine) EvictChat(chatID string) {
+	e.pool.EvictPrefix(chatID + ":")
+}
+
+// UpdateConfig hot-reloads adapter settings (model, effort, env, etc.) and
+// evicts idle warm sessions so subsequent turns immediately use the new config.
+func (e *Engine) UpdateConfig(cfg config.AgentsConfig) {
+	e.mu.RLock()
+	codexA, _ := e.adapters["codex"].(*CodexAdapter)
+	claudeA, _ := e.adapters["claude"].(*ClaudeAdapter)
+	ocA, _ := e.adapters["opencode"].(*OpenCodeAdapter)
+	e.mu.RUnlock()
+	if codexA != nil {
+		codexA.UpdateConfig(cfg.Codex)
+	}
+	if claudeA != nil {
+		claudeA.UpdateConfig(cfg.Claude)
+	}
+	if ocA != nil {
+		ocA.UpdateConfig(cfg.OpenCode)
+	}
+	InvalidateLiveSkillCache()
+	e.pool.EvictAll()
+}
+
+func (e *Engine) Close() {
+	e.pool.Close()
+}
+
+func (e *Engine) CheckAll(ctx context.Context) []CheckStatus {
+	e.mu.RLock()
+	list := make([]Adapter, 0, len(e.order))
+	for _, name := range e.order {
+		if a, ok := e.adapters[name]; ok {
+			list = append(list, a)
+		}
+	}
+	e.mu.RUnlock()
+
+	out := make([]CheckStatus, 0, len(list))
+	for _, a := range list {
+		out = append(out, a.Check(ctx))
+	}
+	return out
+}
+
+// RunTurn executes a turn against the selected Adapter, transparently handling:
+//   - Prompt composition tailored to Adapter.Capabilities()
+//   - Warm persistent session reuse (with seamless one-shot fallback)
+//   - Self-healing fresh retry when a persisted thread/session expires on disk
+func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress ProgressFunc) (*TurnResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	adapter, err := e.Get(req.Agent)
+	if err != nil {
+		return nil, err
+	}
+
+	progressed := false
+	emit := func(ev Event) {
+		progressed = true
+		switch ev.Kind {
+		case EventStage:
+			if ev.Stage != "" && onProgress != nil {
+				onProgress(ev.Stage)
+			}
+		case EventPreview:
+			if ev.Text != "" && req.OnPreview != nil {
+				req.OnPreview(ev.Text)
+			}
+		}
+	}
+
+	caps := adapter.Capabilities()
+	if req.scoped() {
+		if !caps.SupportsTrustedGroup {
+			req.TrustedGroup = false
+			req.PromptInput.TrustedGroup = false
+		}
+		if !caps.SupportsScopedMCP {
+			req.ReadOnlyMCP = nil
+		}
+	}
+
+	renderPrompts := func(r *TurnRequest, isResume, ctxChanged bool) {
+		in := r.PromptInput
+		in.IsResume = isResume
+		in.ContextChanged = ctxChanged
+		in.IncludeSystemInUser = !caps.NativeSystemPrompt
+		r.SystemPrompt = BuildSystemPrompt(in)
+		r.UserPrompt = BuildUserPrompt(in)
+	}
+
+	execOnce := func(r TurnRequest) (*TurnResult, error) {
+		if pa, ok := adapter.(PersistentAdapter); ok && e.pool.Enabled() && r.SessionKey != "" {
+			res, perr := e.pool.RunTurn(ctx, pa, r, emit)
+			if perr == nil || ctx.Err() != nil || errors.Is(perr, ErrStaleSession) {
+				return res, perr
+			}
+			if !errors.Is(perr, ErrNotSent) || progressed {
+				return res, fmt.Errorf("%w: %w", ErrOutcomeUnknown, perr)
+			}
+			slog.Warn("warm session unavailable before dispatch, falling back to one-shot",
+				"agent", adapter.Name(), "session_key", r.SessionKey)
+		}
+		return adapter.RunOneShot(ctx, r, emit)
+	}
+
+	isResume := req.ThreadID != ""
+	renderPrompts(&req, isResume, req.PromptInput.ContextChanged)
+
+	res, err := execOnce(req)
+	if err != nil && errors.Is(err, ErrStaleSession) && isResume && !progressed && ctx.Err() == nil && !req.NoReplay {
+		slog.Warn("stale session detected in engine, retrying fresh",
+			"agent", adapter.Name(), "session_key", req.SessionKey)
+		e.EvictSession(req.SessionKey)
+		if onProgress != nil {
+			onProgress("历史会话已过期，正在开启新会话重新排查…")
+		}
+		req.ThreadID = ""
+		renderPrompts(&req, false, true)
+		res, err = execOnce(req)
+	}
+	if err == nil && (res == nil || res.Answer == "") {
+		return res, errors.New("agent returned no answer")
+	}
+	return res, err
+}
+
+func DefaultPoolOptions() PoolOptions {
+	return PoolOptions{
+		MaxSessions: 4,
+		IdleTTL:     10 * time.Minute,
+	}
+}

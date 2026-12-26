@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="640" viewBox="0 0 1200 640" role="img" aria-labelledby="title desc">
+  <title id="title">在企业微信群里追问订单问题</title>
+  <desc id="desc">虚构的群聊演示。测试同事询问超时原因，助手给出代码证据，继续回答重试问题。</desc>
+  <rect width="1200" height="640" rx="26" fill="#f0f5f4"/>
+  <g font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif" fill="#102f39">
+    <path fill="#08313e" d="M0 26Q0 0 26 0H1174Q1200 0 1200 26V86H0Z"/>
+    <g transform="translate(34,20)">
+      <rect width="46" height="46" rx="12" fill="#83e1bd"/>
+      <path d="m11 14 11 9-11 9m14 0h10" stroke="#08313e" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <text x="100" y="54" font-size="31" font-weight="700" fill="#fff7e1">订单联调群</text>
+    <text x="1158" y="52" text-anchor="end" font-size="23" fill="#b9dfd8">模拟对话　/　示例数据</text>
+    <g transform="translate(1110,120)">
+      <rect width="56" height="56" rx="16" fill="#ffbc86"/>
+      <path d="m16 39 12-24 12 24m-19-8h14" stroke="#693519" fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path d="M402 112H1068Q1084 112 1084 128V137L1096 147L1084 157V170Q1084 186 1068 186H402Q386 186 386 170V128Q386 112 402 112Z" fill="#c7f4d9"/>
+    <text x="412" y="158" font-size="27">@Dock  提交订单超时，帮我查一下可能的原因。</text>
+    <g transform="translate(34,222)">
+      <rect width="56" height="56" rx="16" fill="#0b4853"/>
+      <path d="m14 18 12 10-12 10m16 0h12" stroke="#83e1bd" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path d="M130 211H934Q950 211 950 227V352Q950 368 934 368H130Q114 368 114 352V256L102 246L114 236V227Q114 211 130 211Z" fill="white"/>
+    <text x="144" y="253" font-weight="700" font-size="27">先查库存服务。订单接口在等待锁库存的响应。</text>
+    <text x="144" y="294" font-size="25">请求超时设为 3 秒，这次调用耗时 3.4 秒。</text>
+    <path d="M144 316H920" stroke="#d9e7e4" stroke-width="2"/>
+    <text x="144" y="348" font-size="22" fill="#32656b">OrderService.go:86　·　orders / main　·　Claude Code</text>
+    <g transform="translate(1110,402)">
+      <rect width="56" height="56" rx="16" fill="#ffbc86"/>
+      <path d="m16 39 12-24 12 24m-19-8h14" stroke="#693519" fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path d="M532 394H1068Q1084 394 1084 410V419L1096 429L1084 439V452Q1084 468 1068 468H532Q516 468 516 452V410Q516 394 532 394Z" fill="#c7f4d9"/>
+    <text x="542" y="441" font-size="27">@Dock  如果现在重试，会重复下单吗？</text>
+    <g transform="translate(34,505)">
+      <rect width="56" height="56" rx="16" fill="#0b4853"/>
+      <path d="m14 18 12 10-12 10m16 0h12" stroke="#83e1bd" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path d="M130 493H934Q950 493 950 509V592Q950 608 934 608H130Q114 608 114 592V538L102 528L114 518V509Q114 493 130 493Z" fill="white"/>
+    <text x="144" y="538" font-size="27" font-weight="700">先按原请求号查订单。接口超时，订单仍可能已创建。</text>
+    <text x="144" y="579" font-size="25">我找到了重试入口，还需要核对它是否复用同一个请求号。</text>
+  </g>
+</svg>

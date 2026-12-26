@@ -1,0 +1,359 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+)
+
+type CodexAdapter struct {
+	mu  sync.RWMutex
+	cfg config.CodexConfig
+}
+
+func NewCodexAdapter(cfg config.CodexConfig) *CodexAdapter {
+	return &CodexAdapter{cfg: cfg}
+}
+
+func (a *CodexAdapter) getConfig() config.CodexConfig {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg
+}
+
+func (a *CodexAdapter) UpdateConfig(cfg config.CodexConfig) {
+	a.mu.Lock()
+	a.cfg = cfg
+	a.mu.Unlock()
+}
+
+func (a *CodexAdapter) Name() string        { return "codex" }
+func (a *CodexAdapter) DisplayName() string { return "Codex" }
+
+func (a *CodexAdapter) Capabilities() Capabilities {
+	return Capabilities{
+		NativeSystemPrompt:   false,
+		NativeImages:         true,
+		NativeFiles:          false,
+		PersistentSession:    false,
+		SupportsScopedMCP:    true,
+		SupportsTrustedGroup: true,
+	}
+}
+
+func (a *CodexAdapter) Check(ctx context.Context) CheckStatus {
+	return CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+}
+
+func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
+	cfg := a.getConfig()
+	isResume := strings.TrimSpace(req.ThreadID) != ""
+	var args []string
+	if isResume {
+		args = []string{"exec", "resume", "--skip-git-repo-check"}
+	} else {
+		args = []string{"exec", "--skip-git-repo-check"}
+	}
+
+	if req.scoped() {
+		args = append(args, "--ignore-rules", "--strict-config", "-c", `approval_policy="never"`)
+	} else {
+		switch strings.ToLower(strings.TrimSpace(cfg.SandboxMode)) {
+		case "read-only":
+			if isResume {
+				args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
+			} else {
+				args = append(args, "--sandbox", "read-only", "-c", `approval_policy="never"`)
+			}
+		case "workspace-write":
+			if isResume {
+				args = append(args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
+			} else {
+				args = append(args, "--sandbox", "workspace-write", "-c", `approval_policy="never"`)
+			}
+		case "yolo":
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		default:
+			args = append(args, "-c", `sandbox_mode="read-only"`)
+		}
+	}
+
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(cfg.Model)
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort := strings.TrimSpace(cfg.Effort); effort != "" {
+		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
+	}
+	if !req.scoped() {
+		args = append(args, cfg.ExtraArgs...)
+	}
+
+	if isResume {
+		args = append(args, req.ThreadID)
+	} else {
+		if req.WorkDir != "" {
+			args = append(args, "--cd", req.WorkDir)
+		}
+		seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
+		for _, d := range append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...) {
+			d = strings.TrimSpace(d)
+			if !req.scoped() && d != "" && !seenDirs[strings.ToLower(d)] {
+				args = append(args, "--add-dir", d)
+				seenDirs[strings.ToLower(d)] = true
+			}
+		}
+	}
+	for _, img := range req.ImagePaths {
+		if strings.TrimSpace(img) != "" {
+			args = append(args, "--image", img)
+		}
+	}
+	args = append(args, "--json", "-")
+	return args
+}
+
+func (a *CodexAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
+	cfg := a.getConfig()
+	stopMCP, err := req.guardMCP()
+	if err != nil {
+		return nil, err
+	}
+	defer stopMCP()
+	overrides := make(map[string]string, len(cfg.Env)+1)
+	for k, v := range cfg.Env {
+		overrides[k] = v
+	}
+	if strings.TrimSpace(cfg.CodexHome) != "" {
+		overrides["CODEX_HOME"] = cfg.CodexHome
+	}
+
+	if req.scoped() {
+		home, err := req.codexHome(cfg.CodexHome)
+		if err != nil {
+			return nil, err
+		}
+		overrides = map[string]string{"CODEX_HOME": home}
+		if req.trustedOperator() && runtime.GOOS != "windows" {
+			overrides["TMPDIR"] = filepath.Join(home, "tmp")
+		}
+	}
+	req.addMCPEnv(overrides)
+	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
+		Restricted:      req.restricted(),
+		Binary:          cfg.Binary,
+		Args:            a.buildArgs(req),
+		WorkDir:         req.WorkDir,
+		Stdin:           req.UserPrompt,
+		DropEnv:         req.droppedEnvVars("WECOM_BOT_SECRET", "WECOM_BOT_ID"),
+		ExtraEnv:        overrides,
+		StaleErrorCheck: isStaleCodexError,
+	}, func(stdout io.Reader) (*TurnResult, error) {
+		return parseCodexJSONL(stdout, req.ThreadID, emit)
+	})
+	if res != nil && res.Model == "" {
+		if req.Model != "" {
+			res.Model = req.Model
+		} else {
+			res.Model = cfg.Model
+		}
+	}
+	return res, err
+}
+
+func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*TurnResult, error) {
+	res := &TurnResult{ThreadID: initialThreadID}
+	var finalMsgs []string
+	var completed bool
+	var turnErr error
+
+	err := ReadJSONLines(r, func(trimmed []byte) bool {
+		var evt map[string]any
+		if json.Unmarshal(trimmed, &evt) != nil {
+			return false
+		}
+		kind, _ := evt["type"].(string)
+		switch kind {
+		case "thread.started":
+			if tid, ok := evt["thread_id"].(string); ok && tid != "" {
+				res.ThreadID = tid
+			}
+		case "item.started":
+			if item, ok := evt["item"].(map[string]any); ok {
+				it, _ := item["type"].(string)
+				if it != "agent_message" && it != "message" && it != "reasoning" && it != "tool_call" {
+					finalMsgs = finalMsgs[:0]
+					recordCodexTool(res, item, it)
+					if emit != nil {
+						emit(Event{Kind: EventStage, Stage: codexStageFromItem(item)})
+					}
+				}
+			}
+		case "item.completed":
+			if item, ok := evt["item"].(map[string]any); ok {
+				it, _ := item["type"].(string)
+				if it == "command_execution" && (jsonInt64(item["exit_code"]) != 0 || item["status"] == "failed") {
+					res.recordCLIError(cliService(it, item), item["aggregated_output"])
+				}
+				switch it {
+				case "agent_message", "message":
+					if txt := extractCodexItemText(item); txt != "" {
+						phase, _ := item["phase"].(string)
+						if phase == "commentary" {
+							if emit != nil {
+								emit(Event{Kind: EventStage, Stage: "💭 正在汇总排查线索并组织结论"})
+							}
+						} else {
+							finalMsgs = append(finalMsgs, txt)
+						}
+					}
+				case "reasoning":
+					if emit != nil {
+						emit(Event{Kind: EventStage, Stage: "💭 正在分析推理并整理结论"})
+					}
+				default:
+					recordCodexTool(res, item, it)
+					if emit != nil && (it == "web_search" || it == "mcp_tool_call" || it == "mcp_tool") {
+						emit(Event{Kind: EventStage, Stage: codexStageFromItem(item)})
+					}
+				}
+			}
+		case "turn.completed":
+			completed = true
+			if usage, ok := evt["usage"].(map[string]any); ok {
+				res.Usage.InputTokens += jsonInt64(usage["input_tokens"])
+				res.Usage.OutputTokens += jsonInt64(usage["output_tokens"])
+				res.Usage.CachedTokens += jsonInt64(usage["cached_input_tokens"])
+			}
+		case "turn.failed":
+			msg := ""
+			if eobj, ok := evt["error"].(map[string]any); ok {
+				msg, _ = eobj["message"].(string)
+			}
+			if msg == "" {
+				msg = "codex turn failed"
+			}
+			completed = false
+			turnErr = errors.New(msg)
+			return true
+		case "error":
+			msg, _ := evt["message"].(string)
+			if msg != "" && !strings.Contains(msg, "Reconnecting") && !strings.Contains(msg, "Falling back") && turnErr == nil {
+				turnErr = errors.New(msg)
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return res, err
+	}
+
+	if len(finalMsgs) > 0 {
+		res.Answer = strings.TrimSpace(strings.Join(finalMsgs, "\n\n"))
+	}
+	if turnErr != nil && !completed {
+		return res, turnErr
+	}
+	if !completed {
+		return res, errors.New("codex exited before turn.completed")
+	}
+	return res, nil
+}
+
+func codexStageFromItem(item map[string]any) string {
+	it, _ := item["type"].(string)
+	switch it {
+	case "command_execution":
+		cmd, _ := item["command"].(string)
+		return FriendlyToolStage("command_execution", cmd)
+	case "function_call":
+		name, _ := item["name"].(string)
+		args, _ := item["arguments"].(string)
+		return FriendlyToolStage(name, args)
+	case "mcp_tool_call", "mcp_tool":
+		tool, _ := item["tool"].(string)
+		server, _ := item["server"].(string)
+		if server != "" && tool != "" {
+			return FriendlyToolStage("mcp__"+server+"/"+tool, "")
+		}
+		return FriendlyToolStage("mcp__"+tool, "")
+	case "web_search":
+		return FriendlyToolStage("web_search", "")
+	case "file_change":
+		return "📝 正在处理文件变更"
+	default:
+		return FriendlyToolStage(it, "")
+	}
+}
+
+func extractCodexItemText(item map[string]any) string {
+	if t, ok := item["text"].(string); ok && strings.TrimSpace(t) != "" {
+		return strings.TrimSpace(t)
+	}
+	if arr, ok := item["content"].([]any); ok {
+		var parts []string
+		for _, elem := range arr {
+			m, ok := elem.(map[string]any)
+			if !ok {
+				continue
+			}
+			if t, ok := m["text"].(string); ok && strings.TrimSpace(t) != "" {
+				parts = append(parts, strings.TrimSpace(t))
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
+}
+
+func isStaleCodexError(a, b string) bool {
+	s := strings.ToLower(a + " " + b)
+	return strings.Contains(s, "session not found") ||
+		strings.Contains(s, "thread not found") ||
+		strings.Contains(s, "no rollout found") ||
+		strings.Contains(s, "unknown thread") ||
+		strings.Contains(s, "could not find session")
+}
+
+func jsonInt64(v any) int64 {
+	switch x := v.(type) {
+	case float64:
+		return int64(x)
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case json.Number:
+		n, _ := x.Int64()
+		return n
+	default:
+		return 0
+	}
+}
+
+func recordCodexTool(r *TurnResult, item map[string]any, kind string) {
+	switch kind {
+	case "mcp_tool_call", "mcp_tool":
+		server, _ := item["server"].(string)
+		tool, _ := item["tool"].(string)
+		if server != "" && tool != "" {
+			r.recordTool(server + "." + tool)
+		}
+	case "command_execution", "web_search", "file_change":
+		r.recordTool(kind)
+	case "function_call":
+		name, _ := item["name"].(string)
+		r.recordTool(name)
+	}
+}

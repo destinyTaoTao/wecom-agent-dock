@@ -1,0 +1,368 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/bot"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/buildinfo"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/observability"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
+)
+
+const version = buildinfo.Version
+
+func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "run":
+			os.Exit(cmdRun(os.Args[2:]))
+		case "check":
+			os.Exit(cmdCheck(os.Args[2:]))
+		case "stats":
+			os.Exit(cmdStats(os.Args[2:]))
+		case "init-config":
+			os.Exit(cmdInitConfig(os.Args[2:]))
+		case "version", "-v", "--version":
+			fmt.Printf("wecom-agent-dock %s\n", version)
+			return
+		case "help", "-h", "--help":
+			printUsage()
+			return
+		}
+	}
+	os.Exit(cmdRun(os.Args[1:]))
+}
+
+func printUsage() {
+	fmt.Println(`WeCom Agent Dock (wecom-agent-dock) - Go gateway for Codex / Claude Code / OpenCode
+
+Usage:
+  wecom-agent-dock [run] [-config config.yaml]      Start the WeCom WebSocket bot
+  wecom-agent-dock check [-config config.yaml]      Verify config, SQLite, git, and agent CLIs
+  wecom-agent-dock stats [-config config.yaml]      Show recent usage, latency, tokens, and feedback
+  wecom-agent-dock init-config [-out config.yaml]   Create a starter config.yaml
+  wecom-agent-dock version                          Print version`)
+}
+
+func cmdRun(args []string) int {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config.yaml")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加载配置失败: %v\n提示：先复制 config.example.yaml 为 config.yaml（或运行 wecom-agent-dock init-config），填写 bot_id 和 bot_secret。\n", err)
+		return 1
+	}
+	if err := cfg.ValidateForRun(); err != nil {
+		fmt.Fprintf(os.Stderr, "配置校验失败: %v\n", err)
+		return 1
+	}
+
+	closeLog := setupLogging(cfg)
+	defer closeLog()
+
+	lockPath := filepath.Join(cfg.DataDir, "wecom-agent-dock.lock")
+	instLock, err := observability.AcquireInstanceLock(lockPath)
+	if err != nil {
+		slog.Error("instance lock rejected", "err", err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	defer instLock.Release()
+
+	dbPath := filepath.Join(cfg.DataDir, "bot.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		slog.Error("open sqlite failed", "path", dbPath, "err", err)
+		return 1
+	}
+	defer st.Close()
+
+	if recovered, err := st.RecoverAbortedRuns(); err == nil && recovered > 0 {
+		slog.Warn("recovered stale running audit logs from previous exit", "count", recovered)
+	}
+
+	wsMgr := workspace.NewManager(cfg.DataDir, cfg.AdminDisplayName)
+	eng := agent.NewEngine(cfg.Agents, agent.PoolOptions{
+		MaxSessions: cfg.Concurrency.MaxWarmSessions,
+		IdleTTL:     time.Duration(cfg.Concurrency.WarmIdleMinutes) * time.Minute,
+	})
+	defer eng.Close()
+
+	b, err := bot.New(cfg, st, wsMgr, eng)
+	if err != nil {
+		slog.Error("init bot failed", "err", err)
+		return 1
+	}
+	b.SetConfigPath(*cfgPath)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := b.Start(ctx); err != nil {
+		slog.Error("start bot failed", "err", err)
+		return 1
+	}
+
+	var healthSrv *observability.HealthServer
+	if cfg.Observability.HealthAddr != "" {
+		hs, herr := observability.StartHealthServer(cfg.Observability.HealthAddr, b.Healthy, func() map[string]any {
+			snap := b.StatusSnapshot()
+			snap["version"] = version
+			return snap
+		})
+		if herr != nil {
+			slog.Warn("health server unavailable (continuing without it)", "addr", cfg.Observability.HealthAddr, "err", herr)
+		} else {
+			healthSrv = hs
+			defer healthSrv.Close()
+			slog.Info("local health endpoint listening", "url", "http://"+hs.Addr()+"/status")
+		}
+	}
+
+	slog.Info("wecom-agent-dock started",
+		"version", version,
+		"data_dir", cfg.DataDir,
+		"bots", len(cfg.Bots),
+		"default_agent", cfg.DefaultAgent,
+		"max_concurrency", cfg.Concurrency.MaxGlobal,
+		"max_warm_sessions", cfg.Concurrency.MaxWarmSessions,
+	)
+	if code := b.PairCode(); code != "" {
+		fmt.Printf("\n============================================================\n")
+		fmt.Printf("尚未配置管理员！请在企业微信【私聊】机器人发送：\n")
+		fmt.Printf("    /pair %s\n", code)
+		fmt.Printf("（或在 config.yaml 的 admins 中填写你的企微 userid 后重启）\n")
+		fmt.Printf("============================================================\n\n")
+	}
+
+	<-ctx.Done()
+	slog.Info("shutting down wecom-agent-dock...")
+	b.Stop()
+	slog.Info("wecom-agent-dock stopped cleanly")
+	return 0
+}
+
+func cmdCheck(args []string) int {
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config.yaml")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	fmt.Printf("wecom-agent-dock %s 环境自检\n", version)
+	fmt.Println(strings.Repeat("-", 56))
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		fmt.Printf("[FAIL] 配置文件读取失败 (%s): %v\n", *cfgPath, err)
+		return 1
+	}
+	if err := cfg.ValidateForRun(); err != nil {
+		fmt.Printf("[FAIL] 配置校验失败 (%s): %v\n", *cfgPath, err)
+		return 1
+	}
+	fmt.Printf("[OK]   配置文件 (%s): %d 个机器人, 默认引擎=%s, 最大并发=%d, 热会话池=%d\n",
+		*cfgPath, len(cfg.Bots), cfg.DefaultAgent, cfg.Concurrency.MaxGlobal, cfg.Concurrency.MaxWarmSessions)
+
+	dbPath := filepath.Join(cfg.DataDir, "bot.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		fmt.Printf("[FAIL] SQLite 打开失败 (%s): %v\n", dbPath, err)
+		return 1
+	}
+	_ = st.Close()
+	fmt.Printf("[OK]   SQLite 状态库就绪: %s\n", dbPath)
+
+	if cfg.ProjectRoot != "" {
+		if info, err := os.Stat(cfg.ProjectRoot); err == nil && info.IsDir() {
+			fmt.Printf("[OK]   项目根目录: %s\n", cfg.ProjectRoot)
+		} else {
+			fmt.Printf("[WARN] 项目根目录不存在: %s\n", cfg.ProjectRoot)
+		}
+	}
+	for alias, p := range cfg.Repos {
+		isGit := workspace.IsGitRepo(context.Background(), p)
+		tag := "dir"
+		if isGit {
+			tag = "git"
+		}
+		if info, err := os.Stat(p); err == nil && info.IsDir() {
+			fmt.Printf("[OK]   仓库别名 %-16s -> %s (%s)\n", alias, p, tag)
+		} else {
+			fmt.Printf("[WARN] 仓库别名 %-16s -> %s (目录不存在)\n", alias, p)
+		}
+	}
+
+	eng := agent.NewEngine(cfg.Agents, agent.PoolOptions{MaxSessions: 0})
+	defer eng.Close()
+	checks := eng.CheckAll(context.Background())
+	available := map[string]bool{}
+	for _, c := range checks {
+		caps := eng.Capabilities(c.Name)
+		warmLabel := "one-shot"
+		if caps.PersistentSession {
+			warmLabel = "warm-pool"
+		}
+		if c.Available {
+			available[c.Name] = true
+			fmt.Printf("[OK]   Agent %-8s [%-9s] %s  (%s)\n", c.Name, warmLabel, c.Version, c.Resolved)
+		} else {
+			fmt.Printf("[MISS] Agent %-8s 不可用: %s\n", c.Name, c.Error)
+		}
+	}
+
+	fmt.Println(strings.Repeat("-", 56))
+	if len(available) == 0 {
+		fmt.Println("结果：未检测到可用 Agent CLI，请至少安装 codex / claude / opencode 之一。")
+		return 1
+	}
+	for i, bc := range cfg.Bots {
+		if !available[bc.DefaultAgent] {
+			fmt.Printf("[FAIL] bots[%d] 默认引擎 %s 不可用。请安装或修改 default_agent。\n", i, bc.DefaultAgent)
+			return 1
+		}
+	}
+	fmt.Printf("结果：检测到 %d/%d 个可用 Agent CLI。\n", len(available), len(checks))
+	return 0
+}
+
+func cmdStats(args []string) int {
+	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultConfigPath(), "path to config.yaml")
+	days := fs.Int("days", 7, "days to aggregate")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg := config.DefaultConfig()
+	if loaded, err := config.Load(*cfgPath); err == nil {
+		cfg = loaded
+	}
+	dbPath := filepath.Join(cfg.DataDir, "bot.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "打开状态库失败 (%s): %v\n", dbPath, err)
+		return 1
+	}
+	defer st.Close()
+
+	sum, err := st.QueryStats(time.Now().AddDate(0, 0, -*days))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "查询统计失败: %v\n", err)
+		return 1
+	}
+	rate := 0.0
+	if sum.TotalRequests > 0 {
+		rate = float64(sum.SuccessCount) * 100 / float64(sum.TotalRequests)
+	}
+	fmt.Printf("近 %d 天统计 (%s)\n", *days, dbPath)
+	fmt.Printf("  排查总数: %d (成功 %d / 失败 %d / 超时 %d, 成功率 %.1f%%)\n", sum.TotalRequests, sum.SuccessCount, sum.ErrorCount, sum.TimeoutCount, rate)
+	fmt.Printf("  耗时分布: 平均 %.1f 秒 / P50 %.1f 秒 / P95 %.1f 秒\n",
+		float64(sum.AvgDurationMS)/1000.0, float64(sum.P50DurationMS)/1000.0, float64(sum.P95DurationMS)/1000.0)
+	fmt.Printf("  Token:    输入 %d / 输出 %d\n", sum.InputTokens, sum.OutputTokens)
+	fmt.Printf("  活跃范围: %d 个群 / %d 位成员\n", sum.ActiveGroups, sum.ActiveUsers)
+	fmt.Printf("  质量反馈: 👍 %d / 👎 %d\n", sum.Likes, sum.Dislikes)
+	if len(sum.ByAgent) > 0 {
+		fmt.Println("  按引擎明细:")
+		for _, a := range sum.ByAgent {
+			aRate := 0.0
+			if a.TotalRequests > 0 {
+				aRate = float64(a.SuccessCount) * 100 / float64(a.TotalRequests)
+			}
+			fmt.Printf("    %-10s %d 次 (成功率 %.0f%%, 超时 %d) 均 %.1fs / P50 %.1fs / P95 %.1fs\n",
+				a.Agent, a.TotalRequests, aRate, a.TimeoutCount,
+				float64(a.AvgDurationMS)/1000.0, float64(a.P50DurationMS)/1000.0, float64(a.P95DurationMS)/1000.0)
+		}
+	}
+	return 0
+}
+
+func cmdInitConfig(args []string) int {
+	fs := flag.NewFlagSet("init-config", flag.ContinueOnError)
+	outPath := fs.String("out", "config.yaml", "destination file path")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if _, err := os.Stat(*outPath); err == nil {
+		fmt.Fprintf(os.Stderr, "文件 %s 已存在，为防止覆盖已中止。\n", *outPath)
+		return 1
+	}
+	raw, err := os.ReadFile("config.example.yaml")
+	if os.IsNotExist(err) {
+		if exe, e := os.Executable(); e == nil {
+			raw, err = os.ReadFile(filepath.Join(filepath.Dir(exe), "config.example.yaml"))
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "未找到 config.example.yaml: %v\n", err)
+		return 1
+	}
+	f, err := os.OpenFile(*outPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		_, err = f.Write(raw)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "写入 %s 失败: %v\n", *outPath, err)
+		return 1
+	}
+	fmt.Printf("已生成 %s，请填入新申请的企微智能机器人 bot_id 和 bot_secret 后运行 wecom-agent-dock。\n", *outPath)
+	return 0
+}
+
+func defaultConfigPath() string {
+	if p := os.Getenv("WECOM_AGENT_DOCK_CONFIG"); p != "" {
+		return p
+	}
+	return "config.yaml"
+}
+
+func setupLogging(cfg *config.Config) func() {
+	level := slog.LevelInfo
+	switch strings.ToLower(cfg.Logging.Level) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn", "warning":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+
+	logFile := cfg.Logging.File
+	if logFile == "" {
+		logFile = filepath.Join(cfg.DataDir, "bot.log")
+	}
+	writers := []io.Writer{os.Stdout}
+
+	var rot *observability.RotatingFileWriter
+	if w, err := observability.NewRotatingFileWriter(logFile, cfg.Logging.MaxSizeMB, cfg.Logging.MaxBackups); err == nil {
+		rot = w
+		writers = append(writers, rot)
+	}
+	handler := slog.NewTextHandler(io.MultiWriter(writers...), &slog.HandlerOptions{Level: level})
+	slog.SetDefault(slog.New(handler))
+	return func() {
+		if rot != nil {
+			_ = rot.Close()
+		}
+	}
+}

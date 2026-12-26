@@ -1,0 +1,27 @@
+﻿[CmdletBinding(PositionalBinding = $false)]
+param(
+    [switch]$Uninstall,
+    [switch]$StartNow,
+    [string]$TaskName = 'WeComAgentDockAutoStart',
+    [string]$ConfigPath = '.\config.yaml'
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'instance-lib.ps1')
+
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$result = Invoke-WeComAgentDockAutostartCore `
+    -RepoRoot $root `
+    -TaskName $TaskName `
+    -ConfigPath $ConfigPath `
+    -Uninstall:$Uninstall `
+    -StartNow:$StartNow `
+    -ScriptPathForHint $PSCommandPath
+
+foreach ($line in $result.Stdout) {
+    Write-Host $line
+}
+foreach ($line in $result.Stderr) {
+    [Console]::Error.WriteLine($line)
+}
+exit $result.ExitCode

@@ -1,0 +1,907 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/scheduler"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
+)
+
+type botRuntimeConfig struct {
+	botID        string
+	botSecret    string
+	wsURL        string
+	defaultAgent string
+	allowFrom    []string
+}
+
+type Bot struct {
+	cfgMu              sync.RWMutex
+	credentialFilter   *strings.Replacer
+	cfg                *config.Config
+	cfgPath            string
+	knownMCPBearerEnvs map[string]string // normalized env var name -> canonical name (names only, never values)
+	store              *store.Store
+	ws                 *workspace.Manager
+	engine             *agent.Engine
+	sched              *scheduler.Scheduler
+
+	liveBots map[string]botRuntimeConfig // running connection name -> active policy
+	clients  []*wecom.Client
+
+	adminMu      sync.RWMutex
+	configAdmins map[string]bool
+	pairedAdmins map[string]bool
+	positions    positionCache
+	grants       grantState
+	pairCode     string
+
+	batches  sync.Map // (bot, chat, user) -> waiting attachment
+	rooms    sync.Map // chat ID -> *roomState
+	stopOnce sync.Once
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+func (b *Bot) SetConfigPath(path string) {
+	b.cfgMu.Lock()
+	b.cfgPath = strings.TrimSpace(path)
+	b.cfgMu.Unlock()
+}
+
+func (b *Bot) config() *config.Config {
+	b.cfgMu.RLock()
+	c := b.cfg
+	b.cfgMu.RUnlock()
+	return c
+}
+
+func envVarNormKey(k string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(k)
+	}
+	return k
+}
+
+func (b *Bot) recordMCPBearerEnvsLocked(names []string) {
+	if b.knownMCPBearerEnvs == nil {
+		b.knownMCPBearerEnvs = make(map[string]string, len(names))
+	}
+	for _, k := range names {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		nk := envVarNormKey(k)
+		if _, exists := b.knownMCPBearerEnvs[nk]; !exists {
+			b.knownMCPBearerEnvs[nk] = k
+		}
+	}
+}
+
+// configAndDroppedEnvVars atomically snapshots the active config alongside the
+// immutable, sorted union of all current and previously configured ReadOnlyMCP
+// bearer env var names so deleting or renaming a server via /reload never
+// re-exposes an old host credential variable to scoped subprocesses.
+func (b *Bot) configAndDroppedEnvVars() (*config.Config, []string) {
+	b.cfgMu.RLock()
+	c := b.cfg
+	seen := make(map[string]string, len(b.knownMCPBearerEnvs)+len(c.ReadOnlyMCP))
+	for nk, name := range b.knownMCPBearerEnvs {
+		seen[nk] = name
+	}
+	b.cfgMu.RUnlock()
+	for _, k := range c.ReadOnlyMCPBearerEnvVars() {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		nk := envVarNormKey(k)
+		if _, exists := seen[nk]; !exists {
+			seen[nk] = k
+		}
+	}
+	if len(seen) == 0 {
+		return c, nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, name := range seen {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return c, out
+}
+
+// ReloadConfig reloads non-connection settings from config.yaml on disk without
+// dropping live WeCom WebSocket sessions.
+func (b *Bot) ReloadConfig() (string, error) {
+	b.cfgMu.RLock()
+	path := b.cfgPath
+	cur := b.cfg
+	curLiveBots := make(map[string]botRuntimeConfig, len(b.liveBots))
+	for name, rt := range b.liveBots {
+		curLiveBots[name] = botRuntimeConfig{
+			botID:        rt.botID,
+			botSecret:    rt.botSecret,
+			wsURL:        rt.wsURL,
+			defaultAgent: rt.defaultAgent,
+			allowFrom:    append([]string(nil), rt.allowFrom...),
+		}
+	}
+	b.cfgMu.RUnlock()
+	if path == "" {
+		return "", errors.New("未绑定配置文件路径，无法热重载")
+	}
+	fresh, err := config.Load(path)
+	if err != nil {
+		return "", err
+	}
+	if err := fresh.ValidateForRun(); err != nil {
+		return "", err
+	}
+	nextPairedAdmins, err := b.loadPairedAdmins()
+	if err != nil {
+		return "", err
+	}
+	var notes []string
+	if !strings.EqualFold(filepath.Clean(fresh.DataDir), filepath.Clean(cur.DataDir)) {
+		fresh.DataDir = cur.DataDir
+		notes = append(notes, "data_dir 变更需重启生效")
+	}
+
+	freshByName := make(map[string]config.BotConfig, len(fresh.Bots))
+	for _, bc := range fresh.Bots {
+		freshByName[bc.Name] = bc
+	}
+	nextLiveBots := make(map[string]botRuntimeConfig, len(curLiveBots))
+	botConnChanged := false
+	botSecretChanged := false
+	for name, oldRT := range curLiveBots {
+		bc, exists := freshByName[name]
+		if exists &&
+			(oldRT.botID == "" || bc.BotID == oldRT.botID) &&
+			(oldRT.wsURL == "" || bc.WSURL == oldRT.wsURL) {
+			nextRT := oldRT
+			nextRT.defaultAgent = bc.DefaultAgent
+			nextRT.allowFrom = append([]string(nil), bc.AllowFrom...)
+			if oldRT.botSecret != "" && bc.BotSecret != oldRT.botSecret {
+				botSecretChanged = true
+			}
+			nextLiveBots[name] = nextRT
+		} else {
+			// Running connection was renamed, removed, or had its endpoint/bot_id
+			// changed; preserve its active restriction until process restart.
+			nextLiveBots[name] = oldRT
+			botConnChanged = true
+		}
+	}
+	if len(curLiveBots) > 0 {
+		for _, bc := range fresh.Bots {
+			if _, existed := curLiveBots[bc.Name]; !existed {
+				botConnChanged = true
+			}
+		}
+	}
+	if botConnChanged {
+		notes = append(notes, "机器人增删/改名/连接身份变更需重启生效（已运行连接保留原白名单与默认引擎）")
+	}
+	if botSecretChanged {
+		notes = append(notes, "bot_secret 变更需重启生效")
+	}
+
+	nextConfigAdmins := make(map[string]bool, len(fresh.Admins))
+	for _, a := range fresh.Admins {
+		if t := strings.TrimSpace(a); t != "" {
+			nextConfigAdmins[t] = true
+		}
+	}
+
+	b.cfgMu.Lock()
+	b.recordMCPBearerEnvsLocked(b.cfg.ReadOnlyMCPBearerEnvVars())
+	b.recordMCPBearerEnvsLocked(fresh.ReadOnlyMCPBearerEnvVars())
+	b.credentialFilter = credentialFilter(fresh, nextLiveBots)
+	b.cfg = fresh
+	b.liveBots = nextLiveBots
+	b.cfgMu.Unlock()
+	b.grants.reset()
+
+	var revokedAdmins []string
+	b.adminMu.Lock()
+	for uid := range b.configAdmins {
+		if !nextConfigAdmins[uid] && !nextPairedAdmins[uid] {
+			revokedAdmins = append(revokedAdmins, uid)
+		}
+	}
+	for uid := range b.pairedAdmins {
+		if !nextConfigAdmins[uid] && !nextPairedAdmins[uid] {
+			revokedAdmins = append(revokedAdmins, uid)
+		}
+	}
+	b.configAdmins = nextConfigAdmins
+	b.pairedAdmins = nextPairedAdmins
+	if len(b.configAdmins)+len(b.pairedAdmins) > 0 {
+		b.pairCode = ""
+	}
+	b.adminMu.Unlock()
+
+	for _, uid := range revokedAdmins {
+		b.sched.CancelUserAllChats(uid)
+		if b.engine != nil {
+			b.engine.EvictChat(uid)
+		}
+	}
+
+	if b.engine != nil {
+		b.engine.UpdateConfig(fresh.Agents)
+	}
+
+	claudeSpec := fresh.Agents.Claude.Model
+	if claudeSpec == "" {
+		claudeSpec = "默认"
+	}
+	if fresh.Agents.Claude.Effort != "" {
+		claudeSpec += " / " + fresh.Agents.Claude.Effort
+	}
+	codexSpec := fresh.Agents.Codex.Model
+	if codexSpec == "" {
+		codexSpec = "默认"
+	}
+	if fresh.Agents.Codex.Effort != "" {
+		codexSpec += " / " + fresh.Agents.Codex.Effort
+	}
+	summary := fmt.Sprintf(
+		"✅ **配置热重载完成**（已清理空闲热会话，下轮提问立即生效）\n"+
+			"- 默认引擎：`%s` | 群模式：`%s`\n"+
+			"- Claude：`%s` | Codex：`%s`\n"+
+			"- 仓库别名：%d 个 | 只读 MCP：%d 个 | 技能：%d 个",
+		fresh.DefaultAgent, fresh.GroupMode,
+		claudeSpec, codexSpec,
+		len(fresh.Repos), len(fresh.ReadOnlyMCP), len(fresh.ReadOnlySkills),
+	)
+	if len(notes) > 0 {
+		summary += "\n- 提示：" + strings.Join(notes, "；")
+	}
+	slog.Info("reloaded config", "path", path, "default_agent", fresh.DefaultAgent, "group_mode", fresh.GroupMode, "mcp", len(fresh.ReadOnlyMCP), "repos", len(fresh.Repos), "revoked_admins", len(revokedAdmins))
+	return summary, nil
+}
+
+func (b *Bot) loadPairedAdmins() (map[string]bool, error) {
+	out := make(map[string]bool)
+	raw, err := b.store.GetKV("paired_admins")
+	if err != nil {
+		return nil, err
+	}
+	if raw == "" {
+		return out, nil
+	}
+	var saved []string
+	if json.Unmarshal([]byte(raw), &saved) != nil {
+		return nil, errors.New("管理员记录无效")
+	}
+	for _, a := range saved {
+		if t := strings.TrimSpace(a); t != "" {
+			out[t] = true
+		}
+	}
+	return out, nil
+}
+
+func New(cfg *config.Config, st *store.Store, wsMgr *workspace.Manager, eng *agent.Engine) (*Bot, error) {
+	b := &Bot{
+		cfg:                cfg,
+		credentialFilter:   credentialFilter(cfg, nil),
+		knownMCPBearerEnvs: make(map[string]string),
+		store:              st,
+		ws:                 wsMgr,
+		engine:             eng,
+		liveBots:           make(map[string]botRuntimeConfig, len(cfg.Bots)),
+		configAdmins:       make(map[string]bool, len(cfg.Admins)),
+		pairedAdmins:       make(map[string]bool),
+		sched: scheduler.New(scheduler.Options{
+			MaxGlobal:       cfg.Concurrency.MaxGlobal,
+			MaxPerGroup:     cfg.Concurrency.MaxPerGroup,
+			MaxQueuePerUser: cfg.Concurrency.MaxQueuePerUser,
+			RateLimitPerMin: cfg.Concurrency.RateLimitPerMin,
+		}),
+	}
+	b.recordMCPBearerEnvsLocked(cfg.ReadOnlyMCPBearerEnvVars())
+	for _, a := range cfg.Admins {
+		if t := strings.TrimSpace(a); t != "" {
+			b.configAdmins[t] = true
+		}
+	}
+	paired, err := b.loadPairedAdmins()
+	if err != nil {
+		return nil, err
+	}
+	b.pairedAdmins = paired
+	if len(b.configAdmins) == 0 && len(b.pairedAdmins) == 0 {
+		b.pairCode, err = generatePairCode()
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, bc := range cfg.Bots {
+		b.liveBots[bc.Name] = botRuntimeConfig{
+			botID:        bc.BotID,
+			botSecret:    bc.BotSecret,
+			wsURL:        bc.WSURL,
+			defaultAgent: bc.DefaultAgent,
+			allowFrom:    append([]string(nil), bc.AllowFrom...),
+		}
+	}
+	return b, nil
+}
+
+// Start connects all configured WeCom bots and starts background maintenance.
+func (b *Bot) Start(parent context.Context) error {
+	ctx, cancel := context.WithCancel(parent)
+	b.cancel = cancel
+
+	for _, bc := range b.cfg.Bots {
+		bc := bc
+		b.cfgMu.Lock()
+		if _, exists := b.liveBots[bc.Name]; !exists {
+			b.liveBots[bc.Name] = botRuntimeConfig{
+				botID:        bc.BotID,
+				botSecret:    bc.BotSecret,
+				wsURL:        bc.WSURL,
+				defaultAgent: bc.DefaultAgent,
+				allowFrom:    append([]string(nil), bc.AllowFrom...),
+			}
+		}
+		b.cfgMu.Unlock()
+		client := wecom.NewClient(wecom.ClientOptions{
+			Name:      bc.Name,
+			BotID:     bc.BotID,
+			BotSecret: bc.BotSecret,
+			WSURL:     bc.WSURL,
+			OnMessage: func(c *wecom.Client, m *wecom.IncomingMessage) {
+				b.HandleMessage(ctx, c, m)
+			},
+			OnFeedback: func(_ *wecom.Client, ev *wecom.FeedbackEvent) {
+				b.HandleFeedback(ev)
+			},
+			OnStatus: func(name, status string, err error) {
+				b.writeStatusFile(name, status, err)
+			},
+		})
+		if err := client.Start(ctx); err != nil {
+			cancel()
+			return fmt.Errorf("start bot %s: %w", bc.Name, err)
+		}
+		b.clients = append(b.clients, client)
+	}
+
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		b.maintenanceLoop(ctx)
+	}()
+	return nil
+}
+
+func (b *Bot) Stop() {
+	b.stopOnce.Do(func() {
+		b.grants.reset()
+		if b.cancel != nil {
+			b.cancel()
+		}
+		b.sched.Close()
+		if b.engine != nil {
+			b.engine.Close()
+		}
+		for _, c := range b.clients {
+			_ = c.Stop()
+		}
+		b.wg.Wait()
+	})
+}
+
+// Healthy returns true if at least one configured WeCom bot connection is online.
+func (b *Bot) Healthy() bool {
+	for _, c := range b.clients {
+		if c.Connected() {
+			return true
+		}
+	}
+	return false
+}
+
+// StatusSnapshot returns structured runtime metrics for the loopback /status endpoint.
+func (b *Bot) StatusSnapshot() map[string]any {
+	cfg := b.config()
+	bots := make(map[string]bool, len(b.clients))
+	for _, c := range b.clients {
+		bots[c.Name()] = c.Connected()
+	}
+	snap := b.sched.Stats("")
+	out := map[string]any{
+		"bots":          bots,
+		"default_agent": cfg.DefaultAgent,
+		"group_mode":    cfg.GroupMode,
+		"scheduler": map[string]int{
+			"active_global": snap.ActiveGlobal,
+			"queued_global": snap.QueuedGlobal,
+			"max_global":    cfg.Concurrency.MaxGlobal,
+		},
+		"warm_pool": b.engine.PoolStats(),
+	}
+	if sum, err := b.store.QueryStats(time.Now().AddDate(0, 0, -7)); err == nil {
+		out["stats_7d"] = sum
+	}
+	return out
+}
+
+func (b *Bot) writeStatusFile(botName, status string, err error) {
+	cfg := b.config()
+	statusPath := filepath.Join(cfg.DataDir, "status.txt")
+	line := fmt.Sprintf("%s  [%s] %s", time.Now().Format("2006-01-02 15:04:05"), botName, status)
+	if err != nil {
+		line += " (" + err.Error() + ")"
+	}
+	if b.PairCode() != "" {
+		line += "  |  未配置管理员，请在启动控制台查看配对码"
+	}
+	_ = os.MkdirAll(cfg.DataDir, 0o700)
+	_ = os.WriteFile(statusPath, []byte(line+"\n"), 0o600)
+}
+
+func (b *Bot) maintenanceLoop(ctx context.Context) {
+	first := time.NewTimer(2 * time.Minute)
+	defer first.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-first.C:
+		b.runCleanupOnce()
+	}
+
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.runCleanupOnce()
+		}
+	}
+}
+
+func (b *Bot) runCleanupOnce() {
+	cfg := b.config()
+	tmpAge := time.Duration(cfg.Sync.CleanupTmpDays) * 24 * time.Hour
+	if n, err := b.ws.CleanupOldTmp(tmpAge); err == nil && n > 0 {
+		slog.Info("cleaned expired tmp dirs", "count", n)
+	}
+	sessAge := time.Duration(cfg.Sync.CleanupSessionDays) * 24 * time.Hour
+	if n, err := b.store.PruneColdSessions(time.Now().Add(-sessAge)); err == nil && n > 0 {
+		slog.Info("pruned cold sessions", "count", n)
+	}
+	if n, err := b.ws.CleanupPrivateHomes(sessAge); err == nil && n > 0 {
+		slog.Info("cleaned expired private session homes", "count", n)
+	}
+	_, _ = b.store.PruneDedup(time.Now().Add(-7 * 24 * time.Hour))
+	_, _ = b.store.PruneOldReplies(time.Now().Add(-30 * 24 * time.Hour))
+	_, _ = b.store.PruneOldAudits(time.Now().AddDate(0, 0, -90))
+}
+
+func (b *Bot) HandleFeedback(ev *wecom.FeedbackEvent) {
+	if ev == nil || ev.StreamID == "" {
+		return
+	}
+	reply, err := b.store.GetReplyByStreamID(ev.StreamID)
+	if err != nil || reply == nil {
+		return
+	}
+	eventKey := ev.MsgID
+	if eventKey == "" {
+		eventKey = fmt.Sprintf("%s:%s:%d:%d", ev.StreamID, ev.Voter, ev.Rating, ev.CreateTime)
+	}
+	inserted, err := b.store.RecordFeedback(&store.FeedbackLog{
+		EventKey:  eventKey,
+		StreamID:  ev.StreamID,
+		ChatID:    ev.ChatID,
+		Voter:     ev.Voter,
+		Rating:    ev.Rating,
+		Reasons:   ev.Reasons,
+		Comment:   ev.Comment,
+		CreatedAt: time.Now().Unix(),
+	})
+	if err != nil {
+		slog.Warn("record feedback failed", "err", err)
+		return
+	}
+	if inserted {
+		slog.Info("recorded feedback", "stream_id", ev.StreamID, "voter", ev.Voter, "rating", ev.Rating)
+	}
+}
+
+// HandleMessage is the 4-layer inbound pipeline:
+//  1. SQLite idempotent dedup
+//  2. Zero-token command interceptor + access control
+//  3. Per-user FIFO / cross-user concurrent scheduler
+//  4. Workspace sync + unified Agent Engine execution + streaming reply
+func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.IncomingMessage) {
+	if msg == nil || msg.UserID == "" || msg.ChatID == "" || msg.MsgID == "" || (msg.ChatType != "single" && msg.ChatType != "group") {
+		return
+	}
+	defer msg.Admitted()
+	traceID := shortTraceID(msg.MsgID)
+	log := slog.With("trace", traceID, "bot", msg.BotName, "chat", msg.ChatID, "user", msg.UserID)
+
+	first, err := b.store.MarkMessageSeen(msg.MsgID, time.Now())
+	if err != nil {
+		log.Warn("dedup check failed", "err", err)
+		b.quickReply(ctx, tr, msg.ReplyCtx, "消息去重异常，请稍后重试。")
+		return
+	} else if !first {
+		log.Debug("duplicate message ignored")
+		return
+	}
+
+	isAdmin := b.IsAdmin(msg.UserID)
+	isGroup := msg.ChatType == "group"
+
+	if !isAdmin && !b.allowBotUser(msg.BotName, msg.UserID) {
+		b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前机器人未向你的账号开放使用权限。")
+		return
+	}
+	if len(msg.Text) > 65536 {
+		b.quickReply(ctx, tr, msg.ReplyCtx, "⚠️ 单条消息超过 64KB 上限，请精简文字或改为发送文件附件。")
+		return
+	}
+
+	// Pre-LLM zero-token command interceptor.
+	// Allow /doc and /pin even when attachments or quoted media are present.
+	if cmd, ok := parseCommand(msg.Text); ok && (!msg.HasMedia() || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth") {
+		if !isGroup && !b.allowDM(msg.UserID, isAdmin) && cmd.name != "/pair" && cmd.name != "/whoami" && cmd.name != "/help" {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。")
+			return
+		}
+		reply := b.handleCommand(ctx, msg, cmd, isAdmin)
+		msg.Admitted()
+		// Administrative commands may echo FAQ or context. Keep credential
+		// redaction independent of business visibility, including mock transports.
+		if cmd.name != "/whoami" && cmd.name != "/pair" {
+			cfg := b.config()
+			original := isAdmin && cfg.Access.ShowOriginal("admin", isGroup, cfg.IsTrustedGroupMode())
+			if cmd.name == "/faq" || cmd.name == "/context" || cmd.name == "/status" {
+				original = b.member(ctx, cfg, msg, isAdmin).raw
+			}
+			reply = b.replyText(reply, original && cfg == b.config() && b.IsAdmin(msg.UserID) == isAdmin)
+		}
+		b.quickReply(ctx, tr, msg.ReplyCtx, reply)
+		_ = b.store.InsertAudit(&store.AuditLog{
+			BotName:      msg.BotName,
+			ChatID:       msg.ChatID,
+			UserID:       msg.UserID,
+			MsgID:        msg.MsgID,
+			Prompt:       cmd.name,
+			ReplyPreview: truncateForLog(b.replyText(reply, false), 300),
+			Status:       "command",
+		})
+		log.Info("handled command", "cmd", cmd.name)
+		return
+	}
+
+	if !isGroup && !b.allowDM(msg.UserID, isAdmin) {
+		b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 私聊仅对授权成员开放，请在已开启的项目群中 `@我` 提问。")
+		return
+	}
+
+	g, err := b.store.GetGroup(msg.ChatID)
+	if err != nil {
+		log.Error("load group failed", "err", err)
+		b.quickReply(ctx, tr, msg.ReplyCtx, "系统状态读取异常，请稍后重试。")
+		return
+	}
+
+	if isGroup && !isAdmin {
+		if g == nil {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "本群尚未初始化，请联系管理员执行 `/init`。")
+			return
+		}
+		if !g.Enabled {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群机器人已关闭，仅管理员可用。")
+			return
+		}
+		if !b.allowGroupMember(g, msg.UserID) {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群未向你开放提问权限，请联系管理员。")
+			return
+		}
+	}
+
+	if g == nil {
+		room := b.room(msg.ChatID)
+		room.mu.Lock()
+		g, err = b.ensureGroupRecord(msg.ChatID, msg.BotName)
+		room.mu.Unlock()
+		if err != nil {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "初始化会话失败："+err.Error())
+			return
+		}
+	}
+
+	forceFresh := false
+	if rest, ok := extractInlineReset(msg.Text); ok {
+		forceFresh = true
+		msg.Text = rest
+	}
+
+	batchKey := [3]string{msg.BotName, msg.ChatID, msg.UserID}
+	if raw, ok := b.batches.LoadAndDelete(batchKey); ok {
+		batch := raw.(*pendingMedia)
+		if !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && msg.Text != "" && !strings.HasPrefix(msg.Text, "/") && !strings.HasPrefix(msg.Text, "／") && msg.Text != "继续" && batch.epoch == g.Epoch && time.Now().Before(batch.until) {
+			if batch.offer(msg.Text) {
+				b.quickReply(ctx, tr, msg.ReplyCtx, "已合并到上一条附件。")
+				return
+			}
+		}
+	}
+	effAgent := b.effectiveAgent(g, msg.BotName)
+	if _, err := b.engine.Get(effAgent); err != nil {
+		b.quickReply(ctx, tr, msg.ReplyCtx, "❌ "+err.Error())
+		return
+	}
+
+	stream := b.newStreamResponder(ctx, tr, msg)
+	startStage := b.formatInitialStage(g, effAgent)
+
+	startedAt := time.Now()
+	audit := &store.AuditLog{
+		BotName:   msg.BotName,
+		ChatID:    msg.ChatID,
+		UserID:    msg.UserID,
+		MsgID:     msg.MsgID,
+		Agent:     effAgent,
+		Model:     g.Model,
+		Prompt:    truncateForLog(b.replyText(msg.Text, false), 1000),
+		Status:    "running",
+		CreatedAt: startedAt.Unix(),
+	}
+
+	capturedEpoch := g.Epoch
+	var admitted bool
+	var batch *pendingMedia
+
+	cfg := b.config()
+	queueTimeout := time.Duration(cfg.Concurrency.TurnTimeoutSeconds) * time.Second
+	schedErr := b.sched.SubmitWithQueueTimeout(ctx, msg.ChatID, msg.UserID, isAdmin, queueTimeout,
+		func(pos int) {
+			admitted = true
+			if msg.HasMedia() && msg.Text == "" && !msg.HasQuote && cfg.Concurrency.MergeWindowMS > 0 {
+				batch = &pendingMedia{epoch: g.Epoch, ready: make(chan struct{}), until: time.Now().Add(time.Duration(cfg.Concurrency.MergeWindowMS) * time.Millisecond)}
+				b.batches.Store(batchKey, batch)
+			}
+			msg.Admitted()
+			if pos > 0 {
+				log.Info("turn queued", "agent", effAgent, "position", pos)
+			}
+			_ = b.store.InsertAudit(audit)
+			if pos > 0 {
+				stream.Start(fmt.Sprintf("当前排队第 %d 位，请稍候…（发 `/stop` 可取消）", pos))
+			} else {
+				stream.Start(startStage)
+			}
+		},
+		func(slotCtx context.Context) {
+			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh)
+		},
+	)
+
+	if batch != nil {
+		b.batches.CompareAndDelete(batchKey, batch)
+	}
+	if schedErr != nil && audit.Status == "running" {
+		var userMsg string
+		switch {
+		case errors.Is(schedErr, scheduler.ErrRateLimited):
+			audit.Status = "rejected"
+			userMsg = "⏱️ 提问过于频繁，请稍候片刻再试。"
+		case errors.Is(schedErr, scheduler.ErrUserQueueFull):
+			audit.Status = "rejected"
+			userMsg = "⏳ 你当前已有多个排队中的排查任务，请等待完成或发送 `/stop` 取消。"
+		case errors.Is(schedErr, scheduler.ErrQueueTimeout):
+			audit.Status = "timeout"
+			audit.ErrorMsg = "queue timeout"
+			userMsg = "⏱️ 排队等待超时，尚未调用模型，请稍后重试。"
+		case errors.Is(schedErr, context.Canceled):
+			audit.Status = "cancelled"
+			userMsg = "⏹️ 本次排查已取消。"
+		default:
+			audit.Status = "error"
+			audit.ErrorMsg = schedErr.Error()
+			userMsg = "❌ 任务调度失败：" + schedErr.Error()
+		}
+		audit.DurationMS = time.Since(startedAt).Milliseconds()
+		_ = b.store.InsertAudit(audit)
+		if admitted {
+			_, _ = stream.Finish(context.Background(), userMsg)
+		} else {
+			b.quickReply(ctx, tr, msg.ReplyCtx, userMsg)
+		}
+	}
+}
+
+func (b *Bot) newStreamResponder(ctx context.Context, tr wecom.Transport, msg *wecom.IncomingMessage) *wecom.StreamResponder {
+	cfg := b.config()
+	progressInterval := time.Duration(cfg.Concurrency.ProgressIntervalSeconds) * time.Second
+	streamCfg := wecom.StreamConfig{
+		StreamWindow:      wecom.DefaultStreamWindow,
+		StreamGraceWindow: wecom.DefaultStreamGraceWindow,
+		StreamDetachGuard: wecom.DefaultStreamDetachGuard,
+		ProgressInterval:  progressInterval,
+		MinUpdateSpacing:  2 * time.Second,
+		MaxStreamBytes:    wecom.DefaultMaxStreamBytes,
+		EnableFeedback:    true,
+	}
+	if msg.ChatType == "group" && msg.UserID != "" {
+		streamCfg.MentionPrefix = "<@" + msg.UserID + "> "
+		switch cfg.MentionMode {
+		case "always":
+			streamCfg.MentionInline = true
+			streamCfg.MentionDetached = true
+		case "detached":
+			streamCfg.MentionDetached = true
+		}
+	}
+	return wecom.NewStreamResponderWithConfig(ctx, tr, msg.ReplyCtx, streamCfg)
+}
+
+func (b *Bot) quickReply(ctx context.Context, tr wecom.Transport, rctx wecom.ReplyContext, content string) {
+	if strings.TrimSpace(content) == "" {
+		return
+	}
+	c, cancel := context.WithTimeout(ctx, wecom.DefaultReplyTimeout)
+	defer cancel()
+	content = b.replyText(content, true)
+	id := fmt.Sprintf("cmd_%d", time.Now().UnixNano())
+	if err := tr.ReplyStreamFrame(c, rctx, id, content, true, false); err != nil {
+		slog.Warn("quick reply failed", "chat_id", rctx.ChatID, "err", err)
+	}
+}
+
+func (b *Bot) ensureGroupRecord(chatID, _ string) (*store.Group, error) {
+	cfg := b.config()
+	g, err := b.store.GetGroup(chatID)
+	if err != nil {
+		return nil, err
+	}
+	if g != nil {
+		return g, nil
+	}
+	g = &store.Group{
+		ChatID:  chatID,
+		Enabled: false,
+		Agent:   "",
+		Role:    cfg.DefaultRole,
+		Epoch:   1,
+	}
+	if err := b.store.UpsertGroup(g); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func (b *Bot) effectiveAgent(g *store.Group, botName string) string {
+	if g != nil && g.Agent != "" {
+		return g.Agent
+	}
+	b.cfgMu.RLock()
+	a := b.liveBots[botName].defaultAgent
+	def := b.cfg.DefaultAgent
+	b.cfgMu.RUnlock()
+	if a != "" {
+		return a
+	}
+	return def
+}
+
+func (b *Bot) resolveGroupWorkDir(g *store.Group) string {
+	cfg := b.config()
+	if g != nil {
+		if g.WorktreePath != "" {
+			if info, err := os.Stat(g.WorktreePath); err == nil && info.IsDir() {
+				return g.WorktreePath
+			}
+		}
+		if g.RepoOriginPath != "" {
+			if info, err := os.Stat(g.RepoOriginPath); err == nil && info.IsDir() {
+				return g.RepoOriginPath
+			}
+		}
+	}
+	if cfg.ProjectRoot != "" {
+		if info, err := os.Stat(cfg.ProjectRoot); err == nil && info.IsDir() {
+			return cfg.ProjectRoot
+		}
+	}
+	wd, _ := os.Getwd()
+	return wd
+}
+
+func (b *Bot) formatInitialStage(g *store.Group, agentName string) string {
+	label := b.engine.DisplayName(agentName)
+	if g != nil && g.RepoAlias != "" && g.Branch != "" {
+		return fmt.Sprintf("已收到，正在用 %s 在 %s (%s) 分支排查…", label, g.RepoAlias, g.Branch)
+	}
+	if g != nil && g.RepoAlias != "" {
+		return fmt.Sprintf("已收到，正在用 %s 在 %s 项目排查…", label, g.RepoAlias)
+	}
+	return fmt.Sprintf("已收到，正在用 %s 排查中…", label)
+}
+
+func (b *Bot) formatWorkingStage(g *store.Group, agentName string) string {
+	label := b.engine.DisplayName(agentName)
+	if g != nil && g.Branch != "" {
+		return fmt.Sprintf("正在使用 %s 排查 %s 分支…", label, g.Branch)
+	}
+	return fmt.Sprintf("正在使用 %s 检索代码与工具…", label)
+}
+
+func shortTraceID(msgID string) string {
+	s := strings.TrimSpace(msgID)
+	if len(s) >= 8 {
+		return s[len(s)-8:]
+	}
+	if s != "" {
+		return s
+	}
+	return fmt.Sprintf("%x", time.Now().UnixNano()&0xffffffff)
+}
+
+func truncateForLog(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	return string(r[:maxRunes]) + "…"
+}
+
+type pendingMedia struct {
+	epoch  int64
+	until  time.Time
+	mu     sync.Mutex
+	text   string
+	closed bool
+	ready  chan struct{}
+}
+
+func (p *pendingMedia) offer(text string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.text != "" || time.Now().After(p.until) {
+		return false
+	}
+	p.text = text
+	close(p.ready)
+	return true
+}
+func (p *pendingMedia) take(ctx context.Context) string {
+	select {
+	case <-p.ready:
+	case <-ctx.Done():
+	case <-time.After(time.Until(p.until)):
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	return p.text
+}

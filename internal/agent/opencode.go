@@ -1,0 +1,275 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+)
+
+type OpenCodeAdapter struct {
+	mu  sync.RWMutex
+	cfg config.OpenCodeConfig
+}
+
+func NewOpenCodeAdapter(cfg config.OpenCodeConfig) *OpenCodeAdapter {
+	return &OpenCodeAdapter{cfg: cfg}
+}
+
+func (a *OpenCodeAdapter) getConfig() config.OpenCodeConfig {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg
+}
+
+func (a *OpenCodeAdapter) UpdateConfig(cfg config.OpenCodeConfig) {
+	a.mu.Lock()
+	a.cfg = cfg
+	a.mu.Unlock()
+}
+
+func (a *OpenCodeAdapter) Name() string        { return "opencode" }
+func (a *OpenCodeAdapter) DisplayName() string { return "OpenCode" }
+
+func (a *OpenCodeAdapter) Capabilities() Capabilities {
+	return Capabilities{
+		NativeSystemPrompt:   false,
+		NativeImages:         true,
+		NativeFiles:          true,
+		PersistentSession:    false,
+		SupportsScopedMCP:    false,
+		SupportsTrustedGroup: false,
+	}
+}
+
+func (a *OpenCodeAdapter) Check(ctx context.Context) CheckStatus {
+	return CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+}
+
+func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
+	cfg := a.getConfig()
+	args := []string{"run", "--format", "json"}
+	if req.scoped() {
+		args = append(args, "--standalone")
+	} else {
+		args = append(args, "--auto")
+	}
+	if strings.TrimSpace(req.ThreadID) != "" {
+		args = append(args, "--session", req.ThreadID)
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(cfg.Model)
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	if agentName := strings.TrimSpace(cfg.AgentName); agentName != "" && !req.scoped() {
+		args = append(args, "--agent", agentName)
+	}
+	for _, p := range append(append([]string{}, req.ImagePaths...), req.FilePaths...) {
+		if strings.TrimSpace(p) != "" {
+			args = append(args, "--file", p)
+		}
+	}
+	if !req.scoped() {
+		args = append(args, cfg.ExtraArgs...)
+	}
+	return args
+}
+
+func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
+	cfg := a.getConfig()
+	overrides := make(map[string]string, len(cfg.Env)+2)
+	for k, v := range cfg.Env {
+		overrides[k] = v
+	}
+	if req.WorkDir != "" {
+		if abs, absErr := filepath.Abs(req.WorkDir); absErr == nil {
+			overrides["PWD"] = abs
+		} else {
+			overrides["PWD"] = req.WorkDir
+		}
+	}
+	overrides["OPENCODE_PERMISSION"] = mergeOpenCodeQuestionDeny(os.Getenv("OPENCODE_PERMISSION"))
+
+	work := req.WorkDir
+	if req.scoped() {
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		home, err := req.privateHome("opencode", "data/opencode/auth.json", filepath.Join(user, ".local", "share", "opencode", "auth.json"))
+		if err != nil {
+			return nil, err
+		}
+		work = filepath.Join(home, "work")
+		if err := os.MkdirAll(work, 0700); err != nil {
+			return nil, err
+		}
+		permissions := `{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","external_directory":{`
+		for _, d := range append(append([]string{req.WorkDir, req.GroupDir}, req.ExtraDirs...), req.SkillDirs...) {
+			if !filepath.IsAbs(d) || strings.ContainsAny(d, "*?") {
+				return nil, errors.New("无效的只读目录")
+			}
+			key, _ := json.Marshal(filepath.ToSlash(d) + "/*")
+			permissions += string(key) + `:"allow",`
+		}
+		permissions = strings.TrimSuffix(permissions, ",") + "}}"
+		overrides = map[string]string{"PWD": work, "XDG_CONFIG_HOME": filepath.Join(home, "config"), "XDG_DATA_HOME": filepath.Join(home, "data"), "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_STATE_HOME": filepath.Join(home, "state"), "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_PERMISSION": permissions, "OPENCODE_CONFIG_CONTENT": `{"permission":` + permissions + "}"}
+	}
+	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
+		Restricted:      req.scoped(),
+		Binary:          cfg.Binary,
+		Args:            a.buildArgs(req),
+		WorkDir:         work,
+		Stdin:           req.UserPrompt,
+		DropEnv:         req.droppedEnvVars("CLAUDECODE", "WECOM_BOT_SECRET", "WECOM_BOT_ID"),
+		ExtraEnv:        overrides,
+		StaleErrorCheck: isStaleOpenCodeError,
+	}, func(stdout io.Reader) (*TurnResult, error) {
+		return parseOpenCodeJSONL(stdout, req.ThreadID, emit)
+	})
+	if res != nil && res.Model == "" {
+		if req.Model != "" {
+			res.Model = req.Model
+		} else {
+			res.Model = cfg.Model
+		}
+	}
+	return res, err
+}
+
+func mergeOpenCodeQuestionDeny(existing string) string {
+	perms := map[string]any{}
+	if strings.TrimSpace(existing) != "" {
+		_ = json.Unmarshal([]byte(existing), &perms)
+	}
+	perms["question"] = "deny"
+	b, err := json.Marshal(perms)
+	if err != nil {
+		return `{"question":"deny"}`
+	}
+	return string(b)
+}
+
+func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*TurnResult, error) {
+	res := &TurnResult{ThreadID: initialSessionID}
+	var textParts []string
+	var explicitErr error
+	var completed bool
+
+	err := ReadJSONLines(r, func(trimmed []byte) bool {
+		var evt map[string]any
+		if json.Unmarshal(trimmed, &evt) != nil {
+			return false
+		}
+		if sid, ok := evt["sessionID"].(string); ok && sid != "" {
+			res.ThreadID = sid
+		}
+		part, _ := evt["part"].(map[string]any)
+		if part != nil {
+			if sid, ok := part["sessionID"].(string); ok && sid != "" {
+				res.ThreadID = sid
+			}
+		}
+		kind, _ := evt["type"].(string)
+		switch kind {
+		case "text":
+			if part != nil {
+				if synthetic, _ := part["synthetic"].(bool); synthetic {
+					return false
+				}
+				if txt, ok := part["text"].(string); ok && strings.TrimSpace(txt) != "" {
+					textParts = append(textParts, strings.TrimSpace(txt))
+				}
+			}
+		case "tool_use":
+			if part != nil {
+				toolName, _ := part["tool"].(string)
+				res.recordTool(toolName)
+				if st, ok := part["state"].(map[string]any); ok && st["status"] == "error" {
+					service := cliService(toolName, st["input"])
+					res.recordCLIError(service, st["error"])
+					res.recordCLIError(service, st["output"])
+				}
+				if emit == nil {
+					return false
+				}
+				var inputStr string
+				if st, ok := part["state"].(map[string]any); ok {
+					if rawIn, err := json.Marshal(st["input"]); err == nil {
+						inputStr = string(rawIn)
+					}
+				}
+				emit(Event{Kind: EventStage, Stage: FriendlyToolStage(toolName, inputStr)})
+			}
+		case "reasoning":
+			if emit != nil {
+				emit(Event{Kind: EventStage, Stage: "💭 正在分析推理并整理结论"})
+			}
+		case "step_finish":
+			if reason, _ := part["reason"].(string); reason == "stop" {
+				completed = true
+			}
+			if part != nil {
+				if tokens, ok := part["tokens"].(map[string]any); ok {
+					res.Usage.InputTokens += jsonInt64(tokens["input"])
+					res.Usage.OutputTokens += jsonInt64(tokens["output"])
+					if cache, ok := tokens["cache"].(map[string]any); ok {
+						res.Usage.CachedTokens += jsonInt64(cache["read"])
+					}
+				}
+			}
+		case "error":
+			if explicitErr == nil {
+				explicitErr = errors.New(extractOpenCodeError(evt))
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return res, err
+	}
+	if len(textParts) > 0 {
+		res.Answer = strings.TrimSpace(strings.Join(textParts, "\n\n"))
+	}
+	if explicitErr != nil {
+		return res, explicitErr
+	}
+	if !completed {
+		return res, errors.New("opencode exited before final step_finish")
+	}
+	return res, nil
+}
+
+func extractOpenCodeError(evt map[string]any) string {
+	if eobj, ok := evt["error"].(map[string]any); ok {
+		if data, ok := eobj["data"].(map[string]any); ok {
+			if msg, ok := data["message"].(string); ok && msg != "" {
+				return msg
+			}
+		}
+		if msg, ok := eobj["message"].(string); ok && msg != "" {
+			return msg
+		}
+	}
+	if s, ok := evt["error"].(string); ok && s != "" {
+		return s
+	}
+	if s, ok := evt["message"].(string); ok && s != "" {
+		return s
+	}
+	return "opencode execution error"
+}
+
+func isStaleOpenCodeError(a, b string) bool {
+	s := strings.ToLower(a + " " + b)
+	return strings.Contains(s, "session not found") || strings.Contains(s, "unknown session")
+}

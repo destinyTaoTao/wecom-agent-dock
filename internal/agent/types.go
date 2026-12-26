@@ -1,0 +1,161 @@
+package agent
+
+import (
+	"context"
+	"errors"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
+)
+
+// ErrStaleSession indicates the stored thread/session ID can no longer be resumed.
+var ErrStaleSession = errors.New("agent: stale or missing session")
+
+// ErrNotSent is the only safe fallback signal after acquiring a session.
+var ErrNotSent = errors.New("agent: prompt not sent")
+var ErrOutcomeUnknown = errors.New("执行结果未确认，请先核对工具执行情况，未自动重试")
+
+// Capabilities declares what an Agent CLI adapter natively supports so upper
+// layers (bot/prompt composer) never branch on concrete CLI names.
+type Capabilities struct {
+	UseGroupDirWhenUnbound bool // Limit implicit file searches to the room. Project reads require an explicit path.
+	NativeSystemPrompt     bool // supports dedicated system-prompt flag/file
+	NativeImages           bool // accepts image paths via CLI flags (--image / --file)
+	NativeFiles            bool // accepts file paths via CLI flags (--file)
+	PersistentSession      bool // supports long-lived bidirectional session reuse
+	SupportsScopedMCP      bool // mounts controlled read-only MCP via loopback mcp_guard in scoped turns
+	SupportsTrustedGroup   bool // supports trusted-group local troubleshooting skills/tools in group chats
+}
+
+type EventKind string
+
+const (
+	EventSessionID EventKind = "session_id"
+	EventStage     EventKind = "stage"
+	EventPreview   EventKind = "preview"
+	EventAnswer    EventKind = "answer"
+	EventUsage     EventKind = "usage"
+	EventError     EventKind = "error"
+)
+
+// Event is the normalized streaming event emitted by every Adapter.
+type Event struct {
+	Kind      EventKind
+	SessionID string
+	Stage     string
+	Text      string
+	Model     string
+	Usage     TokenUsage
+	Err       error
+}
+
+type EventFunc func(Event)
+type ProgressFunc func(stage string)
+
+type TokenUsage struct {
+	InputTokens  int64
+	OutputTokens int64
+	CachedTokens int64
+}
+
+// TurnRequest is the high-level, CLI-agnostic request passed by bot to Engine.
+type TurnRequest struct {
+	ReadOnlyMCP          map[string]config.ReadOnlyServer
+	DropEnvVars          []string // env var names only (never values) stripped from scoped CLI subprocesses
+	TrustedGroup         bool     // true when config group_mode=trusted grants local troubleshooting skills in company-internal chats
+	StateDirs            []string // dedicated user-home subdirectories for trusted skill state
+	SkillExcludePrefixes []string // optional prefixes excluded from live skill mirroring in trusted group mode
+	OnPreview            func(text string)
+	Agent                string // codex | claude | opencode | future adapters
+	SessionKey           string // "<chat_id>:<user_id>:<agent>" for warm pool lookup
+	ThreadID             string // empty for fresh session, non-empty to resume
+	Model                string // optional per-group override
+	WorkDir              string
+	GroupDir             string
+	ExtraDirs            []string // extra read-only business directories (related repos, multi-project worktrees, project root)
+	ProtectedDirs        []string // write-protected business repo origins (never expands CLI --add-dir read scope)
+	SkillDirs            []string // reference skill directories kept distinct from business ExtraDirs
+	ImagePaths           []string
+	FilePaths            []string
+	NoReplay             bool        // Explicit continuation must never start a fresh thread.
+	PromptInput          PromptInput // structured prompt material; Engine renders per adapter Capabilities
+	SystemPrompt         string      // rendered by Engine before invoking Adapter
+	UserPrompt           string      // rendered by Engine before invoking Adapter
+}
+
+type TurnResult struct {
+	Grant        *wecom.CLIAuthorization `json:"-"`
+	GrantService string                  `json:"-"`
+	// Counts require paired tool IDs. A return is not proof of business success.
+	ToolCalls, ToolReturns, ToolFailures int
+	Tools                                []string // Observed tool requests only, never tool arguments or an assertion of success.
+	ThreadID                             string
+	Answer                               string
+	Model                                string
+	Usage                                TokenUsage
+	WarmHit                              bool // true when served by a reused warm session process
+}
+
+type CheckStatus struct {
+	Name      string `json:"name"`
+	Available bool   `json:"available"`
+	Binary    string `json:"binary"`
+	Resolved  string `json:"resolved,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type PoolStats struct {
+	Enabled     bool  `json:"enabled"`
+	MaxSessions int   `json:"max_sessions"`
+	Current     int   `json:"current"`
+	InUse       int   `json:"in_use"`
+	Idle        int   `json:"idle"`
+	Hits        int64 `json:"hits"`
+	Misses      int64 `json:"misses"`
+	Evictions   int64 `json:"evictions"`
+}
+
+// Adapter is the minimal contract any CLI agent backend must implement.
+type Adapter interface {
+	Name() string
+	DisplayName() string
+	Capabilities() Capabilities
+	Check(ctx context.Context) CheckStatus
+	RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error)
+}
+
+// PersistentAdapter is an optional extension for adapters that can keep a
+// warm bidirectional process alive across consecutive turns of the same session.
+type PersistentAdapter interface {
+	Adapter
+	OpenSession(ctx context.Context, req TurnRequest) (PersistentSession, error)
+	SessionFingerprint(req TurnRequest) string
+}
+
+// PersistentSession represents one live, warm agent process bound to a single
+// conversation thread. SendTurn calls are serialized by SessionPool.
+type PersistentSession interface {
+	SendTurn(ctx context.Context, prompt string, emit EventFunc) (*TurnResult, error)
+	Fingerprint() string
+	ThreadID() string
+	Alive() bool
+	Close() error
+}
+
+func (r *TurnResult) recordTool(name string) {
+	if name == "" || len(name) > 96 || len(r.Tools) >= 8 {
+		return
+	}
+	for _, c := range name {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return
+		}
+	}
+	for _, t := range r.Tools {
+		if t == name {
+			return
+		}
+	}
+	r.Tools = append(r.Tools, name)
+}
