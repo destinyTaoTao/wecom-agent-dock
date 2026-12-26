@@ -212,5 +212,8 @@ func (b *Bot) bindMember(msg *wecom.IncomingMessage, arg string, admin bool) str
 		return "成员角色保存失败。"
 	}
 	b.sched.CancelUserAllChats(args[0])
+	if b.engine != nil {
+		b.engine.EvictUserAllChats(args[0])
+	}
 	return fmt.Sprintf("本地后备角色已更新（%s）。通讯录和配置文件优先，该设置不授予管理权或入群权限。", args[1])
 }

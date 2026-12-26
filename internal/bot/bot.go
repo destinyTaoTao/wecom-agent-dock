@@ -284,7 +284,7 @@ func (b *Bot) ReloadConfig() (string, error) {
 	for _, uid := range revokedAdmins {
 		b.sched.CancelUserAllChats(uid)
 		if b.engine != nil {
-			b.engine.EvictChat(uid)
+			b.engine.EvictUserAllChats(uid)
 		}
 	}
 
