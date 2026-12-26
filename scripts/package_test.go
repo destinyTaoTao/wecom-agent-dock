@@ -3,6 +3,7 @@ package main
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"io"
 	"os"
@@ -24,7 +25,7 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 			t.Fatal("private files selected")
 		}
 	}
-	for _, f := range []string{"README.md", "docs/GETTING_STARTED.md", "docs/assets/cover.webp", "docs/assets/architecture.svg", "docs/assets/conversation.svg", "LICENSE", "scripts/run.sh", "config.example.yaml", "internal/bot/authorization_darwin.go", "scripts/package.go"} {
+	for _, f := range []string{"README.md", "docs/GETTING_STARTED.md", "docs/assets/cover.webp", "docs/assets/architecture.svg", "docs/assets/conversation.svg", "LICENSE", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh", "config.example.yaml", "internal/bot/authorization_darwin.go", "scripts/package.go"} {
 		if !slices.Contains(files, f) {
 			t.Fatal("missing", f)
 		}
@@ -98,6 +99,179 @@ func TestPackagingRejectsPrivateTemplate(t *testing.T) {
 		}
 		if checkPublicTemplate(f) == nil {
 			t.Fatal("private template accepted")
+		}
+	}
+}
+
+func TestUnixOpsScriptsPackagingLineEndingsAndHygiene(t *testing.T) {
+	t.Chdir("..")
+	wantUnix := []string{"scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
+	for _, script := range wantUnix {
+		if !slices.Contains(unixFiles, script) {
+			t.Fatalf("unixFiles missing %s: %v", script, unixFiles)
+		}
+	}
+
+	tmp := t.TempDir()
+	files, err := copySources(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range wantUnix {
+		if !slices.Contains(files, script) {
+			t.Fatalf("source archive missing %s", script)
+		}
+	}
+
+	// Verify source zip includes all unix ops scripts with 0755 mode and LF-only line endings.
+	srcZip := filepath.Join(tmp, "source.zip")
+	if err := archive(srcZip, tmp, files); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.OpenReader(srcZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	seenZip := map[string]bool{}
+	for _, entry := range zr.File {
+		rel := strings.TrimPrefix(entry.Name, project+"/")
+		if !slices.Contains(wantUnix, rel) {
+			continue
+		}
+		seenZip[rel] = true
+		if gotMode := entry.Mode() & 0o777; gotMode != 0o755 {
+			t.Fatalf("source zip %s mode=%04o, want 0755", rel, gotMode)
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(data, []byte("\r")) {
+			t.Fatalf("source zip %s contains CR/CRLF line endings", rel)
+		}
+	}
+	for _, script := range wantUnix {
+		if !seenZip[script] {
+			t.Fatalf("source zip missing %s", script)
+		}
+	}
+
+	// Verify macOS tar.gz archive includes all unixFiles with exact 0755 mode and LF-only contents.
+	macList := slices.Concat(unixFiles, []string{"config.example.yaml"})
+	macTgz := filepath.Join(tmp, "mac-ops.tar.gz")
+	if err := archive(macTgz, tmp, macList); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(macTgz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	seenTar := map[string]bool{}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel := strings.TrimPrefix(h.Name, project+"/")
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasSuffix(rel, ".sh") {
+			seenTar[rel] = true
+			if gotMode := h.Mode & 0o777; gotMode != 0o755 {
+				t.Fatalf("mac tar.gz %s mode=%04o, want 0755", rel, gotMode)
+			}
+			if bytes.Contains(data, []byte("\r")) {
+				t.Fatalf("mac tar.gz %s contains CR/CRLF line endings", rel)
+			}
+		} else if gotMode := h.Mode & 0o777; gotMode != 0o644 {
+			t.Fatalf("mac tar.gz non-script %s mode=%04o, want 0644", rel, gotMode)
+		}
+	}
+	for _, script := range wantUnix {
+		if !seenTar[script] {
+			t.Fatalf("mac tar.gz missing %s", script)
+		}
+	}
+
+	// Static hygiene checks on all repository shell scripts: pure LF, POSIX shebang, no secrets or private paths.
+	forbiddenSubstrings := []string{
+		"-----BEGIN ",
+		"PRIVATE KEY",
+		"WECOM_BOT_SECRET",
+		"/Users/",
+		"/home/",
+		"C:\\Users\\",
+	}
+	for _, script := range append(slices.Clone(wantUnix), "scripts/build.sh") {
+		raw, err := os.ReadFile(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte("\r")) {
+			t.Fatalf("%s must use LF line endings (found CR byte)", script)
+		}
+		if !bytes.HasPrefix(raw, []byte("#!/bin/sh\n")) {
+			t.Fatalf("%s must start with POSIX #!/bin/sh shebang", script)
+		}
+		content := string(raw)
+		for _, bad := range forbiddenSubstrings {
+			if strings.Contains(content, bad) {
+				t.Fatalf("%s contains forbidden secret/private token %q", script, bad)
+			}
+		}
+	}
+
+	// Verify key security invariants in stop.sh and install-autostart.sh.
+	stopRaw, err := os.ReadFile("scripts/stop.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopText := string(stopRaw)
+	if strings.Contains(stopText, "pkill") {
+		t.Fatal("scripts/stop.sh must never invoke pkill")
+	}
+	for _, want := range []string{"wecom-agent-dock.lock", "ps -p", "-o command=", "launchctl bootout"} {
+		if !strings.Contains(stopText, want) {
+			t.Fatalf("scripts/stop.sh missing expected safety mechanism %q", want)
+		}
+	}
+
+	autostartRaw, err := os.ReadFile("scripts/install-autostart.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	autostartText := string(autostartRaw)
+	for _, want := range []string{
+		"LimitLoadToSessionType",
+		"<string>Aqua</string>",
+		"<key>RunAtLoad</key>",
+		"<key>SuccessfulExit</key>",
+		"<false/>",
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"launchctl bootstrap",
+		"launchctl bootout",
+	} {
+		if !strings.Contains(autostartText, want) {
+			t.Fatalf("scripts/install-autostart.sh missing expected LaunchAgent requirement %q", want)
 		}
 	}
 }

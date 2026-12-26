@@ -23,9 +23,24 @@ const (
 	DefaultStreamGraceWindow  = 5*time.Minute + 30*time.Second
 	DefaultStreamDetachGuard  = 3 * time.Second
 	DefaultProgressMinSpacing = 2500 * time.Millisecond
+	DefaultFirstStageSpacing  = 1 * time.Second
 	DefaultMaxStreamBytes     = 18000
 	DefaultReplyTimeout       = 90 * time.Second
 )
+
+// AdaptiveUpdateSpacing returns the recommended MinUpdateSpacing for a WeCom
+// chat given its current number of concurrently active turns, staying well
+// inside WeCom's 20/min per-chat outbound limit.
+func AdaptiveUpdateSpacing(activeInChat int) time.Duration {
+	switch {
+	case activeInChat <= 1:
+		return 1500 * time.Millisecond
+	case activeInChat == 2:
+		return 2500 * time.Millisecond
+	default:
+		return 4 * time.Second
+	}
+}
 
 type StreamConfig struct {
 	StreamWindow      time.Duration
@@ -33,6 +48,7 @@ type StreamConfig struct {
 	StreamDetachGuard time.Duration
 	ProgressInterval  time.Duration
 	MinUpdateSpacing  time.Duration
+	FirstStageSpacing time.Duration // optional shorter spacing for the first stage/preview refresh after frame #1; <=0 falls back to MinUpdateSpacing
 	MaxStreamBytes    int
 	EnableFeedback    bool
 	MentionPrefix     string // optional "<@userid> " prefix for group replies
@@ -50,6 +66,7 @@ func defaultStreamConfig(progressInterval time.Duration, enableFeedback bool) St
 		StreamDetachGuard: DefaultStreamDetachGuard,
 		ProgressInterval:  progressInterval,
 		MinUpdateSpacing:  DefaultProgressMinSpacing,
+		FirstStageSpacing: DefaultFirstStageSpacing,
 		MaxStreamBytes:    DefaultMaxStreamBytes,
 		EnableFeedback:    enableFeedback,
 	}
@@ -61,22 +78,27 @@ func defaultStreamConfig(progressInterval time.Duration, enableFeedback bool) St
 //   - Seals the stream bubble at the 5-minute safe cutoff (before WeCom's 6m expiry)
 //     and delivers late or >18KB answers via ACK-confirmed proactive messages
 type StreamResponder struct {
-	wire         sync.Mutex // serialize progress, timed detach and final ACK on one req_id
-	mu           sync.Mutex
-	transport    Transport
-	rctx         ReplyContext
-	cfg          StreamConfig
-	streamID     string
-	started      time.Time
-	lastSent     time.Time
-	stage        string
-	preview      string
-	timer        *time.Timer
-	sent         bool
-	detached     bool
-	streamClosed bool
-	done         bool
-	runCtx       context.Context
+	wire                sync.Mutex // serialize progress, timed detach and final ACK on one req_id
+	mu                  sync.Mutex
+	transport           Transport
+	rctx                ReplyContext
+	cfg                 StreamConfig
+	streamID            string
+	started             time.Time
+	lastSent            time.Time
+	stage               string
+	preview             string
+	timer               *time.Timer
+	rev                 uint64
+	sentRev             uint64
+	sending             bool
+	firstUpdatePending  bool
+	firstUpdateConsumed bool
+	sent                bool
+	detached            bool
+	streamClosed        bool
+	done                bool
+	runCtx              context.Context
 }
 
 func NewStreamResponder(runCtx context.Context, tr Transport, rctx ReplyContext, progressInterval time.Duration, enableFeedback bool) *StreamResponder {
@@ -112,6 +134,7 @@ func (s *StreamResponder) Start(initialStage string) {
 	}
 	s.stage = initialStage
 	s.started = time.Now()
+	s.rev++
 	s.mu.Unlock()
 
 	s.sendProgressNow()
@@ -133,8 +156,12 @@ func (s *StreamResponder) UpdateStage(stage string) {
 	}
 	s.stage = stage
 	s.preview = ""
-	if s.timer != nil && s.sent {
-		delay := s.clampToWindowLocked(time.Until(s.lastSent.Add(s.cfg.MinUpdateSpacing)))
+	s.rev++
+	if s.sent && !s.firstUpdateConsumed {
+		s.firstUpdatePending = true
+	}
+	if s.timer != nil && s.sent && !s.sending {
+		delay := s.clampToWindowLocked(time.Until(s.lastSent.Add(s.updateSpacingLocked())))
 		s.timer.Reset(delay)
 	}
 }
@@ -161,10 +188,25 @@ func (s *StreamResponder) UpdatePreview(text string) {
 		return
 	}
 	s.preview = text
-	if s.timer != nil && s.sent {
-		delay := s.clampToWindowLocked(time.Until(s.lastSent.Add(s.cfg.MinUpdateSpacing)))
+	s.rev++
+	if s.sent && !s.firstUpdateConsumed {
+		s.firstUpdatePending = true
+	}
+	if s.timer != nil && s.sent && !s.sending {
+		delay := s.clampToWindowLocked(time.Until(s.lastSent.Add(s.updateSpacingLocked())))
 		s.timer.Reset(delay)
 	}
+}
+
+func (s *StreamResponder) updateSpacingLocked() time.Duration {
+	spacing := s.cfg.MinUpdateSpacing
+	if spacing <= 0 {
+		return 0
+	}
+	if !s.firstUpdateConsumed && s.cfg.FirstStageSpacing > 0 && s.cfg.FirstStageSpacing < spacing {
+		return s.cfg.FirstStageSpacing
+	}
+	return spacing
 }
 
 func (s *StreamResponder) sendProgressNow() {
@@ -216,6 +258,9 @@ func (s *StreamResponder) sendProgressNow() {
 		}
 	}
 	attachFB := s.cfg.EnableFeedback && !s.sent
+	sendingRev := s.rev
+	consumingFirstUpdate := s.sent && s.firstUpdatePending
+	s.sending = true
 	s.mu.Unlock()
 
 	c, cancel := context.WithTimeout(s.runCtx, 8*time.Second)
@@ -224,6 +269,7 @@ func (s *StreamResponder) sendProgressNow() {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.sending = false
 	if s.done || s.detached {
 		return
 	}
@@ -233,6 +279,11 @@ func (s *StreamResponder) sendProgressNow() {
 	} else {
 		s.sent = true
 		s.lastSent = time.Now()
+		s.sentRev = sendingRev
+		if consumingFirstUpdate {
+			s.firstUpdateConsumed = true
+			s.firstUpdatePending = false
+		}
 		if errors.Is(err, ErrAckTimeout) || errors.Is(err, context.DeadlineExceeded) {
 			// A late ACK for this progress frame could collide with a later
 			// inline final frame on the same req_id. Switch this turn's final
@@ -247,6 +298,13 @@ func (s *StreamResponder) sendProgressNow() {
 		}
 		if err != nil {
 			slog.Debug("wecom progress frame failed", "stream", s.streamID, "err", err)
+		}
+		if s.rev != s.sentRev {
+			if !s.firstUpdateConsumed {
+				s.firstUpdatePending = true
+			}
+			s.resetTimerLocked(s.clampToWindowLocked(time.Until(s.lastSent.Add(s.updateSpacingLocked()))))
+			return
 		}
 	}
 	s.resetTimerLocked(s.clampToWindowLocked(s.cfg.ProgressInterval))

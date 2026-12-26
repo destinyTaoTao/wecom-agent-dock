@@ -30,7 +30,7 @@ var (
 		"docs/assets/cover.webp", "docs/assets/conversation.svg", "docs/assets/architecture.svg",
 	}
 	windowsFiles = []string{"scripts/run.ps1", "scripts/instance-lib.ps1", "scripts/start.cmd", "scripts/stop.cmd", "scripts/stop.ps1", "scripts/install-autostart.ps1"}
-	unixFiles    = []string{"scripts/run.sh"}
+	unixFiles    = []string{"scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
 	targets      = []platform{
 		{"windows", "amd64", ".zip"}, {"darwin", "arm64", ".tar.gz"}, {"darwin", "amd64", ".tar.gz"},
 	}
