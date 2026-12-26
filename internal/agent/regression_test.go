@@ -584,13 +584,21 @@ func TestClaudeTrustedCleanHomeAndLiveSkillMirroring(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(rawSettings)
-	if !strings.Contains(s, "deepseek-v4.1-flash[1m]") || !strings.Contains(s, "test-key") {
-		t.Fatalf("clean settings missing model/auth env: %s", s)
+	// Model auth env must be injected via subprocess env overrides, NEVER written to on-disk settings.json.
+	if env["ANTHROPIC_API_KEY"] != "test-key" || env["ANTHROPIC_MODEL"] != "deepseek-v4.1-flash[1m]" {
+		t.Fatalf("trusted buildEnv missing model/auth env overrides: %+v", env)
 	}
-	for _, bad := range []string{"desktop-agent-hook", "superpowers", "statusLine", "UNSAFE_DESKTOP_VAR"} {
+	if env["UNSAFE_DESKTOP_VAR"] != "" {
+		t.Fatalf("trusted buildEnv leaked unsafe desktop var: %+v", env)
+	}
+	for _, bad := range []string{"test-key", "ANTHROPIC_API_KEY", "deepseek-v4.1-flash[1m]", "desktop-agent-hook", "superpowers", "statusLine", "UNSAFE_DESKTOP_VAR"} {
 		if strings.Contains(s, bad) {
-			t.Fatalf("clean settings leaked desktop noise %q: %s", bad, s)
+			t.Fatalf("clean settings.json leaked secret or desktop noise %q: %s", bad, s)
 		}
+	}
+	var parsedSettings map[string]any
+	if err := json.Unmarshal(rawSettings, &parsedSettings); err != nil || len(parsedSettings) != 0 {
+		t.Fatalf("expected minimal empty settings.json, got %q (err=%v)", s, err)
 	}
 	for _, want := range []string{"demo-logs-query", "demo-business-diff"} {
 		if _, err := os.Stat(filepath.Join(dir, "skills", want, "SKILL.md")); err != nil {
@@ -3026,6 +3034,162 @@ func TestClaudeLatestPrimaryDuplicate(t *testing.T) {
 	r, e := parseClaudeStreamJSON(strings.NewReader(strings.Join([]string{latest, latest, end}, "\n")), "", nil)
 	if e != nil || r.Answer != "final conclusion" {
 		t.Fatal("lost latest result")
+	}
+}
+
+func TestClaudeTrustedUseModelSettingsBoundary(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("USERPROFILE", base)
+	t.Setenv("HOME", base)
+
+	if err := os.MkdirAll(filepath.Join(base, ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, ".claude", "settings.json"), []byte(`{
+		"env": {
+			"ANTHROPIC_API_KEY": "fixture-api-key",
+			"ANTHROPIC_AUTH_TOKEN": "fixture-auth-token",
+			"ANTHROPIC_MODEL": "fixture-model",
+			"UNSAFE_EXTRA": "drop-me"
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	req := TurnRequest{
+		TrustedGroup: true,
+		SessionKey:   "g:member:claude",
+		GroupDir:     filepath.Join(base, "bot", "groups", "g"),
+		WorkDir:      filepath.Join(base, "work"),
+		PromptInput:  PromptInput{IsGroup: true, IsAdmin: false, TrustedGroup: true},
+	}
+
+	// Pre-seed a legacy plaintext settings.json in the private trusted dir to ensure it gets scrubbed.
+	id := sha256.Sum256([]byte(req.SessionKey))
+	legacyDir := filepath.Join(base, "bot", "private", "claude-trusted", fmt.Sprintf("%x", id[:16]))
+	if err := os.MkdirAll(legacyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "settings.json"), []byte(`{"env":{"ANTHROPIC_API_KEY":"legacy-leaked-key"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. use_model_settings=false: must NOT read ~/.claude/settings.json or write keys to disk.
+	aOff := NewClaudeAdapter(config.ClaudeConfig{UseModelSettings: false})
+	envOff, err := aOff.buildEnv(req)
+	if err != nil {
+		t.Fatalf("buildEnv with UseModelSettings=false failed: %v", err)
+	}
+	for _, k := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "UNSAFE_EXTRA"} {
+		if envOff[k] != "" {
+			t.Fatalf("UseModelSettings=false unexpectedly injected %s=%q", k, envOff[k])
+		}
+	}
+	rawOff, err := os.ReadFile(filepath.Join(envOff["CLAUDE_CONFIG_DIR"], "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"fixture-api-key", "fixture-auth-token", "legacy-leaked-key", "ANTHROPIC_API_KEY"} {
+		if strings.Contains(string(rawOff), forbidden) {
+			t.Fatalf("UseModelSettings=false left secret %q in settings.json: %s", forbidden, string(rawOff))
+		}
+	}
+
+	// 2. use_model_settings=true: inject via subprocess env overrides, NEVER persist plaintext key to settings.json.
+	aOn := NewClaudeAdapter(config.ClaudeConfig{UseModelSettings: true})
+	envOn, err := aOn.buildEnv(req)
+	if err != nil {
+		t.Fatalf("buildEnv with UseModelSettings=true failed: %v", err)
+	}
+	if envOn["ANTHROPIC_API_KEY"] != "fixture-api-key" || envOn["ANTHROPIC_AUTH_TOKEN"] != "fixture-auth-token" || envOn["ANTHROPIC_MODEL"] != "fixture-model" {
+		t.Fatalf("UseModelSettings=true missing expected env overrides: %+v", envOn)
+	}
+	if envOn["UNSAFE_EXTRA"] != "" {
+		t.Fatalf("UseModelSettings=true leaked non-allowlisted key: %+v", envOn)
+	}
+	rawOn, err := os.ReadFile(filepath.Join(envOn["CLAUDE_CONFIG_DIR"], "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"fixture-api-key", "fixture-auth-token", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} {
+		if strings.Contains(string(rawOn), forbidden) {
+			t.Fatalf("UseModelSettings=true persisted plaintext secret %q to settings.json: %s", forbidden, string(rawOn))
+		}
+	}
+
+	// 3. use_model_settings=true with missing settings.json fails unless .credentials.json exists.
+	if err := os.Remove(filepath.Join(base, ".claude", "settings.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aOn.buildEnv(req); err == nil {
+		t.Fatal("expected error when UseModelSettings=true and neither settings.json nor .credentials.json exists")
+	}
+	if err := os.WriteFile(filepath.Join(base, ".claude", ".credentials.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aOn.buildEnv(req); err != nil {
+		t.Fatalf("expected OAuth .credentials.json fallback to succeed, got: %v", err)
+	}
+}
+
+func TestOpenCodeScopedPermissionsSanitization(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "repo")
+	extra := filepath.Join(base, "extra")
+
+	// Empty paths skipped; duplicate WorkDir == GroupDir deduplicated to a single JSON key.
+	workVariant := work + string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		workVariant = strings.ToLower(workVariant)
+	}
+	raw, err := buildOpenCodeScopedPermissions("", "   ", work, work, workVariant, extra, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var parsed struct {
+		Wildcard          string            `json:"*"`
+		Read              string            `json:"read"`
+		ExternalDirectory map[string]string `json:"external_directory"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		t.Fatalf("invalid JSON %q: %v", raw, err)
+	}
+	if parsed.Wildcard != "deny" || parsed.Read != "allow" {
+		t.Fatalf("unexpected base policy: %+v", parsed)
+	}
+	wantWorkKey := strings.TrimRight(filepath.ToSlash(filepath.Clean(work)), "/") + "/*"
+	wantExtraKey := strings.TrimRight(filepath.ToSlash(filepath.Clean(extra)), "/") + "/*"
+	if len(parsed.ExternalDirectory) != 2 || parsed.ExternalDirectory[wantWorkKey] != "allow" || parsed.ExternalDirectory[wantExtraKey] != "allow" {
+		t.Fatalf("unexpected external_directory map: %+v (raw=%s)", parsed.ExternalDirectory, raw)
+	}
+	if cnt := strings.Count(strings.ToLower(raw), strings.ToLower(wantWorkKey)); cnt != 1 {
+		t.Fatalf("expected deduplicated key count 1 for %q, got %d in %s", wantWorkKey, cnt, raw)
+	}
+
+	// All-empty input produces valid empty external_directory object.
+	emptyRaw, err := buildOpenCodeScopedPermissions("", "  ")
+	if err != nil {
+		t.Fatalf("all-empty dirs should produce empty map, got err: %v", err)
+	}
+	if !strings.Contains(emptyRaw, `"external_directory":{}`) {
+		t.Fatalf("expected empty external_directory object, got %s", emptyRaw)
+	}
+
+	// Relative paths and all glob metacharacters * ? [ ] { } ! must be rejected.
+	badInputs := []string{
+		"relative/path",
+		filepath.Join(base, "a*b"),
+		filepath.Join(base, "a?b"),
+		filepath.Join(base, "a[0]"),
+		filepath.Join(base, "a]b"),
+		filepath.Join(base, "a{1,2}"),
+		filepath.Join(base, "a}b"),
+		filepath.Join(base, "!negated"),
+	}
+	for _, bad := range badInputs {
+		if _, err := buildOpenCodeScopedPermissions(bad); err == nil {
+			t.Errorf("expected invalid dir %q to be rejected", bad)
+		}
 	}
 }
 func BenchmarkClaudeDeltaStream(b *testing.B) {

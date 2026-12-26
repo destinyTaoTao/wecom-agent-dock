@@ -30,6 +30,89 @@ func TestRotatingFileWriter(t *testing.T) {
 	}
 }
 
+func TestRotatingFileWriterRotateFailureNoPanic(t *testing.T) {
+	t.Run("reopen_failure_returns_error_and_recovers", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "bot.log")
+		w, err := NewRotatingFileWriter(p, 1, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		w.maxBytes = 16
+
+		if _, err := w.Write([]byte("1234567890\n")); err != nil {
+			t.Fatalf("initial write failed: %v", err)
+		}
+
+		// Point w.path inside a regular file so openLocked() deterministically fails on
+		// Windows and Unix during rotation without relying on chmod semantics.
+		blockerFile := filepath.Join(dir, "not-a-dir")
+		if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		w.path = filepath.Join(blockerFile, "bot.log")
+
+		// Exceed maxBytes to trigger rotation: must return error instead of nil-deref panic.
+		if n, err := w.Write([]byte("trigger-rotation-payload\n")); err == nil || n != 0 {
+			t.Fatalf("expected rotation open failure error without panic, got n=%d err=%v", n, err)
+		}
+		// Subsequent write while still broken must also return error without panic.
+		if n, err := w.Write([]byte("second-attempt\n")); err == nil || n != 0 {
+			t.Fatalf("expected repeated open failure without panic, got n=%d err=%v", n, err)
+		}
+
+		// Restore valid path: writer must recover cleanly on the next Write.
+		w.path = p
+		if _, err := w.Write([]byte("recovered-line\n")); err != nil {
+			t.Fatalf("expected writer to recover after valid path restored: %v", err)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "recovered-line") {
+			t.Fatalf("expected recovered write in log file, got %q", string(raw))
+		}
+	})
+
+	t.Run("rename_blocked_falls_back_without_panic", func(t *testing.T) {
+		dir := t.TempDir()
+		p := filepath.Join(dir, "bot.log")
+		w, err := NewRotatingFileWriter(p, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		w.maxBytes = 16
+
+		if _, err := w.Write([]byte("initial-line\n")); err != nil {
+			t.Fatal(err)
+		}
+		// With maxBackups=1, os.Remove(p+".1") fails on a non-empty directory across both
+		// Windows and Unix, so os.Rename(p, p+".1") deterministically fails.
+		blockDir := p + ".1"
+		if err := os.MkdirAll(blockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(blockDir, "hold"), []byte("1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Must fall back to reopening and appending to p without panicking.
+		if _, err := w.Write([]byte("after-blocked-rename\n")); err != nil {
+			t.Fatalf("expected fallback append when rename is blocked, got err=%v", err)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), "initial-line") || !strings.Contains(string(raw), "after-blocked-rename") {
+			t.Fatalf("expected both lines preserved in %s, got %q", p, string(raw))
+		}
+	})
+}
+
 func TestHealthServerLoopback(t *testing.T) {
 	if _, err := StartHealthServer("0.0.0.0:18999", nil, nil); err == nil {
 		t.Fatal("expected non-loopback address to be rejected")

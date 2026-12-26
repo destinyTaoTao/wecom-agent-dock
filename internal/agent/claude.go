@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,11 +179,20 @@ func (a *ClaudeAdapter) buildEnv(req TurnRequest) (map[string]string, error) {
 			}
 		}
 	} else if req.trustedOperator() {
-		home, err := req.claudeTrustedHome(cfg.UseModelSettings)
+		user, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		home, err := req.claudeTrustedHome()
 		if err != nil {
 			return nil, err
 		}
 		overrides["CLAUDE_CONFIG_DIR"] = home
+		if cfg.UseModelSettings {
+			if err := addTrustedModelEnv(user, overrides); err != nil {
+				return nil, err
+			}
+		}
 	} else if !req.scoped() {
 		for k, v := range cfg.Env {
 			if !strings.EqualFold(k, "CLAUDECODE") && !strings.EqualFold(k, "CLAUDE_CODE_DISABLE_AUTO_MEMORY") {
@@ -263,6 +273,13 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 // SessionFingerprint changes whenever workspace, model, or system rules change
 // so SessionPool automatically recycles the warm process cleanly.
 func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
+	cfg := a.getConfig()
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(cfg.Model)
+	}
+	effort := strings.TrimSpace(cfg.Effort)
+
 	h := sha256.New()
 	if req.restricted() {
 		h.Write([]byte{1})
@@ -276,10 +293,37 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	}
 	h.Write([]byte(strings.ToLower(req.WorkDir)))
 	h.Write([]byte{0})
-	h.Write([]byte(a.effectiveModel(req)))
+	h.Write([]byte(model))
 	h.Write([]byte{0})
-	h.Write([]byte(a.effectiveEffort()))
+	h.Write([]byte(effort))
 	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimSpace(cfg.Binary)))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimSpace(cfg.PermissionMode)))
+	h.Write([]byte{0})
+	if cfg.UseModelSettings {
+		h.Write([]byte{1})
+	} else {
+		h.Write([]byte{0})
+	}
+	h.Write([]byte{0})
+	fmt.Fprintf(h, "%d\x00", len(cfg.ExtraArgs))
+	for _, arg := range cfg.ExtraArgs {
+		h.Write([]byte(arg))
+		h.Write([]byte{0})
+	}
+	envKeys := make([]string, 0, len(cfg.Env))
+	for k := range cfg.Env {
+		envKeys = append(envKeys, k)
+	}
+	slices.Sort(envKeys)
+	fmt.Fprintf(h, "%d\x00", len(envKeys))
+	for _, k := range envKeys {
+		h.Write([]byte(k))
+		h.Write([]byte{'='})
+		h.Write([]byte(cfg.Env[k]))
+		h.Write([]byte{0})
+	}
 	h.Write([]byte(req.GroupDir))
 	h.Write([]byte{0})
 	h.Write([]byte(req.SystemPrompt))

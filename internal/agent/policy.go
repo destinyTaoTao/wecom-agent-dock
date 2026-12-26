@@ -173,6 +173,20 @@ func addModelEnv(user string, env map[string]string) error {
 	return nil
 }
 
+func addTrustedModelEnv(user string, env map[string]string) error {
+	safe, err := readSafeClaudeModelEnv(user, true)
+	if err != nil {
+		if _, credErr := os.Stat(filepath.Join(user, ".claude", ".credentials.json")); credErr == nil {
+			return nil
+		}
+		return err
+	}
+	for k, v := range safe {
+		env[k] = v
+	}
+	return nil
+}
+
 type liveSkillCacheEntry struct {
 	expiresAt time.Time
 	skills    map[string]string
@@ -370,9 +384,11 @@ func mirrorLiveSkills(user, codexSource, dstSkillsDir string, excludePrefixes []
 
 // claudeTrustedHome creates a clean per-session CLAUDE_CONFIG_DIR for trusted
 // group chats: strips desktop UI hooks (orca/brim/statusLine) and interactive
-// plugins (superpowers) while preserving model auth env and mirroring all live
-// local skills (~/.agents/skills + ~/.codex/skills + ~/.claude/skills).
-func (r TurnRequest) claudeTrustedHome(useModelSettings bool) (string, error) {
+// plugins (superpowers), writes a minimal secret-free settings.json, and mirrors
+// all live local skills (~/.agents/skills + ~/.codex/skills + ~/.claude/skills).
+// Model auth settings (when use_model_settings=true) are injected via subprocess
+// env overrides in ClaudeAdapter.buildEnv instead of writing plaintext keys to disk.
+func (r TurnRequest) claudeTrustedHome() (string, error) {
 	user, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -381,19 +397,7 @@ func (r TurnRequest) claudeTrustedHome(useModelSettings bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	settingsObj := map[string]any{}
-	if safeEnv, envErr := readSafeClaudeModelEnv(user, true); envErr == nil {
-		settingsObj["env"] = safeEnv
-	} else if useModelSettings {
-		if _, credErr := os.Stat(filepath.Join(user, ".claude", ".credentials.json")); credErr != nil {
-			return "", envErr
-		}
-	}
-	raw, err := json.MarshalIndent(settingsObj, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), raw, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte("{}\n"), 0600); err != nil {
 		return "", err
 	}
 	mirrorLiveSkills(user, "", filepath.Join(dir, "skills"), r.SkillExcludePrefixes)

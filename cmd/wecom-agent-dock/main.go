@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -227,6 +228,9 @@ func cmdCheck(args []string) int {
 			fmt.Printf("[MISS] Agent %-8s 不可用: %s\n", c.Name, c.Error)
 		}
 	}
+	if warn := windowsCodexIsolationWarning(runtime.GOOS, cfg, available); warn != "" {
+		fmt.Println(warn)
+	}
 
 	fmt.Println(strings.Repeat("-", 56))
 	if len(available) == 0 {
@@ -251,9 +255,18 @@ func cmdStats(args []string) int {
 		return 2
 	}
 
-	cfg := config.DefaultConfig()
-	if loaded, err := config.Load(*cfgPath); err == nil {
-		cfg = loaded
+	explicitConfig := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			explicitConfig = true
+		}
+	})
+	envConfigSet := os.Getenv("WECOM_AGENT_DOCK_CONFIG") != ""
+
+	cfg, err := loadStatsConfig(*cfgPath, explicitConfig, envConfigSet)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "加载配置失败 (%s): %v\n", *cfgPath, err)
+		return 1
 	}
 	dbPath := filepath.Join(cfg.DataDir, "bot.db")
 	st, err := store.Open(dbPath)
@@ -334,6 +347,39 @@ func defaultConfigPath() string {
 		return p
 	}
 	return "config.yaml"
+}
+
+func loadStatsConfig(cfgPath string, explicitConfig, envConfigSet bool) (*config.Config, error) {
+	loaded, err := config.Load(cfgPath)
+	if err == nil {
+		return loaded, nil
+	}
+	if explicitConfig || envConfigSet {
+		return nil, err
+	}
+	if _, statErr := os.Stat(cfgPath); !os.IsNotExist(statErr) {
+		return nil, err
+	}
+	return config.DefaultConfig(), nil
+}
+
+func windowsCodexIsolationWarning(goos string, cfg *config.Config, available map[string]bool) string {
+	if goos != "windows" {
+		return ""
+	}
+	usesCodex := available["codex"]
+	if !usesCodex && cfg != nil {
+		for _, bc := range cfg.Bots {
+			if config.NormalizeAgent(bc.DefaultAgent) == "codex" {
+				usesCodex = true
+				break
+			}
+		}
+	}
+	if !usesCodex {
+		return ""
+	}
+	return "[WARN] Windows 下 Codex 受限模式无系统级 deny-read 隔离（仅 unelevated sandbox），敏感路径读取隔离弱于非 Windows 环境。"
 }
 
 func setupLogging(cfg *config.Config) func() {

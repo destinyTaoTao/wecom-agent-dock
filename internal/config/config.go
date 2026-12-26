@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -547,6 +548,15 @@ func (c *Config) ValidateForRun() error {
 	}
 	if c.Concurrency.MergeWindowMS < 0 || c.Concurrency.MergeWindowMS > 3000 {
 		return errors.New("config: merge_window_ms must be 0..3000")
+	}
+	if addr := strings.TrimSpace(c.Observability.HealthAddr); addr != "" && !strings.EqualFold(addr, "off") {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || strings.TrimSpace(port) == "" {
+			return fmt.Errorf("config: invalid observability.health_addr %q: must be host:port", c.Observability.HealthAddr)
+		}
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			return fmt.Errorf("config: observability.health_addr %q must bind to loopback (127.0.0.1 / localhost / ::1)", c.Observability.HealthAddr)
+		}
 	}
 	if len(c.Bots) == 0 {
 		return errors.New("config: at least one bot entry is required under 'bots'")

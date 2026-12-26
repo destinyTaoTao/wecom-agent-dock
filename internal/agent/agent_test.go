@@ -263,3 +263,328 @@ func TestResolveLocalCLIs(t *testing.T) {
 		t.Logf("agent=%s available=%v version=%q", c.Name, c.Available, c.Version)
 	}
 }
+
+type blockingPersistentSession struct {
+	stubPersistentSession
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingPersistentSession) SendTurn(_ context.Context, prompt string, _ EventFunc) (*TurnResult, error) {
+	if s.started != nil {
+		select {
+		case s.started <- struct{}{}:
+		default:
+		}
+	}
+	if s.release != nil {
+		<-s.release
+	}
+	return s.stubPersistentSession.SendTurn(context.Background(), prompt, nil)
+}
+
+type reloadTestAdapter struct {
+	mu          sync.Mutex
+	opened      []*blockingPersistentSession
+	nextStarted chan struct{}
+	nextRelease chan struct{}
+	openStarted chan struct{}
+	openRelease chan struct{}
+}
+
+func (a *reloadTestAdapter) Name() string        { return "claude" }
+func (a *reloadTestAdapter) DisplayName() string { return "Claude Code" }
+func (a *reloadTestAdapter) Capabilities() Capabilities {
+	return Capabilities{NativeSystemPrompt: true, PersistentSession: true}
+}
+func (a *reloadTestAdapter) Check(_ context.Context) CheckStatus {
+	return CheckStatus{Name: "claude", Available: true}
+}
+func (a *reloadTestAdapter) SessionFingerprint(req TurnRequest) string {
+	return req.WorkDir + "|" + req.Model
+}
+func (a *reloadTestAdapter) OpenSession(_ context.Context, req TurnRequest) (PersistentSession, error) {
+	a.mu.Lock()
+	openStarted, openRelease := a.openStarted, a.openRelease
+	a.openStarted, a.openRelease = nil, nil
+	started, release := a.nextStarted, a.nextRelease
+	a.nextStarted, a.nextRelease = nil, nil
+	a.mu.Unlock()
+
+	if openStarted != nil {
+		close(openStarted)
+	}
+	if openRelease != nil {
+		<-openRelease
+	}
+
+	s := &blockingPersistentSession{
+		stubPersistentSession: stubPersistentSession{fp: a.SessionFingerprint(req), tid: req.ThreadID},
+		started:               started,
+		release:               release,
+	}
+	s.alive.Store(true)
+	a.mu.Lock()
+	a.opened = append(a.opened, s)
+	a.mu.Unlock()
+	return s, nil
+}
+func (a *reloadTestAdapter) RunOneShot(_ context.Context, req TurnRequest, _ EventFunc) (*TurnResult, error) {
+	return &TurnResult{ThreadID: "oneshot-tid", Answer: "oneshot:" + req.UserPrompt}, nil
+}
+
+func TestSessionPoolEvictAllMarksInUseStale(t *testing.T) {
+	eng := NewEngine(config.DefaultConfig().Agents, PoolOptions{MaxSessions: 4, IdleTTL: time.Minute})
+	defer eng.Close()
+
+	adapter := &reloadTestAdapter{}
+	eng.Register(adapter)
+
+	// Seed an idle warm session for u-idle.
+	resIdle, err := eng.RunTurn(context.Background(), TurnRequest{
+		Agent: "claude", SessionKey: "c1:u-idle:claude", WorkDir: "/w1",
+		PromptInput: PromptInput{Question: "idle"},
+	}, nil)
+	if err != nil || resIdle.ThreadID == "" {
+		t.Fatalf("seed idle failed: %+v %v", resIdle, err)
+	}
+	idleSess := adapter.opened[0]
+
+	// Start an active in-use turn for u-active that pauses inside SendTurn.
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	adapter.mu.Lock()
+	adapter.nextStarted = started
+	adapter.nextRelease = release
+	adapter.mu.Unlock()
+
+	type turnOut struct {
+		res *TurnResult
+		err error
+	}
+	doneCh := make(chan turnOut, 1)
+	go func() {
+		res, err := eng.RunTurn(context.Background(), TurnRequest{
+			Agent: "claude", SessionKey: "c1:u-active:claude", WorkDir: "/w1",
+			PromptInput: PromptInput{Question: "in-flight"},
+		}, nil)
+		doneCh <- turnOut{res: res, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight turn did not start")
+	}
+
+	adapter.mu.Lock()
+	activeSess := adapter.opened[1]
+	adapter.mu.Unlock()
+
+	// Trigger /reload -> UpdateConfig -> EvictAll while u-active is inUse.
+	eng.UpdateConfig(config.DefaultConfig().Agents)
+
+	if !idleSess.closed.Load() {
+		t.Fatal("expected idle session to be closed immediately on reload")
+	}
+	if activeSess.closed.Load() {
+		t.Fatal("expected in-use session to stay alive until its turn finishes")
+	}
+
+	// Let in-flight turn finish cleanly; it must be closed and removed rather than returned to pool.
+	close(release)
+	out := <-doneCh
+	if out.err != nil || out.res == nil {
+		t.Fatalf("in-flight turn failed: %+v %v", out.res, out.err)
+	}
+	if !activeSess.closed.Load() {
+		t.Fatal("expected stale in-use session to be closed after RunTurn completes")
+	}
+	stats := eng.PoolStats()
+	if stats.Current != 0 || stats.Idle != 0 || stats.InUse != 0 {
+		t.Fatalf("expected stale in-use session removed from pool, got stats=%+v", stats)
+	}
+
+	// Subsequent turn with the same SessionKey + ThreadID must open a fresh session (no warm hit).
+	resNext, err := eng.RunTurn(context.Background(), TurnRequest{
+		Agent: "claude", SessionKey: "c1:u-active:claude", ThreadID: out.res.ThreadID, WorkDir: "/w1",
+		PromptInput: PromptInput{Question: "after-reload"},
+	}, nil)
+	if err != nil || resNext.WarmHit {
+		t.Fatalf("expected warm miss after reload, got res=%+v err=%v", resNext, err)
+	}
+	if len(adapter.opened) != 3 {
+		t.Fatalf("expected 3 total opened sessions, got %d", len(adapter.opened))
+	}
+
+	// Also verify EvictAll occurring while OpenSession is in progress prevents pooling.
+	openStarted := make(chan struct{})
+	openRelease := make(chan struct{})
+	adapter.mu.Lock()
+	adapter.openStarted = openStarted
+	adapter.openRelease = openRelease
+	adapter.mu.Unlock()
+
+	doneOpenCh := make(chan turnOut, 1)
+	go func() {
+		res, err := eng.RunTurn(context.Background(), TurnRequest{
+			Agent: "claude", SessionKey: "c1:u-opening:claude", WorkDir: "/w1",
+			PromptInput: PromptInput{Question: "during-open"},
+		}, nil)
+		doneOpenCh <- turnOut{res: res, err: err}
+	}()
+	select {
+	case <-openStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OpenSession did not start")
+	}
+	eng.UpdateConfig(config.DefaultConfig().Agents)
+	close(openRelease)
+	outOpen := <-doneOpenCh
+	if outOpen.err != nil || outOpen.res == nil {
+		t.Fatalf("turn opened during reload failed: %+v %v", outOpen.res, outOpen.err)
+	}
+	adapter.mu.Lock()
+	openingSess := adapter.opened[len(adapter.opened)-1]
+	adapter.mu.Unlock()
+	if !openingSess.closed.Load() {
+		t.Fatal("expected session opened during EvictAll to be closed after turn completion")
+	}
+	if st := eng.PoolStats(); st.Current != 0 {
+		t.Fatalf("expected empty pool after post-open reload turn, got %+v", st)
+	}
+}
+
+func TestSessionPoolEvictUserAllChats(t *testing.T) {
+	eng := NewEngine(config.DefaultConfig().Agents, PoolOptions{MaxSessions: 10, IdleTTL: time.Minute})
+	defer eng.Close()
+
+	stub := &stubPersistentAdapter{}
+	eng.Register(stub)
+
+	keys := []string{
+		"alice:alice:claude",      // DM for alice -> evict
+		"wrGroup1:alice:claude",   // group 1 for alice -> evict
+		"wrGroup2:alice:codex",    // group 2 for alice (different agent suffix) -> evict
+		"wrGroup1:bob:claude",     // different user -> keep
+		"alice:bob:claude",        // chatID equals "alice", user is bob -> keep
+		"wrGroup1:alice2:claude",  // prefix-similar user -> keep
+		"wrGroup1:x_alice:claude", // suffix-similar user -> keep
+	}
+	for _, k := range keys {
+		if _, err := eng.RunTurn(context.Background(), TurnRequest{
+			Agent: "claude", SessionKey: k, WorkDir: "/w1",
+			PromptInput: PromptInput{Question: "hi"},
+		}, nil); err != nil {
+			t.Fatalf("seed %s failed: %v", k, err)
+		}
+	}
+
+	// Evicting a userID matching the trailing ":<agent>" segment must not falsely evict anyone.
+	if n := eng.EvictUserAllChats("claude"); n != 0 {
+		t.Fatalf("expected 0 evictions for agent-named userID, got %d", n)
+	}
+	if eng.PoolStats().Current != len(keys) {
+		t.Fatalf("expected all %d sessions intact, got %+v", len(keys), eng.PoolStats())
+	}
+
+	// Evicting "alice" must remove her DM and all group chats while keeping every other user's session.
+	if n := eng.EvictUserAllChats("alice"); n != 3 {
+		t.Fatalf("expected 3 evicted sessions for alice, got %d", n)
+	}
+	for i, k := range keys {
+		wantClosed := i < 3
+		if got := stub.opened[i].closed.Load(); got != wantClosed {
+			t.Fatalf("key %q closed=%v, want %v", k, got, wantClosed)
+		}
+	}
+	if st := eng.PoolStats(); st.Current != 4 {
+		t.Fatalf("expected 4 remaining sessions, got %+v", st)
+	}
+
+	// Direct parser edge cases.
+	for _, tc := range []struct {
+		key, user string
+		want      bool
+	}{
+		{"wr1:alice:claude", "alice", true},
+		{"alice:alice:claude", "alice", true},
+		{"ns:wr1:alice:claude", "alice", true},
+		{"wr1:bob:claude", "claude", false},
+		{"alice:bob:claude", "alice", false},
+		{"alice:claude", "alice", false},
+		{":alice:claude", "alice", false},
+		{"wr1:alice:", "alice", false},
+		{"wr1:alice:claude", "", false},
+	} {
+		if got := sessionKeyMatchesUser(tc.key, tc.user); got != tc.want {
+			t.Errorf("sessionKeyMatchesUser(%q, %q) = %v, want %v", tc.key, tc.user, got, tc.want)
+		}
+	}
+}
+
+func TestClaudeSessionFingerprintConfigFields(t *testing.T) {
+	baseCfg := config.ClaudeConfig{
+		Binary:           "claude",
+		Model:            "sonnet",
+		Effort:           "medium",
+		PermissionMode:   "dontAsk",
+		UseModelSettings: false,
+		ExtraArgs:        []string{"--foo", "1"},
+		Env: map[string]string{
+			"Z_KEY": "val-z",
+			"A_KEY": "val-a",
+		},
+	}
+	req := TurnRequest{
+		WorkDir:    "/repo",
+		GroupDir:   "/groups/g1",
+		SessionKey: "g1:u1:claude",
+	}
+
+	a := NewClaudeAdapter(baseCfg)
+	baseFP := a.SessionFingerprint(req)
+	if len(baseFP) != 16 {
+		t.Fatalf("expected 16-char hex fingerprint, got %q", baseFP)
+	}
+	// Stability check across repeated calls with multi-key Env map.
+	for i := 0; i < 10; i++ {
+		if fp := a.SessionFingerprint(req); fp != baseFP {
+			t.Fatalf("non-deterministic fingerprint: %q vs %q", fp, baseFP)
+		}
+	}
+	// Plaintext env values must never appear in the fingerprint.
+	for _, secret := range []string{"val-a", "val-z", "A_KEY", "Z_KEY"} {
+		if strings.Contains(baseFP, secret) {
+			t.Fatalf("fingerprint leaked plaintext %q: %q", secret, baseFP)
+		}
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*config.ClaudeConfig)
+	}{
+		{"binary", func(c *config.ClaudeConfig) { c.Binary = "/opt/bin/claude-v2" }},
+		{"permission_mode", func(c *config.ClaudeConfig) { c.PermissionMode = "bypassPermissions" }},
+		{"use_model_settings", func(c *config.ClaudeConfig) { c.UseModelSettings = true }},
+		{"extra_args_value", func(c *config.ClaudeConfig) { c.ExtraArgs = []string{"--foo", "2"} }},
+		{"extra_args_added", func(c *config.ClaudeConfig) { c.ExtraArgs = []string{"--foo", "1", "--bar"} }},
+		{"env_value", func(c *config.ClaudeConfig) { c.Env = map[string]string{"Z_KEY": "val-z", "A_KEY": "val-a-changed"} }},
+		{"env_key_added", func(c *config.ClaudeConfig) { c.Env = map[string]string{"Z_KEY": "val-z", "A_KEY": "val-a", "M_KEY": "m"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg
+			cfg.ExtraArgs = append([]string(nil), baseCfg.ExtraArgs...)
+			cfg.Env = map[string]string{}
+			for k, v := range baseCfg.Env {
+				cfg.Env[k] = v
+			}
+			tc.mutate(&cfg)
+			a.UpdateConfig(cfg)
+			if got := a.SessionFingerprint(req); got == baseFP {
+				t.Fatalf("changing %s did not alter SessionFingerprint (%q)", tc.name, got)
+			}
+		})
+	}
+}

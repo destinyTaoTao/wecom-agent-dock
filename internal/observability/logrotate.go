@@ -1,6 +1,7 @@
 package observability
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,7 +64,12 @@ func (w *RotatingFileWriter) Write(p []byte) (int, error) {
 		}
 	}
 	if w.curSize+int64(len(p)) > w.maxBytes && w.curSize > 0 {
-		_ = w.rotateLocked()
+		if err := w.rotateLocked(); err != nil && w.file == nil {
+			return 0, err
+		}
+	}
+	if w.file == nil {
+		return 0, errors.New("observability: log file handle unavailable")
 	}
 	n, err := w.file.Write(p)
 	w.curSize += int64(n)
@@ -74,6 +80,7 @@ func (w *RotatingFileWriter) rotateLocked() error {
 	if w.file != nil {
 		_ = w.file.Close()
 		w.file = nil
+		w.curSize = 0
 	}
 	oldest := fmt.Sprintf("%s.%d", w.path, w.maxBackups)
 	_ = os.Remove(oldest)
@@ -82,8 +89,22 @@ func (w *RotatingFileWriter) rotateLocked() error {
 		dst := fmt.Sprintf("%s.%d", w.path, i+1)
 		_ = os.Rename(src, dst)
 	}
-	_ = os.Rename(w.path, w.path+".1")
-	return w.openLocked()
+	renameErr := os.Rename(w.path, w.path+".1")
+	if err := w.openLocked(); err != nil {
+		// If rotating moved the current file aside but opening a fresh file failed,
+		// attempt to move the backup back and reopen so logging can recover cleanly.
+		if renameErr == nil {
+			_ = os.Rename(w.path+".1", w.path)
+			if reopenErr := w.openLocked(); reopenErr == nil {
+				return fmt.Errorf("rotate log %q: %w", w.path, err)
+			}
+		}
+		return fmt.Errorf("rotate log %q: %w", w.path, err)
+	}
+	if renameErr != nil {
+		return fmt.Errorf("rotate log %q: %w", w.path, renameErr)
+	}
+	return nil
 }
 
 func (w *RotatingFileWriter) Close() error {
@@ -94,5 +115,6 @@ func (w *RotatingFileWriter) Close() error {
 	}
 	err := w.file.Close()
 	w.file = nil
+	w.curSize = 0
 	return err
 }

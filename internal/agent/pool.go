@@ -19,6 +19,8 @@ type poolEntry struct {
 	key         string
 	session     PersistentSession
 	fingerprint string
+	generation  uint64
+	stale       bool
 	inUse       bool
 	lastUsed    time.Time
 	order       uint64
@@ -30,10 +32,11 @@ type SessionPool struct {
 	maxSessions int
 	idleTTL     time.Duration
 
-	mu       sync.Mutex
-	closed   bool
-	sequence uint64
-	entries  map[string]*poolEntry
+	mu         sync.Mutex
+	closed     bool
+	generation uint64
+	sequence   uint64
+	entries    map[string]*poolEntry
 
 	hits      atomic.Int64
 	misses    atomic.Int64
@@ -100,6 +103,17 @@ func (p *SessionPool) RunTurn(
 	emit EventFunc,
 ) (*TurnResult, error) {
 	key := req.SessionKey
+
+	// Capture generation before computing fingerprint so a concurrent UpdateConfig + EvictAll
+	// invalidates any session opened with pre-reload adapter config.
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, context.Canceled
+	}
+	startGen := p.generation
+	p.mu.Unlock()
+
 	wantFP := adapter.SessionFingerprint(req)
 
 	var entry *poolEntry
@@ -112,9 +126,9 @@ func (p *SessionPool) RunTurn(
 		return nil, context.Canceled
 	}
 	if existing, ok := p.entries[key]; ok {
-		// Reuse only if idle, alive, fingerprint matches, and thread matches (or resume matches).
+		// Reuse only if idle, not stale, current generation, alive, fingerprint matches, and thread matches.
 		threadOK := req.ThreadID != "" && existing.session.ThreadID() == req.ThreadID
-		if !existing.inUse && existing.session.Alive() && existing.fingerprint == wantFP && threadOK {
+		if !existing.inUse && !existing.stale && existing.generation == p.generation && existing.session.Alive() && existing.fingerprint == wantFP && threadOK {
 			existing.inUse = true
 			existing.lastUsed = time.Now()
 			entry = existing
@@ -155,6 +169,7 @@ func (p *SessionPool) RunTurn(
 			key:         key,
 			session:     sess,
 			fingerprint: wantFP,
+			generation:  startGen,
 			inUse:       true,
 			lastUsed:    time.Now(),
 		}
@@ -164,8 +179,10 @@ func (p *SessionPool) RunTurn(
 			_ = sess.Close()
 			return nil, context.Canceled
 		}
-		// Only store if another entry wasn't installed concurrently.
-		if _, exists := p.entries[key]; !exists && len(p.entries) < p.maxSessions {
+		if p.generation != startGen {
+			// EvictAll bumped generation while OpenSession was running; never pool this session.
+			entry.stale = true
+		} else if _, exists := p.entries[key]; !exists && len(p.entries) < p.maxSessions {
 			p.entries[key] = entry
 		}
 		p.mu.Unlock()
@@ -177,16 +194,24 @@ func (p *SessionPool) RunTurn(
 		return res, err
 	}
 
-	// Mark idle and keep warm for next follow-up turn.
+	// Mark idle and keep warm only if still current, non-stale, and pool is open.
 	p.mu.Lock()
-	if cur, ok := p.entries[key]; ok && cur == entry && !p.closed {
+	if cur, ok := p.entries[key]; ok && cur == entry && !p.closed && !entry.stale && entry.generation == p.generation {
 		p.sequence++
 		entry.order = p.sequence
 		entry.inUse = false
 		entry.lastUsed = time.Now()
 		p.mu.Unlock()
 	} else {
+		removedStale := false
+		if cur, ok := p.entries[key]; ok && cur == entry {
+			delete(p.entries, key)
+			removedStale = entry.stale || entry.generation != p.generation
+		}
 		p.mu.Unlock()
+		if removedStale {
+			p.evictions.Add(1)
+		}
 		_ = entry.session.Close()
 	}
 
@@ -226,6 +251,7 @@ func (p *SessionPool) Evict(sessionKey string) {
 	p.mu.Lock()
 	e, ok := p.entries[sessionKey]
 	if ok {
+		e.stale = true
 		delete(p.entries, sessionKey)
 		p.evictions.Add(1)
 	}
@@ -245,6 +271,7 @@ func (p *SessionPool) EvictPrefix(prefix string) int {
 	p.mu.Lock()
 	for k, e := range p.entries {
 		if strings.HasPrefix(k, prefix) {
+			e.stale = true
 			delete(p.entries, k)
 			closing = append(closing, e.session)
 			p.evictions.Add(1)
@@ -257,15 +284,68 @@ func (p *SessionPool) EvictPrefix(prefix string) int {
 	return len(closing)
 }
 
-// EvictAll closes and removes all idle warm sessions (e.g. on /reload).
-func (p *SessionPool) EvictAll() int {
-	if p == nil {
+// sessionKeyMatchesUser checks whether sessionKey of shape "<chatID>:<userID>:<agent>"
+// has an exact middle userID segment equal to userID, parsing the trailing ":<agent>"
+// first so userIDs matching agent names or substrings are never falsely matched.
+func sessionKeyMatchesUser(sessionKey, userID string) bool {
+	if sessionKey == "" || userID == "" {
+		return false
+	}
+	lastColon := strings.LastIndexByte(sessionKey, ':')
+	if lastColon <= 0 || lastColon == len(sessionKey)-1 {
+		return false
+	}
+	head := sessionKey[:lastColon] // "<chatID>:<userID>"
+	if strings.ContainsRune(userID, ':') {
+		return len(head) > len(userID)+1 && strings.HasSuffix(head, ":"+userID)
+	}
+	sep := strings.LastIndexByte(head, ':')
+	if sep <= 0 {
+		return false
+	}
+	return head[sep+1:] == userID
+}
+
+// EvictUserAllChats closes and removes all warm sessions belonging to userID
+// across DMs and all group chats by matching the middle userID segment of
+// SessionKey "<chatID>:<userID>:<agent>".
+func (p *SessionPool) EvictUserAllChats(userID string) int {
+	if p == nil || userID == "" {
 		return 0
 	}
 	var closing []PersistentSession
 	p.mu.Lock()
 	for k, e := range p.entries {
+		if sessionKeyMatchesUser(k, userID) {
+			e.stale = true
+			delete(p.entries, k)
+			closing = append(closing, e.session)
+			p.evictions.Add(1)
+		}
+	}
+	p.mu.Unlock()
+	for _, s := range closing {
+		_ = s.Close()
+	}
+	return len(closing)
+}
+
+// EvictAll closes and removes all idle warm sessions and marks currently in-use
+// sessions stale so they are closed and removed once their turn completes (e.g. on /reload).
+func (p *SessionPool) EvictAll() int {
+	if p == nil {
+		return 0
+	}
+	var closing []PersistentSession
+	markedStale := 0
+	p.mu.Lock()
+	p.generation++
+	for k, e := range p.entries {
 		if e.inUse {
+			if !e.stale {
+				e.stale = true
+				markedStale++
+			}
 			continue
 		}
 		delete(p.entries, k)
@@ -276,7 +356,7 @@ func (p *SessionPool) EvictAll() int {
 	for _, s := range closing {
 		_ = s.Close()
 	}
-	return len(closing)
+	return len(closing) + markedStale
 }
 
 func (p *SessionPool) reapLoop() {
@@ -304,7 +384,7 @@ func (p *SessionPool) reapIdle() {
 	var expired []PersistentSession
 	p.mu.Lock()
 	for k, e := range p.entries {
-		if !e.inUse && (e.lastUsed.Before(cutoff) || !e.session.Alive()) {
+		if !e.inUse && (e.stale || e.generation != p.generation || e.lastUsed.Before(cutoff) || !e.session.Alive()) {
 			delete(p.entries, k)
 			expired = append(expired, e.session)
 			p.evictions.Add(1)

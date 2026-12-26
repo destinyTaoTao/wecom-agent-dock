@@ -144,3 +144,43 @@ func TestGenericReadOnlyMCPAndScopedSelection(t *testing.T) {
 		t.Fatal("开发环境 failed to match")
 	}
 }
+
+func TestValidateHealthAddr(t *testing.T) {
+	newCfg := func(addr string) *Config {
+		c := DefaultConfig()
+		c.Bots = []BotConfig{{Name: "one", BotID: "fake", BotSecret: "fixture"}}
+		c.Observability.HealthAddr = addr
+		return c
+	}
+
+	for _, okAddr := range []string{
+		"",
+		"off",
+		"OFF",
+		"  off  ",
+		"127.0.0.1:18900",
+		"127.0.0.1:0",
+		"localhost:18900",
+		"[::1]:18900",
+	} {
+		if err := newCfg(okAddr).ValidateForRun(); err != nil {
+			t.Errorf("expected valid health_addr %q to pass, got %v", okAddr, err)
+		}
+	}
+
+	for _, badAddr := range []string{
+		"0.0.0.0:18900",
+		"[::]:18900",
+		":18900",
+		"192.168.1.10:18900",
+		"example.com:18900",
+		"127.0.0.1",
+		"127.0.0.1:",
+		"::1:18900",
+		"not-a-host-port",
+	} {
+		if err := newCfg(badAddr).ValidateForRun(); err == nil {
+			t.Errorf("expected invalid/non-loopback health_addr %q to be rejected", badAddr)
+		}
+	}
+}

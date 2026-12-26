@@ -113,15 +113,10 @@ func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit 
 		if err := os.MkdirAll(work, 0700); err != nil {
 			return nil, err
 		}
-		permissions := `{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","external_directory":{`
-		for _, d := range append(append([]string{req.WorkDir, req.GroupDir}, req.ExtraDirs...), req.SkillDirs...) {
-			if !filepath.IsAbs(d) || strings.ContainsAny(d, "*?") {
-				return nil, errors.New("无效的只读目录")
-			}
-			key, _ := json.Marshal(filepath.ToSlash(d) + "/*")
-			permissions += string(key) + `:"allow",`
+		permissions, err := buildOpenCodeScopedPermissions(append(append([]string{req.WorkDir, req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)...)
+		if err != nil {
+			return nil, err
 		}
-		permissions = strings.TrimSuffix(permissions, ",") + "}}"
 		overrides = map[string]string{"PWD": work, "XDG_CONFIG_HOME": filepath.Join(home, "config"), "XDG_DATA_HOME": filepath.Join(home, "data"), "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_STATE_HOME": filepath.Join(home, "state"), "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_PERMISSION": permissions, "OPENCODE_CONFIG_CONTENT": `{"permission":` + permissions + "}"}
 	}
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
@@ -144,6 +139,48 @@ func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit 
 		}
 	}
 	return res, err
+}
+
+type openCodeScopedPermissions struct {
+	Wildcard          string            `json:"*"`
+	Read              string            `json:"read"`
+	Glob              string            `json:"glob"`
+	Grep              string            `json:"grep"`
+	List              string            `json:"list"`
+	ExternalDirectory map[string]string `json:"external_directory"`
+}
+
+func buildOpenCodeScopedPermissions(dirs ...string) (string, error) {
+	extDirs := make(map[string]string)
+	seen := make(map[string]struct{}, len(dirs))
+	for _, raw := range dirs {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		if !filepath.IsAbs(d) || strings.ContainsAny(d, "*?[]{}!") {
+			return "", errors.New("无效的只读目录")
+		}
+		norm := normalizePathForCompare(d)
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		cleaned := strings.TrimRight(filepath.ToSlash(filepath.Clean(d)), "/")
+		extDirs[cleaned+"/*"] = "allow"
+	}
+	raw, err := json.Marshal(openCodeScopedPermissions{
+		Wildcard:          "deny",
+		Read:              "allow",
+		Glob:              "allow",
+		Grep:              "allow",
+		List:              "allow",
+		ExternalDirectory: extDirs,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 func mergeOpenCodeQuestionDeny(existing string) string {

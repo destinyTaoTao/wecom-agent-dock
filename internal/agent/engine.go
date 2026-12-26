@@ -89,8 +89,16 @@ func (e *Engine) EvictChat(chatID string) {
 	e.pool.EvictPrefix(chatID + ":")
 }
 
-// UpdateConfig hot-reloads adapter settings (model, effort, env, etc.) and
-// evicts idle warm sessions so subsequent turns immediately use the new config.
+func (e *Engine) EvictUserAllChats(userID string) int {
+	if e == nil {
+		return 0
+	}
+	return e.pool.EvictUserAllChats(userID)
+}
+
+// UpdateConfig hot-reloads adapter settings (model, effort, env, etc.), closes
+// idle warm sessions, and marks active in-use warm sessions stale so subsequent
+// turns immediately use the new config.
 func (e *Engine) UpdateConfig(cfg config.AgentsConfig) {
 	e.mu.RLock()
 	codexA, _ := e.adapters["codex"].(*CodexAdapter)
