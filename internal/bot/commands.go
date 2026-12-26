@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"crypto/subtle"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -73,6 +72,16 @@ var knownCommands = map[string]string{
 	"/取消":       "/stop",
 	"/stats":    "/stats",
 	"/统计":       "/stats",
+	"/exec":     "/exec",
+	"/执行":       "/exec",
+	"/takeover": "/takeover",
+	"/接管":       "/takeover",
+	"/grant":    "/grant",
+	"/授权技能":     "/grant",
+	"/revoke":   "/revoke",
+	"/撤销技能":     "/revoke",
+	"/grants":   "/grants",
+	"/技能授权":     "/grants",
 }
 
 // Bare Chinese aliases that work even without leading "/" (strict exact match to avoid false positives).
@@ -185,7 +194,7 @@ func splitFirstToken(text string) (string, string) {
 
 func isAdminOnlyCommand(name string) bool {
 	switch name {
-	case "/auth", "/member", "/project", "/init", "/on", "/off", "/sync", "/context", "/pin", "/agent", "/role", "/env", "/reload", "/dir", "/allow", "/deny", "/stats":
+	case "/auth", "/member", "/project", "/init", "/on", "/off", "/sync", "/context", "/pin", "/agent", "/role", "/env", "/reload", "/dir", "/allow", "/deny", "/stats", "/exec", "/takeover", "/grant", "/revoke", "/grants":
 		return true
 	default:
 		return false
@@ -194,8 +203,14 @@ func isAdminOnlyCommand(name string) bool {
 
 func isStateChangingCommand(cmd parsedCmd) bool {
 	switch cmd.name {
-	case "/auth", "/member", "/project", "/init", "/on", "/off", "/sync", "/pin", "/reload", "/allow", "/deny", "/reset", "/stop", "/pair":
+	case "/auth", "/member", "/project", "/on", "/off", "/sync", "/pin", "/reload", "/allow", "/deny", "/reset", "/stop", "/pair", "/exec", "/grant", "/revoke":
 		return true
+	case "/init":
+		low := strings.ToLower(strings.TrimSpace(cmd.arg))
+		return low != "模板" && low != "template"
+	case "/takeover":
+		low := strings.ToLower(strings.TrimSpace(cmd.arg))
+		return low != "status" && low != "状态"
 	case "/context":
 		return cmd.arg != "" && strings.ToLower(cmd.arg) != "show"
 	case "/faq":
@@ -311,6 +326,12 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 	switch cmd.name {
 	case "/stats":
 		return b.handleStatsCommand(cmd.arg)
+	case "/takeover":
+		return b.handleTakeoverCommand(msg, cmd.arg, isAdmin)
+	case "/grants":
+		return b.handleGrantsCommand(msg)
+	case "/grant":
+		return b.handleGrantCommand(msg, cmd.arg)
 	case "/project":
 		return b.handleProject(ctx, msg, cmd.arg)
 	case "/init":
@@ -328,6 +349,8 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleToggleCommand(msg, true)
 	case "/off":
 		return b.handleToggleCommand(msg, false)
+	case "/revoke":
+		return b.handleRevokeCommand(msg, cmd.arg)
 	case "/context":
 		return b.handleContextCommand(msg, cmd.arg)
 	case "/pin":
@@ -352,37 +375,40 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	var out strings.Builder
 	if isGroup {
-		out.WriteString("**WeCom Agent Dock · 使用说明**\n")
-		out.WriteString("在群内直接 `@我 + 问题` 即可（支持文字、语音、截图、文件与引用消息），每人每群独立会话、互不干扰。\n\n")
+		out.WriteString("**WeCom Agent Dock · 群聊使用指南**\n")
+		out.WriteString("直接 `@我 + 问题` 即可（支持图文、语音、文件与引用消息），每人每群独立会话、互不干扰。\n\n")
 	} else {
-		out.WriteString("**WeCom Agent Dock · 私聊说明**\n直接发文字、截图或文件提问即可。\n\n")
+		out.WriteString("**WeCom Agent Dock · 私聊使用指南**\n直接发送文字、截图或文件即可开始协作与排查。\n\n")
 	}
-	out.WriteString("**常用口令**\n")
-	out.WriteString("- `新问题 <直接问>`（或 `换话题` / `重来` / `/reset`）：清空上下文并一步开查\n")
-	out.WriteString("- `取消`（或 `停` / `/stop`）：立即停止自己正在执行的排查\n")
-	out.WriteString("- `背景`（或 `状态` / `/status`）：查看当前群项目、引擎与背景\n")
-	out.WriteString("- `看faq`（或 `/faq`）| `/doc`：查看群内沉淀的高频结论与归档文档\n")
-	out.WriteString("- `/last` 重发最近答案，`继续`（`/continue`）补发或续接本人会话\n")
-	out.WriteString("- `/whoami`：查看账号、角色、来源及展示策略\n")
+
+	out.WriteString("**日常排查**\n")
+	out.WriteString("- `新问题 <问题>`（或 `换话题` / `重来` / `/reset`）：开启全新上下文\n")
+	out.WriteString("- `取消`（`停` / `/stop`）：中止本人当前任务 | `/last` 重发上次答案 | `继续`（`/continue`）续接\n")
+	out.WriteString("- `状态`（`背景` / `/status`）| `看faq`（`/faq`）| `/doc` 查看归档文档 | `/whoami` 查看身份\n")
 
 	if isAdmin {
-		out.WriteString("\n**管理员快捷指令**\n")
+		out.WriteString("\n**管理员 · 群初始化与代码**\n")
+		out.WriteString("- `/init 模板`：获取可复制的多行结构化初始化卡片\n")
+		out.WriteString("- `/init [仓库] [分支] [环境说明]`：快捷初始化并开启群（带分支自动建独立 worktree）\n")
+		out.WriteString("- `/项目 添加 <仓库> <分支>` · `列表` · `同步` | `同步代码`（`/sync`）| `/dir <仓库|reset>`\n")
+
+		out.WriteString("\n**管理员 · 上下文、引擎与管控**\n")
+		out.WriteString("- `/context [set|append|clear] <内容>` | `/pin [结论]` 沉淀 FAQ | `存文档`（`/doc`）归档文档\n")
+		out.WriteString("- `切claude` / `切codex` / `/agent <引擎> [模型]` | `研发/产品/测试视角`（`/role`）| `/env <环境|clear>`\n")
+		out.WriteString("- `开启` / `关闭`（`/on` / `/off`）| `/allow <userid|all>` / `/deny <userid>` | `/reload` 热重载 | `/stats [天数]`\n")
+		out.WriteString("- `/reset [@人|all]` / `/stop [all]`：按人或全群清理会话与任务\n")
+
+		out.WriteString("\n**管理员 · 高权接管与技能委派（仅文字直发）**\n")
+		out.WriteString("- `/exec <指令>`（`/执行`）：单次群内原生高权执行（需配置开启 `admin_group_takeover`）\n")
+		out.WriteString("- `/takeover [分钟|status|off]`（`/接管`）：限时群内接管，到期自动回收\n")
+		out.WriteString("- `/grant <技能> [30m|2h|1d|on] [@user]`（`/授权技能`）| `/revoke <技能|all> [@user]`（`/撤销技能`）| `/grants`（`/技能授权`）\n")
 		if !isGroup {
-			out.WriteString("- /member <userid> dev|qa|pm|member|clear  设置或清除后备角色\n")
-			out.WriteString("- `/auth` 在运行机器人的电脑上显示待授权二维码，`/auth contact` 单独检查通讯录\n")
+			out.WriteString("\n**私聊专属运维**\n")
+			out.WriteString("- `/member <userid> dev|qa|pm|member|clear`：设置成员后备角色\n")
+			out.WriteString("- `/auth` / `/auth contact`：在本机弹出企微 CLI 授权二维码\n")
 		}
-		out.WriteString("- `/init [仓库别名] [分支] [环境说明]`：一键初始化并开启群（带分支自动建独立 git worktree）\n")
-		out.WriteString("- `切claude` / `切codex`（或 `/claude` / `/codex` / `/agent <引擎> [模型]`）：切换本群引擎\n")
-		out.WriteString("- `研发视角` / `产品视角` / `测试视角`（或 `/role <dev|pm|qa>`）：切换回答视角\n")
-		out.WriteString("- `/env <环境名|clear>`：设置本群默认环境（按配置挂载对应的只读 MCP）\n")
-		out.WriteString("- `开启` / `关闭`（`/on` / `/off`）| `同步代码`（`/sync`）| `/reload` 热重载配置\n")
-		out.WriteString("- `/项目 添加 <仓库> <分支>`、`/项目 列表`、`/项目 同步`\n")
-		out.WriteString("- `存文档`（带文件或引用文件发 `/doc [自定义文件名]`）、`/doc 删除 <文件名>`\n")
-		out.WriteString("- `/dir <项目名或路径 | reset>` | `/context [set|append|clear] <内容>`\n")
-		out.WriteString("- `/pin [结论]`（或引用机器人回复发 `/pin`）：沉淀高频结论到 `FAQ.md`\n")
-		out.WriteString("- `/allow <userid|all>` / `/deny <userid>` | `/reset [@人|all]` / `/stop [all]` / `/stats [天数]`\n")
 	}
-	return out.String()
+	return strings.TrimSpace(out.String())
 }
 
 func (b *Bot) handlePairCommand(userID, code string) string {
@@ -442,107 +468,6 @@ func (b *Bot) handlePairCommand(userID, code string) string {
 	return reply
 }
 
-func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage, arg string) string {
-	arg = strings.TrimSpace(arg)
-
-	// Parse first line tokens to detect `<repo> [branch] [envNote]`.
-	// Bare `/init` initializes with auto-discovery under project_root and opens the group immediately.
-	firstLine, restLines, _ := strings.Cut(arg, "\n")
-	fields := strings.Fields(firstLine)
-
-	var repoAlias, repoPath, branch, worktreePath, envNote string
-	var syncNote string
-
-	if len(fields) >= 1 {
-		if resolved, ok := b.config().ResolveRepoAlias(fields[0]); ok {
-			repoAlias = fields[0]
-			repoPath = resolved
-			if len(fields) >= 2 && fields[1] != "--" && !environmentNote(fields[1]) {
-				branch = fields[1]
-				noteFirst := strings.Join(fields[2:], " ")
-				envNote = strings.TrimSpace(noteFirst + "\n" + restLines)
-			} else {
-				noteFirst := strings.TrimPrefix(strings.Join(fields[1:], " "), "--")
-				envNote = strings.TrimSpace(noteFirst + "\n" + restLines)
-			}
-		} else {
-			envNote = arg
-		}
-	}
-
-	if _, err := b.ws.EnsureGroupLayout(msg.ChatID); err != nil {
-		return "创建群目录失败：" + err.Error()
-	}
-
-	if repoPath != "" && branch != "" {
-		wtPath, sres, wtErr := b.bindProject(ctx, msg.ChatID, msg.UserID, repoPath, branch)
-		if wtErr != nil {
-			if ctx.Err() == nil && errors.Is(wtErr, context.Canceled) {
-				return "⏹️ 初始化分支同步已取消。"
-			}
-			return fmt.Sprintf("❌ 初始化分支 worktree 失败：%v", wtErr)
-		}
-		worktreePath = wtPath
-		syncNote = fmt.Sprintf("（已同步 `%s` %s）", sres.Commit, sres.Subject)
-	}
-
-	room := b.room(msg.ChatID)
-	room.mu.Lock()
-	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
-	if err != nil {
-		room.mu.Unlock()
-		return "初始化失败：" + err.Error()
-	}
-	g.Enabled = true
-	g.RepoAlias = repoAlias
-	g.RepoOriginPath = repoPath
-	g.Branch = branch
-	g.WorktreePath = worktreePath
-	g.RelatedDirs = nil
-	g.Projects = nil
-	if worktreePath != "" {
-		g.LastSyncAt = time.Now().Unix()
-	}
-	if detectedEnv := detectSingleEnvironment(b.config(), envNote); detectedEnv != "" {
-		g.DefaultEnv = detectedEnv
-	}
-
-	ctxMD := b.ws.DefaultContextTemplate(repoAlias, branch, envNote)
-	hash, err := b.ws.WriteContext(msg.ChatID, ctxMD)
-	if err != nil {
-		room.mu.Unlock()
-		return "写入 CONTEXT.md 失败：" + err.Error()
-	}
-	g.ContextHash = hash
-	if err := b.replaceWorkspace(g); err != nil {
-		room.mu.Unlock()
-		return "保存群配置失败：" + err.Error()
-	}
-	effAgent := b.effectiveAgent(g, msg.BotName)
-	role := g.Role
-	defaultEnv := g.DefaultEnv
-	room.mu.Unlock()
-
-	var summary strings.Builder
-	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
-	summary.WriteString(fmt.Sprintf("- 引擎：`%s` | 视角：`%s`\n", effAgent, role))
-	if worktreePath != "" {
-		summary.WriteString(fmt.Sprintf("- 绑定分支：`%s` @ `%s` %s\n", repoAlias, branch, syncNote))
-	} else if repoAlias != "" {
-		summary.WriteString(fmt.Sprintf("- 绑定仓库：`%s`\n", repoAlias))
-	} else {
-		summary.WriteString("- 代码范围：默认项目库（按需自动定位）\n")
-	}
-	if envNote != "" {
-		summary.WriteString(fmt.Sprintf("- 群背景：%s\n", strings.ReplaceAll(envNote, "\n", " / ")))
-	}
-	if defaultEnv != "" {
-		summary.WriteString(fmt.Sprintf("- 默认环境：`%s`\n", strings.ToUpper(defaultEnv)))
-	}
-	summary.WriteString("\n**群成员用法**：直接 `@我 + 问题`（支持图文、语音与引用）；换话题发 `@我 新问题 <问题>`，取消发 `@我 取消`。")
-	return summary.String()
-}
-
 func (b *Bot) handleToggleCommand(msg *wecom.IncomingMessage, enable bool) string {
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 	if err != nil {
@@ -559,12 +484,13 @@ func (b *Bot) handleToggleCommand(msg *wecom.IncomingMessage, enable bool) strin
 		return "保存状态失败：" + err.Error()
 	}
 	if !enable {
+		b.clearTakeoverChat(msg.ChatID)
 		b.cancelRoom(msg.ChatID)
 	}
 	if enable {
 		return "✅ 已开启本群成员提问权限。成员现在可直接 `@我` 提问。"
 	}
-	return "🔒 已关闭本群普通成员提问权限（已取消本群在途任务，管理员仍可使用）。"
+	return "🔒 已关闭本群普通成员提问权限（已取消本群在途任务并退出接管模式，管理员仍可使用）。"
 }
 
 func (b *Bot) handleSyncCommand(ctx context.Context, msg *wecom.IncomingMessage) string {
@@ -991,6 +917,19 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 	} else if g != nil && g.RepoAlias != "" {
 		out.WriteString(fmt.Sprintf("- 绑定项目：`%s`\n", g.RepoAlias))
 	}
+	if isAdmin && msg.ChatType != "group" {
+		out.WriteString(fmt.Sprintf("- 私聊权限模式：%s\n", formatAdminDMPermissionMode(cfg, effAgent)))
+	}
+	if isAdmin && msg.ChatType == "group" {
+		if rem, exp, active := b.takeoverRemaining(msg.ChatID, msg.UserID); active {
+			out.WriteString(fmt.Sprintf("- 管理员接管：🛡️ 生效中（剩余 %s，%s 到期；发 `/takeover off` 退出）\n",
+				formatRemainingDuration(rem), exp.Format("15:04:05")))
+		} else if cfg.AdminGroupTakeover {
+			out.WriteString("- 管理员接管：已开启待命（可用 `/exec <指令>` 或 `/takeover [分钟]`）\n")
+		} else {
+			out.WriteString("- 管理员接管：未开启（`admin_group_takeover: false`）\n")
+		}
+	}
 	if g != nil {
 		for _, p := range g.Projects {
 			fmt.Fprintf(&out, "- 关联分支：%s @ %s\n", p.Alias, p.Branch)
@@ -1002,6 +941,16 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 			syncStr = time.Unix(g.LastSyncAt, 0).Format("01-02 15:04:05")
 		}
 		out.WriteString(fmt.Sprintf("- 绑定分支：`%s` | 最近同步：%s\n", g.Branch, syncStr))
+	}
+	docs, _ := b.ws.ListDocs(msg.ChatID)
+	faqCount := countFAQEntries(b.ws.ReadFAQ(msg.ChatID))
+	out.WriteString(fmt.Sprintf("- 群资料库：归档文档 %d 份（`/doc`）| FAQ %d 条（`/faq`）\n", len(docs), faqCount))
+	if msg.ChatType == "group" {
+		if grantSummary := b.formatGrantSummaryForStatus(cfg, msg.ChatID, msg.UserID, isAdmin); grantSummary != "" {
+			out.WriteString(fmt.Sprintf("- 技能委派：%s\n", grantSummary))
+		} else if isAdmin && len(cfg.DelegableSkills) > 0 {
+			out.WriteString("- 技能委派：无（可用 `/grant` 限时授权）\n")
+		}
 	}
 	if isAdmin || msg.ChatType != "group" {
 		out.WriteString(fmt.Sprintf("- 并发状态：本会话运行 %d / 排队 %d | 全局运行 %d/%d / 排队 %d\n",
@@ -1026,6 +975,47 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 		out.WriteString("\n**群背景摘要**\n" + preview)
 	}
 	return out.String()
+}
+
+func countFAQEntries(faqMD string) int {
+	count := 0
+	for _, line := range strings.Split(strings.ReplaceAll(faqMD, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "## ") {
+			count++
+		}
+	}
+	return count
+}
+
+func formatAdminDMPermissionMode(cfg *config.Config, effAgent string) string {
+	switch effAgent {
+	case "claude":
+		pm := strings.TrimSpace(cfg.Agents.Claude.PermissionMode)
+		if pm == "" {
+			pm = "dontAsk"
+		}
+		mcpMode := "本机原生 MCP"
+		if cfg.Agents.Claude.AdminInjectReadOnlyMCP {
+			mcpMode = "本机原生 + 附加 read_only_mcp"
+		}
+		if strings.EqualFold(pm, "dontAsk") || strings.EqualFold(pm, "plan") {
+			return fmt.Sprintf("`%s`（保守模式；如需私聊直接写文件/执行命令可配 `bypassPermissions` 或 `auto`）· %s", pm, mcpMode)
+		}
+		return fmt.Sprintf("`%s`（原生全权）· %s", pm, mcpMode)
+	case "codex":
+		sb := strings.TrimSpace(cfg.Agents.Codex.SandboxMode)
+		if sb == "" {
+			sb = "read-only"
+		}
+		if strings.EqualFold(sb, "read-only") {
+			return fmt.Sprintf("`%s`（保守只读；如需私聊修改代码可配 `workspace-write` / `yolo` / `danger-full-access`）· 本机原生 MCP", sb)
+		}
+		return fmt.Sprintf("`%s`（可写）· 本机原生 MCP", sb)
+	case "opencode":
+		return "本机原生配置"
+	default:
+		return "原生默认"
+	}
 }
 
 func (b *Bot) handleStatsCommand(arg string) string {
@@ -1160,6 +1150,10 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		defer room.mu.Unlock()
 		if err := b.ws.DeleteDoc(msg.ChatID, rest); err != nil {
 			return "❌ 删除失败：" + err.Error()
+		}
+		if g, _ := b.store.GetGroup(msg.ChatID); g != nil {
+			g.ContextHash = b.ws.ContextHash(msg.ChatID)
+			_ = b.store.UpsertGroup(g)
 		}
 		return fmt.Sprintf("✅ 已删除群文档 `%s`。", filepath.Base(rest))
 	}

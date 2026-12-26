@@ -49,6 +49,8 @@ type Bot struct {
 	pairedAdmins  map[string]bool
 	positions     positionCache
 	grants        grantState
+	takeovers     takeoverState
+	skillGrants   skillGrantManager
 	pairCode      string
 	pairExpiresAt time.Time
 	pairFailures  int
@@ -168,19 +170,6 @@ func (b *Bot) ReloadConfig() (string, error) {
 		notes = append(notes, "data_dir 变更需重启生效")
 	}
 
-	var warmChanged []string
-	if fresh.Concurrency.MaxWarmSessions != cur.Concurrency.MaxWarmSessions {
-		warmChanged = append(warmChanged, "max_warm_sessions")
-		fresh.Concurrency.MaxWarmSessions = cur.Concurrency.MaxWarmSessions
-	}
-	if fresh.Concurrency.WarmIdleMinutes != cur.Concurrency.WarmIdleMinutes {
-		warmChanged = append(warmChanged, "warm_idle_minutes")
-		fresh.Concurrency.WarmIdleMinutes = cur.Concurrency.WarmIdleMinutes
-	}
-	if len(warmChanged) > 0 {
-		notes = append(notes, strings.Join(warmChanged, "/")+" 变更需重启生效")
-	}
-
 	if strings.TrimSpace(fresh.Observability.HealthAddr) != strings.TrimSpace(cur.Observability.HealthAddr) {
 		fresh.Observability.HealthAddr = cur.Observability.HealthAddr
 		notes = append(notes, "observability.health_addr 变更需重启生效")
@@ -282,14 +271,22 @@ func (b *Bot) ReloadConfig() (string, error) {
 	b.adminMu.Unlock()
 
 	for _, uid := range revokedAdmins {
+		b.evictExecUserAllChats(uid)
 		b.sched.CancelUserAllChats(uid)
 		if b.engine != nil {
 			b.engine.EvictUserAllChats(uid)
 		}
 	}
+	if !fresh.AdminGroupTakeover {
+		b.clearAllTakeovers(true)
+	}
 
 	if b.engine != nil {
 		b.engine.UpdateConfig(fresh.Agents)
+		b.engine.UpdatePoolOptions(agent.PoolOptions{
+			MaxSessions: fresh.Concurrency.MaxWarmSessions,
+			IdleTTL:     time.Duration(fresh.Concurrency.WarmIdleMinutes) * time.Minute,
+		})
 	}
 	if b.sched != nil {
 		b.sched.UpdateOptions(scheduler.Options{
@@ -407,6 +404,7 @@ func New(cfg *config.Config, st *store.Store, wsMgr *workspace.Manager, eng *age
 			allowFrom:    append([]string(nil), bc.AllowFrom...),
 		}
 	}
+	b.initSkillGrantsOnStartup()
 	return b, nil
 }
 
@@ -461,6 +459,8 @@ func (b *Bot) Start(parent context.Context) error {
 func (b *Bot) Stop() {
 	b.stopOnce.Do(func() {
 		b.grants.reset()
+		b.clearAllTakeovers(false)
+		b.stopSkillGrantTimers()
 		if b.cancel != nil {
 			b.cancel()
 		}
@@ -631,8 +631,31 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}
 
 	// Pre-LLM zero-token command interceptor.
-	// Allow /doc and /pin even when attachments or quoted media are present.
-	if cmd, ok := parseCommand(msg.Text); ok && (!msg.HasMedia() || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth") {
+	// Handle /exec separately: invalid attempts reject at zero-token layer, while
+	// valid /exec turns fall through to elevated execution with zero residual state.
+	adminElevated := false
+	elevatedMode := ""
+	if cmd, ok := parseCommand(msg.Text); ok && cmd.name == "/exec" {
+		instr, rejectReply, validExec := b.validateExecCommand(msg, cmd.arg, isAdmin)
+		if !validExec {
+			msg.Admitted()
+			b.quickReply(ctx, tr, msg.ReplyCtx, rejectReply)
+			_ = b.store.InsertAudit(&store.AuditLog{
+				BotName:      msg.BotName,
+				ChatID:       msg.ChatID,
+				UserID:       msg.UserID,
+				MsgID:        msg.MsgID,
+				Prompt:       cmd.name,
+				ReplyPreview: truncateForLog(b.replyText(rejectReply, false), 300),
+				Status:       "command",
+			})
+			log.Info("handled command", "cmd", cmd.name, "rejected", true)
+			return
+		}
+		adminElevated = true
+		elevatedMode = "exec"
+		msg.Text = instr
+	} else if ok && (!msg.HasMedia() || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth") {
 		if !isGroup && !b.allowDM(msg.UserID, isAdmin) && cmd.name != "/pair" && cmd.name != "/whoami" && cmd.name != "/help" {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。")
 			return
@@ -661,6 +684,30 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		})
 		log.Info("handled command", "cmd", cmd.name)
 		return
+	}
+
+	if !adminElevated && isGroup && isAdmin && b.isTakeoverActive(msg.ChatID, msg.UserID) {
+		if !b.IsAdmin(msg.UserID) || !b.config().AdminGroupTakeover {
+			b.deactivateTakeover(msg.ChatID, msg.UserID)
+		} else if msg.FromVoice || msg.HasQuote || msg.HasMedia() {
+			rejectReply := "⚠️ 当前处于管理员接管模式，高权执行仅限文字直发，已拒绝语音、引用或附件消息。如需普通排查请先发送 `/takeover off`。"
+			msg.Admitted()
+			b.quickReply(ctx, tr, msg.ReplyCtx, rejectReply)
+			_ = b.store.InsertAudit(&store.AuditLog{
+				BotName:      msg.BotName,
+				ChatID:       msg.ChatID,
+				UserID:       msg.UserID,
+				MsgID:        msg.MsgID,
+				Prompt:       "/takeover(rejected-non-text)",
+				ReplyPreview: truncateForLog(b.replyText(rejectReply, false), 300),
+				Status:       "command",
+			})
+			log.Warn("rejected non-text message during admin group takeover", "from_voice", msg.FromVoice, "has_quote", msg.HasQuote, "has_media", msg.HasMedia())
+			return
+		} else {
+			adminElevated = true
+			elevatedMode = "takeover"
+		}
 	}
 
 	if !isGroup && !b.allowDM(msg.UserID, isAdmin) {
@@ -702,18 +749,22 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}
 
 	forceFresh := false
-	if rest, ok := extractInlineReset(msg.Text); ok {
-		forceFresh = true
-		msg.Text = rest
+	if elevatedMode != "exec" {
+		if rest, ok := extractInlineReset(msg.Text); ok {
+			forceFresh = true
+			msg.Text = rest
+		}
 	}
 
 	batchKey := [3]string{msg.BotName, msg.ChatID, msg.UserID}
-	if raw, ok := b.batches.LoadAndDelete(batchKey); ok {
-		batch := raw.(*pendingMedia)
-		if !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && msg.Text != "" && !strings.HasPrefix(msg.Text, "/") && !strings.HasPrefix(msg.Text, "／") && msg.Text != "继续" && batch.epoch == g.Epoch && time.Now().Before(batch.until) {
-			if batch.offer(msg.Text) {
-				b.quickReply(ctx, tr, msg.ReplyCtx, "已合并到上一条附件。")
-				return
+	if !adminElevated {
+		if raw, ok := b.batches.LoadAndDelete(batchKey); ok {
+			batch := raw.(*pendingMedia)
+			if !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && msg.Text != "" && !strings.HasPrefix(msg.Text, "/") && !strings.HasPrefix(msg.Text, "／") && msg.Text != "继续" && batch.epoch == g.Epoch && time.Now().Before(batch.until) {
+				if batch.offer(msg.Text) {
+					b.quickReply(ctx, tr, msg.ReplyCtx, "已合并到上一条附件。")
+					return
+				}
 			}
 		}
 	}
@@ -724,15 +775,19 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}
 
 	stream := b.newStreamResponder(ctx, tr, msg)
-	startStage := b.formatInitialStage(g, effAgent)
+	startStage := b.formatInitialStage(g, effAgent, adminElevated)
 
+	auditAgent := effAgent
+	if adminElevated {
+		auditAgent = effAgent + ":exec"
+	}
 	startedAt := time.Now()
 	audit := &store.AuditLog{
 		BotName:   msg.BotName,
 		ChatID:    msg.ChatID,
 		UserID:    msg.UserID,
 		MsgID:     msg.MsgID,
-		Agent:     effAgent,
+		Agent:     auditAgent,
 		Model:     g.Model,
 		Prompt:    truncateForLog(b.replyText(msg.Text, false), 1000),
 		Status:    "running",
@@ -748,13 +803,13 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	schedErr := b.sched.SubmitWithQueueTimeout(ctx, msg.ChatID, msg.UserID, isAdmin, queueTimeout,
 		func(pos int) {
 			admitted = true
-			if msg.HasMedia() && msg.Text == "" && !msg.HasQuote && cfg.Concurrency.MergeWindowMS > 0 {
+			if !adminElevated && msg.HasMedia() && msg.Text == "" && !msg.HasQuote && cfg.Concurrency.MergeWindowMS > 0 {
 				batch = &pendingMedia{epoch: g.Epoch, ready: make(chan struct{}), until: time.Now().Add(time.Duration(cfg.Concurrency.MergeWindowMS) * time.Millisecond)}
 				b.batches.Store(batchKey, batch)
 			}
 			msg.Admitted()
 			if pos > 0 {
-				log.Info("turn queued", "agent", effAgent, "position", pos)
+				log.Info("turn queued", "agent", auditAgent, "position", pos)
 			}
 			_ = b.store.InsertAudit(audit)
 			if pos > 0 {
@@ -764,7 +819,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			}
 		},
 		func(slotCtx context.Context) {
-			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh)
+			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode)
 		},
 	)
 
@@ -805,12 +860,14 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 func (b *Bot) newStreamResponder(ctx context.Context, tr wecom.Transport, msg *wecom.IncomingMessage) *wecom.StreamResponder {
 	cfg := b.config()
 	progressInterval := time.Duration(cfg.Concurrency.ProgressIntervalSeconds) * time.Second
+	snap := b.sched.Stats(msg.ChatID)
 	streamCfg := wecom.StreamConfig{
 		StreamWindow:      wecom.DefaultStreamWindow,
 		StreamGraceWindow: wecom.DefaultStreamGraceWindow,
 		StreamDetachGuard: wecom.DefaultStreamDetachGuard,
 		ProgressInterval:  progressInterval,
-		MinUpdateSpacing:  2 * time.Second,
+		MinUpdateSpacing:  wecom.AdaptiveUpdateSpacing(snap.ActiveInChat),
+		FirstStageSpacing: wecom.DefaultFirstStageSpacing,
 		MaxStreamBytes:    wecom.DefaultMaxStreamBytes,
 		EnableFeedback:    true,
 	}
@@ -899,8 +956,14 @@ func (b *Bot) resolveGroupWorkDir(g *store.Group) string {
 	return wd
 }
 
-func (b *Bot) formatInitialStage(g *store.Group, agentName string) string {
+func (b *Bot) formatInitialStage(g *store.Group, agentName string, adminElevated bool) string {
 	label := b.engine.DisplayName(agentName)
+	if adminElevated {
+		if g != nil && g.RepoAlias != "" {
+			return fmt.Sprintf("🛡️ [管理员接管模式] 已收到，正在用 %s 在 %s 原生环境执行…", label, g.RepoAlias)
+		}
+		return fmt.Sprintf("🛡️ [管理员接管模式] 已收到，正在用 %s 以管理员原生权限执行…", label)
+	}
 	if g != nil && g.RepoAlias != "" && g.Branch != "" {
 		return fmt.Sprintf("已收到，正在用 %s 在 %s (%s) 分支排查…", label, g.RepoAlias, g.Branch)
 	}
@@ -910,8 +973,11 @@ func (b *Bot) formatInitialStage(g *store.Group, agentName string) string {
 	return fmt.Sprintf("已收到，正在用 %s 排查中…", label)
 }
 
-func (b *Bot) formatWorkingStage(g *store.Group, agentName string) string {
+func (b *Bot) formatWorkingStage(g *store.Group, agentName string, adminElevated bool) string {
 	label := b.engine.DisplayName(agentName)
+	if adminElevated {
+		return fmt.Sprintf("🛡️ [管理员接管模式] 正在使用 %s 原生工具执行…", label)
+	}
 	if g != nil && g.Branch != "" {
 		return fmt.Sprintf("正在使用 %s 排查 %s 分支…", label, g.Branch)
 	}

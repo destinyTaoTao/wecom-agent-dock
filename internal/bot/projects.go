@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -231,20 +233,92 @@ func (b *Bot) syncProjects(ctx context.Context, msg *wecom.IncomingMessage) stri
 	return "同步完成：" + refs
 }
 
+func normalizeRepoSyncKey(repo string) string {
+	p := strings.TrimSpace(repo)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
 func (b *Bot) syncProjectList(ctx context.Context, chatID string, list []store.Project, force bool) (string, error) {
-	var refs []string
-	for _, p := range list {
-		var res workspace.SyncResult
-		var err error
-		if force {
-			res, err = b.ws.SyncWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch, 0, 0, true)
-		} else {
-			res, err = b.ws.InspectWorktree(ctx, p.Repo, p.Dir, p.Branch)
+	if len(list) == 0 {
+		return "", nil
+	}
+	if !force || len(list) == 1 {
+		refs := make([]string, 0, len(list))
+		for _, p := range list {
+			var res workspace.SyncResult
+			var err error
+			if force {
+				res, err = b.ws.SyncWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch, 0, 0, true)
+			} else {
+				res, err = b.ws.InspectWorktree(ctx, p.Repo, p.Dir, p.Branch)
+			}
+			if err != nil {
+				return "", fmt.Errorf("%s @ %s：%w", p.Alias, p.Branch, err)
+			}
+			refs = append(refs, fmt.Sprintf("%s @ %s (%s)", p.Alias, p.Branch, res.Commit))
 		}
-		if err != nil {
-			return "", fmt.Errorf("%s @ %s：%w", p.Alias, p.Branch, err)
+		return strings.Join(refs, " · "), nil
+	}
+
+	// Parallelize force-sync across distinct repositories while keeping projects
+	// sharing the same source repository strictly serial to avoid Git lock contention.
+	type indexedProject struct {
+		idx int
+		p   store.Project
+	}
+	groups := make(map[string][]indexedProject, len(list))
+	order := make([]string, 0, len(list))
+	for i, p := range list {
+		key := normalizeRepoSyncKey(p.Repo)
+		if _, exists := groups[key]; !exists {
+			order = append(order, key)
 		}
-		refs = append(refs, fmt.Sprintf("%s @ %s (%s)", p.Alias, p.Branch, res.Commit))
+		groups[key] = append(groups[key], indexedProject{idx: i, p: p})
+	}
+
+	refs := make([]string, len(list))
+	syncCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var errMu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+	for _, key := range order {
+		items := groups[key]
+		wg.Add(1)
+		go func(batch []indexedProject) {
+			defer wg.Done()
+			for _, item := range batch {
+				if syncCtx.Err() != nil {
+					return
+				}
+				res, err := b.ws.SyncWorktree(syncCtx, chatID, item.p.Repo, item.p.Dir, item.p.Branch, 0, 0, true)
+				if err != nil {
+					errMu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("%s @ %s：%w", item.p.Alias, item.p.Branch, err)
+						cancel()
+					}
+					errMu.Unlock()
+					return
+				}
+				refs[item.idx] = fmt.Sprintf("%s @ %s (%s)", item.p.Alias, item.p.Branch, res.Commit)
+			}
+		}(items)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return "", firstErr
 	}
 	return strings.Join(refs, " · "), nil
 }

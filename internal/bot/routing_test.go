@@ -168,13 +168,13 @@ func TestEnvCommandAndAdminDMMCPAndReload(t *testing.T) {
 		t.Fatalf("did not expect toolbox-sit3 when default env is sit6")
 	}
 
-	// Admin DM should receive all configured MCP servers so Claude in admin DM has full MCP access.
+	// Admin DM defaults to native host MCP without auto-injecting read_only_mcp.
 	b.HandleMessage(context.Background(), tr, &wecom.IncomingMessage{
 		ChatID: "dm-owner", ChatType: "single", UserID: "owner", MsgID: "dm-owner-1", Text: "帮我查下表",
 		ReplyCtx: wecom.ReplyContext{ReqID: "dm1", ChatID: "dm-owner"},
 	})
-	if len(a.calls) != 2 || len(a.calls[1].ReadOnlyMCP) != 3 {
-		t.Fatalf("expected admin DM to receive all 3 MCP servers, got %+v", a.calls)
+	if len(a.calls) != 2 || len(a.calls[1].ReadOnlyMCP) != 0 {
+		t.Fatalf("expected admin DM not to auto-inject ReadOnlyMCP by default, got %+v", a.calls)
 	}
 
 	// Verify /reload updates config atomically without dropping the bot.
@@ -684,8 +684,8 @@ func TestReloadRetainsDroppedMCPBearerVarsAcrossCycles(t *testing.T) {
 	if calls[4].TrustedGroup {
 		t.Fatal("ordinary DM must never be trusted")
 	}
-	if len(calls[5].DropEnvVars) != 0 || calls[5].ReadOnlyMCP["newlive"].BearerEnv != tokV3 {
-		t.Fatalf("admin DM lost passthrough: drop=%v mcp=%+v", calls[5].DropEnvVars, calls[5].ReadOnlyMCP)
+	if len(calls[5].DropEnvVars) != 0 || len(calls[5].ReadOnlyMCP) != 0 {
+		t.Fatalf("admin DM should retain native env passthrough without auto-injecting ReadOnlyMCP: drop=%v mcp=%+v", calls[5].DropEnvVars, calls[5].ReadOnlyMCP)
 	}
 
 	if _, ok := calls[3].ReadOnlyMCP["newlive"]; !ok {

@@ -35,14 +35,47 @@ func (b *Bot) executeTurn(
 	startedAt time.Time,
 	isAdmin bool,
 	forceFresh bool,
+	adminElevated bool,
+	elevatedMode string,
 ) {
 	cfg, historicalDropEnvVars := b.configAndDroppedEnvVars()
 	room := b.room(msg.ChatID)
+	// Hard defense-in-depth: never allow elevation unless caller is an
+	// authenticated admin in a group with admin_group_takeover enabled and
+	// sent direct text (no voice/quote/media).
+	if adminElevated {
+		if !isAdmin || !b.IsAdmin(msg.UserID) || msg.ChatType != "group" || !cfg.AdminGroupTakeover || msg.FromVoice || msg.HasQuote || msg.HasMedia() {
+			audit.Status = "rejected"
+			audit.DurationMS = time.Since(startedAt).Milliseconds()
+			_ = b.store.InsertAudit(audit)
+			_, _ = stream.Finish(context.Background(), "🔒 管理员接管权限校验未通过，本次高权执行已中止。")
+			return
+		}
+	}
+	sessionAgent := effAgent
+	if adminElevated {
+		sessionAgent = effAgent + ":exec"
+		audit.Agent = sessionAgent
+	}
 	// Limit invalidation to changes in the actual access policy. A model-only
 	// reload must not discard an answer that has already been computed.
 	sameAccess := func() bool {
 		current := b.config()
-		return current == cfg || (current.GroupMode == cfg.GroupMode && reflect.DeepEqual(current.Access, cfg.Access))
+		if current == cfg {
+			return true
+		}
+		if current.GroupMode != cfg.GroupMode || !reflect.DeepEqual(current.Access, cfg.Access) {
+			return false
+		}
+		if !slices.Equal(current.DelegableSkills, cfg.DelegableSkills) ||
+			!slices.Equal(current.PrivilegedSkills, cfg.PrivilegedSkills) ||
+			!slices.Equal(current.TrustedSkillExcludePrefixes, cfg.TrustedSkillExcludePrefixes) {
+			return false
+		}
+		if adminElevated && !current.AdminGroupTakeover {
+			return false
+		}
+		return true
 	}
 	finish := func(status, text string) {
 		audit.Status = status
@@ -58,6 +91,14 @@ func (b *Bot) executeTurn(
 		curAdmin := b.IsAdmin(msg.UserID)
 		if curAdmin != isAdmin {
 			return nil, false
+		}
+		if adminElevated {
+			if !curAdmin || !b.config().AdminGroupTakeover {
+				return nil, false
+			}
+			if elevatedMode == "takeover" && !b.isTakeoverActive(msg.ChatID, msg.UserID) {
+				return nil, false
+			}
 		}
 		if !curAdmin && !b.allowBotUser(msg.BotName, msg.UserID) {
 			return nil, false
@@ -122,7 +163,7 @@ func (b *Bot) executeTurn(
 	recoverCmd := strings.TrimSpace(msg.Text)
 	resumeOnly := false
 	if !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && (recoverCmd == "/last" || recoverCmd == "/continue" || recoverCmd == "继续") {
-		text, pending, err := b.store.Recovery(msg.ChatID, msg.UserID, effAgent)
+		text, pending, err := b.store.Recovery(msg.ChatID, msg.UserID, sessionAgent)
 		if err != nil {
 			finish("error", "读取历史答案失败。")
 			return
@@ -132,7 +173,7 @@ func (b *Bot) executeTurn(
 			if err == nil {
 				room.mu.Lock()
 				if _, ok := valid(); ok {
-					_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, effAgent)
+					_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
 				}
 				room.mu.Unlock()
 			}
@@ -153,6 +194,7 @@ func (b *Bot) executeTurn(
 
 	// Refresh only with exclusive access; keep the exact checked commits stable
 	// across the model call. Concurrent turns may share a verified checkout.
+	// Elevated admin takeover turns never touch or lock shared detached worktrees.
 	refs := ""
 	locked := false
 	release := func() {
@@ -162,7 +204,7 @@ func (b *Bot) executeTurn(
 		}
 	}
 	defer release()
-	if len(projects(g)) > 0 {
+	if !adminElevated && len(projects(g)) > 0 {
 		ttl := time.Duration(cfg.Sync.TTLMinutes) * time.Minute
 		if ttl > 0 && (g.LastSyncAt == 0 || time.Since(time.Unix(g.LastSyncAt, 0)) >= ttl) {
 			stream.UpdateStage("正在同步项目分支…")
@@ -231,79 +273,37 @@ func (b *Bot) executeTurn(
 		return
 	}
 
-	// Step B: Smart session lookup (idle TTL + turn-cap rotation).
-	sessionKey := store.SessionKey(msg.ChatID, msg.UserID, effAgent)
-	if forceFresh {
-		b.engine.EvictUser(msg.ChatID, msg.UserID)
-		if _, err := b.store.DeleteUserSessions(msg.ChatID, msg.UserID); err != nil {
-			finish("error", "清空会话失败，未执行新问题。")
+	// Resolve work directory and group context bundle before session boundary
+	// calculation so path/policy/grant boundaries are exact and CONTEXT.md / FAQ.md /
+	// docs/ are read in a single pass.
+	var workDir string
+	if adminElevated {
+		expected := g.RepoOriginPath
+		if expected == "" {
+			expected = cfg.ProjectRoot
+		}
+		if expected != "" {
+			if info, statErr := os.Stat(expected); statErr == nil && info.IsDir() {
+				workDir = expected
+			}
+		}
+		if workDir == "" {
+			finish("error", "高权接管工作目录不可用（已跳过共享 worktree），请联系管理员检查仓库路径或 project_root。")
 			return
 		}
-		log.Info("inline reset cleared session before fresh turn")
-	}
-	sess, err := b.store.GetSession(msg.ChatID, msg.UserID, effAgent)
-	if err != nil {
-		finish("error", "读取会话失败。")
-		return
-	}
-	threadID := ""
-	contextChanged := false
-	var previous turnRoute
-	caps := b.engine.Capabilities(effAgent)
-	trustedGroup := cfg.IsTrustedGroupMode() && msg.ChatType == "group" && caps.SupportsTrustedGroup
-	policy, _ := json.Marshal([]any{cfg.ReadOnlyMCP, cfg.ReadOnlySkills, cfg.ReadOnlySkillTriggers, cfg.TrustedSkillExcludePrefixes, cfg.TrustedStateDirs, access.role, access.raw, trustedGroup, caps.SupportsScopedMCP, caps.SupportsTrustedGroup, g.DefaultEnv})
-	boundary := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("v6:%v:%v:%s:%s:%s:%s:%s", isAdmin, msg.ChatType == "group", cfg.ProjectRoot, g.RepoOriginPath, refs, g.Model, policy))))
-	role := g.Role
-	if access.role == "dev" || access.role == "qa" || access.role == "pm" {
-		role = access.role
-	}
-	curHash := boundary + ":" + role + ":" + b.ws.ContextHash(msg.ChatID)
-	if sess != nil && !strings.HasPrefix(sess.ContextHash, boundary+":") {
-		b.engine.EvictSession(sessionKey)
-		sess = nil
-	}
-	if sess != nil && sess.ThreadID != "" {
-		idleExpired := cfg.Sync.SessionIdleMinutes > 0 &&
-			!msg.HasQuote &&
-			time.Since(time.Unix(sess.LastActiveAt, 0)) > time.Duration(cfg.Sync.SessionIdleMinutes)*time.Minute
-		turnsExceeded := cfg.Sync.SessionMaxTurns > 0 &&
-			sess.TurnCount >= int64(cfg.Sync.SessionMaxTurns)
-		if !idleExpired && !turnsExceeded {
-			threadID = sess.ThreadID
-			storedHash, routeJSON, _ := strings.Cut(sess.ContextHash, "\n")
-			contextChanged = storedHash != curHash
-			if !contextChanged && routeJSON != "" {
-				if json.Unmarshal([]byte(routeJSON), &previous) != nil {
-					previous = turnRoute{}
-				}
-			}
-		} else {
-			log.Info("auto-rotating session for freshness",
-				"agent", effAgent, "idle_expired", idleExpired, "turns", sess.TurnCount)
-			b.engine.EvictSession(sessionKey)
+	} else {
+		workDir = b.resolveGroupWorkDir(g)
+		expected := g.WorktreePath
+		if expected == "" {
+			expected = g.RepoOriginPath
 		}
-	}
-
-	if resumeOnly && (threadID == "" || time.Since(time.Unix(sess.LastActiveAt, 0)) > 30*time.Minute) {
-		finish("command", "近 30 分钟没有可安全续接的线程，未重新执行原任务。")
-		return
-	}
-	relatedGroupQA := ""
-	if msg.ChatType == "group" {
-		relatedGroupQA = b.findRelatedGroupQA(msg.ChatID, msg.UserID, msg.Text, msg.QuoteText)
-	}
-
-	workDir := b.resolveGroupWorkDir(g)
-	expected := g.WorktreePath
-	if expected == "" {
-		expected = g.RepoOriginPath
-	}
-	if expected == "" {
-		expected = cfg.ProjectRoot
-	}
-	if expected == "" || workDir != expected {
-		finish("error", "指定工作目录不可用，请联系管理员检查项目绑定。")
-		return
+		if expected == "" {
+			expected = cfg.ProjectRoot
+		}
+		if expected == "" || workDir != expected {
+			finish("error", "指定工作目录不可用，请联系管理员检查项目绑定。")
+			return
+		}
 	}
 	workDir, err = filepath.Abs(workDir)
 	if err != nil {
@@ -322,8 +322,18 @@ func (b *Bot) executeTurn(
 		filePaths = staged.FilePaths
 	}
 	relatedDirs := append([]string{}, g.RelatedDirs...)
-	for _, p := range g.Projects {
-		relatedDirs = append(relatedDirs, p.Dir)
+	if adminElevated {
+		// Never expose detached worktree directories to elevated write-capable sessions;
+		// pass source repository origins for reference instead.
+		for _, p := range g.Projects {
+			if p.Repo != "" {
+				relatedDirs = append(relatedDirs, p.Repo)
+			}
+		}
+	} else {
+		for _, p := range g.Projects {
+			relatedDirs = append(relatedDirs, p.Dir)
+		}
 	}
 	// GroupDir already encloses groups/<chat>/tmp/<msgid>; omit per-message
 	// staged.Dir from ExtraDirs so attachment turns do not churn warm-session fingerprints.
@@ -358,10 +368,24 @@ func (b *Bot) executeTurn(
 	}
 	sort.Strings(protectedDirs)
 
+	caps := b.engine.Capabilities(effAgent)
+	scopedTurn := (msg.ChatType == "group" && !adminElevated) || !isAdmin
+	trustedGroup := !adminElevated && cfg.IsTrustedGroupMode() && msg.ChatType == "group" && caps.SupportsTrustedGroup
+
+	var grantedSkills []string
+	if trustedGroup {
+		grantedSkills = b.effectiveGrantedSkills(cfg, msg.ChatID, msg.UserID)
+	}
+
+	// Single-pass disk read for CONTEXT.md, FAQ.md, docs/ filenames, and unified hash.
+	ctxBundle := b.ws.ReadContextBundle(msg.ChatID)
+	contextMD := ctxBundle.ContextMD
+	faqMD := ctxBundle.FAQMD
+
 	// A broad implicit Glob from the multi-repo root can take tens of seconds.
 	// Keep explicit cross-project reads, and provide a shallow directory index.
 	var projectNames []string
-	if (msg.ChatType == "group" || !isAdmin) && g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == "" &&
+	if scopedTurn && g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == "" &&
 		caps.UseGroupDirWhenUnbound {
 		if entries, e := os.ReadDir(workDir); e == nil {
 			for _, entry := range entries {
@@ -377,16 +401,106 @@ func (b *Bot) executeTurn(
 		extraDirs = append(extraDirs, workDir)
 		workDir = groupDir
 	}
-	contextMD := b.ws.ReadContext(msg.ChatID)
-	faqMD := b.ws.ReadFAQ(msg.ChatID)
+
+	// Step B: Smart session lookup (idle TTL + turn-cap rotation).
+	// Git refs are intentionally excluded from boundary so new commits on a
+	// bound branch trigger contextChanged=true without evicting the warm pool
+	// or dropping ThreadID. Only path, security policy, role/access, or skill
+	// delegation changes invalidate boundary.
+	sessionKey := store.SessionKey(msg.ChatID, msg.UserID, sessionAgent)
+	if adminElevated {
+		b.recordExecSession(msg.ChatID, msg.UserID, sessionKey)
+	}
+	if forceFresh {
+		b.engine.EvictUser(msg.ChatID, msg.UserID)
+		if _, err := b.store.DeleteUserSessions(msg.ChatID, msg.UserID); err != nil {
+			finish("error", "清空会话失败，未执行新问题。")
+			return
+		}
+		log.Info("inline reset cleared session before fresh turn")
+	}
+	sess, err := b.store.GetSession(msg.ChatID, msg.UserID, sessionAgent)
+	if err != nil {
+		finish("error", "读取会话失败。")
+		return
+	}
+	threadID := ""
+	contextChanged := false
+	var previous turnRoute
+	sortedRelated := slices.Clone(relatedDirs)
+	sort.Strings(sortedRelated)
+	policy, _ := json.Marshal([]any{
+		cfg.ReadOnlyMCP,
+		cfg.ReadOnlySkills,
+		cfg.ReadOnlySkillTriggers,
+		sortedStringsCopy(cfg.TrustedSkillExcludePrefixes),
+		sortedStringsCopy(cfg.PrivilegedSkills),
+		sortedStringsCopy(cfg.DelegableSkills),
+		grantedSkills,
+		sortedStringsCopy(cfg.TrustedStateDirs),
+		sortedStringsCopy(cfg.TrustedDropEnvVars),
+		cfg.Agents.Claude.AdminInjectReadOnlyMCP,
+		access.role,
+		access.raw,
+		trustedGroup,
+		adminElevated,
+		caps.SupportsScopedMCP,
+		caps.SupportsTrustedGroup,
+		g.DefaultEnv,
+		sortedRelated,
+	})
+	boundary := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("v7:%v:%v:%v:%s:%s:%s:%s:%s", isAdmin, msg.ChatType == "group", adminElevated, cfg.ProjectRoot, workDir, g.RepoOriginPath, g.Model, policy))))
+	role := g.Role
+	if access.role == "dev" || access.role == "qa" || access.role == "pm" {
+		role = access.role
+	}
+	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(refs)))[:16]
+	curBaseHash := boundary + ":" + role + ":" + ctxBundle.Hash
+	curHash := curBaseHash + ":" + refsHash
+	if sess != nil && !strings.HasPrefix(sess.ContextHash, boundary+":") {
+		b.engine.EvictSession(sessionKey)
+		sess = nil
+	}
+	if sess != nil && sess.ThreadID != "" {
+		idleExpired := cfg.Sync.SessionIdleMinutes > 0 &&
+			!msg.HasQuote &&
+			time.Since(time.Unix(sess.LastActiveAt, 0)) > time.Duration(cfg.Sync.SessionIdleMinutes)*time.Minute
+		turnsExceeded := cfg.Sync.SessionMaxTurns > 0 &&
+			sess.TurnCount >= int64(cfg.Sync.SessionMaxTurns)
+		if !idleExpired && !turnsExceeded {
+			threadID = sess.ThreadID
+			storedHash, routeJSON, _ := strings.Cut(sess.ContextHash, "\n")
+			contextChanged = storedHash != curHash
+			sameBase := storedHash == curBaseHash || strings.HasPrefix(storedHash, curBaseHash+":")
+			if sameBase && routeJSON != "" {
+				if json.Unmarshal([]byte(routeJSON), &previous) != nil {
+					previous = turnRoute{}
+				}
+			}
+		} else {
+			log.Info("auto-rotating session for freshness",
+				"agent", sessionAgent, "idle_expired", idleExpired, "turns", sess.TurnCount)
+			b.engine.EvictSession(sessionKey)
+		}
+	}
+
+	if resumeOnly && (threadID == "" || time.Since(time.Unix(sess.LastActiveAt, 0)) > 30*time.Minute) {
+		finish("command", "近 30 分钟没有可安全续接的线程，未重新执行原任务。")
+		return
+	}
+	relatedGroupQA := ""
+	if msg.ChatType == "group" && !adminElevated {
+		relatedGroupQA = b.findRelatedGroupQA(msg.ChatID, msg.UserID, msg.Text, msg.QuoteText)
+	}
+
 	var index strings.Builder
 	var currentSkill string
 	var activeEnvNote string
 	var turnMCP map[string]config.ReadOnlyServer
 	var dropEnvVars []string
 	var skillDirs []string
-	if msg.ChatType == "group" || !isAdmin {
-		dropEnvVars = slices.Clone(historicalDropEnvVars)
+	if scopedTurn {
+		dropEnvVars = mergeDropEnvVars(historicalDropEnvVars, cfg.TrustedDropEnvVars)
 		groupFallback := contextMD + "\n" + g.Branch
 		var names []string
 		for name := range cfg.ReadOnlySkills {
@@ -422,16 +536,34 @@ func (b *Bot) executeTurn(
 			skillDirs = append(skillDirs, dir)
 			fmt.Fprintf(&index, "- %s: %s\n", cfg.ReadOnlySkills[name], skillFile)
 		}
-	} else if len(cfg.ReadOnlyMCP) > 0 {
-		// Admin DM: pass all configured MCP servers unrestricted (mcp_guard is a no-op
-		// for !scoped() turns) so Claude Code in admin DM has full MCP access too.
-		turnMCP = cfg.ReadOnlyMCP
+	} else {
+		// Unscoped admin DM / elevated group takeover: preserve native host MCP
+		// by default; only inject read_only_mcp for Claude when explicitly opted in.
+		if effAgent == "claude" && cfg.Agents.Claude.AdminInjectReadOnlyMCP && len(cfg.ReadOnlyMCP) > 0 {
+			turnMCP = cfg.ReadOnlyMCP
+		}
+		if adminElevated {
+			if g.RepoAlias != "" && g.Branch != "" {
+				activeEnvNote = fmt.Sprintf("管理员群内高权接管模式：当前工作目录为源仓库 `%s`（未挂载群共享只读 worktree）；群绑定参考分支为 `%s` @ `%s`。", workDir, g.RepoAlias, g.Branch)
+			} else if len(g.Projects) > 0 {
+				var refsNote []string
+				for _, p := range g.Projects {
+					refsNote = append(refsNote, fmt.Sprintf("%s@%s", p.Alias, p.Branch))
+				}
+				activeEnvNote = fmt.Sprintf("管理员群内高权接管模式：当前工作目录 `%s`（未挂载群共享只读 worktree）；群关联分支参考：%s。", workDir, strings.Join(refsNote, "、"))
+			}
+		}
 	}
 	req := agent.TurnRequest{
 		ReadOnlyMCP:          turnMCP,
 		DropEnvVars:          dropEnvVars,
 		TrustedGroup:         trustedGroup,
+		AdminElevated:        adminElevated,
 		SkillExcludePrefixes: cfg.TrustedSkillExcludePrefixes,
+		PrivilegedSkills:     cfg.PrivilegedSkills,
+		DelegableSkills:      cfg.DelegableSkills,
+		GrantedSkills:        grantedSkills,
+		DocNames:             ctxBundle.DocNames,
 		StateDirs:            cfg.TrustedStateDirs,
 		OnPreview:            func(s string) { stream.UpdatePreview(replyText(s)) },
 		NoReplay:             resumeOnly,
@@ -457,7 +589,12 @@ func (b *Bot) executeTurn(
 			WorkOnly:         cfg.WorkOnlyEnabled(),
 			IsGroup:          msg.ChatType == "group",
 			IsAdmin:          isAdmin,
+			AdminElevated:    adminElevated,
 			TrustedGroup:     trustedGroup,
+			PrivilegedSkills: cfg.PrivilegedSkills,
+			DelegableSkills:  cfg.DelegableSkills,
+			GrantedSkills:    grantedSkills,
+			DocNames:         ctxBundle.DocNames,
 			ContextChanged:   contextChanged,
 			GroupDir:         groupDir,
 			WorkDir:          workDir,
@@ -477,11 +614,21 @@ func (b *Bot) executeTurn(
 		},
 	}
 
-	stream.UpdateStage(b.formatWorkingStage(g, effAgent))
+	if adminElevated {
+		slog.Warn("admin group elevated turn started",
+			"chat", msg.ChatID,
+			"user", msg.UserID,
+			"agent", sessionAgent,
+			"mode", elevatedMode,
+			"work_dir", workDir,
+		)
+	}
+
+	stream.UpdateStage(b.formatWorkingStage(g, effAgent, adminElevated))
 	// A new question supersedes a prior automatic recovery suggestion; /last
 	// remains available until that earlier answer expires.
 	if !resumeOnly {
-		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, effAgent)
+		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
 	}
 
 	// Step C: Execute via unified Agent Engine (handles warm pool, fallback, and stale-session retry).
@@ -514,7 +661,7 @@ func (b *Bot) executeTurn(
 				if sess != nil && sess.ThreadID == res.ThreadID {
 					count += sess.TurnCount
 				}
-				canContinue = b.store.SaveSession(&store.Session{ChatID: msg.ChatID, UserID: msg.UserID, Agent: effAgent, ThreadID: res.ThreadID, ContextHash: curHash, TurnCount: count}) == nil
+				canContinue = b.store.SaveSession(&store.Session{ChatID: msg.ChatID, UserID: msg.UserID, Agent: sessionAgent, ThreadID: res.ThreadID, ContextHash: curHash, TurnCount: count}) == nil
 			}
 			room.mu.Unlock()
 		}
@@ -535,7 +682,7 @@ func (b *Bot) executeTurn(
 				audit.Status = "partial"
 			}
 			reply = "❌ 本次排查未完成，请先核实工具执行状态。"
-			if isAdmin && msg.ChatType != "group" {
+			if isAdmin && (msg.ChatType != "group" || adminElevated) {
 				reply += " " + audit.ErrorMsg
 			}
 		}
@@ -545,9 +692,16 @@ func (b *Bot) executeTurn(
 		if audit.Status == "partial" || audit.Status == "error" {
 			reply += notice
 		}
+		if adminElevated {
+			reply = "🛡️ [管理员接管模式] " + reply
+		}
 		_ = b.store.InsertAudit(audit)
 		_, _ = stream.Finish(context.Background(), reply)
-		log.Warn("turn failed", "agent", effAgent, "status", audit.Status, "duration_ms", audit.DurationMS, "err", audit.ErrorMsg)
+		if adminElevated {
+			slog.Warn("admin group elevated turn failed", "chat", msg.ChatID, "user", msg.UserID, "agent", sessionAgent, "mode", elevatedMode, "status", audit.Status, "duration_ms", audit.DurationMS, "err", audit.ErrorMsg)
+		} else {
+			log.Warn("turn failed", "agent", effAgent, "status", audit.Status, "duration_ms", audit.DurationMS, "err", audit.ErrorMsg)
+		}
 		return
 	}
 
@@ -566,7 +720,7 @@ func (b *Bot) executeTurn(
 		err = b.store.SaveSession(&store.Session{
 			ChatID:       msg.ChatID,
 			UserID:       msg.UserID,
-			Agent:        effAgent,
+			Agent:        sessionAgent,
 			ThreadID:     res.ThreadID,
 			ContextHash:  curHash,
 			TurnCount:    nextCount,
@@ -584,7 +738,7 @@ func (b *Bot) executeTurn(
 		cleanAnswer += "\n\n> " + evidenceLine
 	}
 	cleanAnswer = replyText(cleanAnswer)
-	if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, effAgent, cleanAnswer, true); err != nil {
+	if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, sessionAgent, cleanAnswer, true); err != nil {
 		log.Warn("cannot cache answer for recovery")
 	}
 	room.mu.Unlock()
@@ -599,6 +753,9 @@ func (b *Bot) executeTurn(
 		if msg.ChatType == "group" {
 			hint = "追问直接 @我，换话题发「新问题」"
 		}
+		if adminElevated {
+			hint = "独立高权会话，发 `/takeover off` 退出接管"
+		}
 		warmBadge := ""
 		if res.WarmHit {
 			warmBadge = " ⚡"
@@ -607,8 +764,18 @@ func (b *Bot) executeTurn(
 		if evidenceLine != "" {
 			sep = "\n> "
 		}
-		deliverText = fmt.Sprintf("%s%s⏱ %s · %s%s · %s",
-			cleanAnswer, sep, timing, b.engine.DisplayName(effAgent), warmBadge, hint)
+		elevatedPrefix := ""
+		if adminElevated {
+			elevatedPrefix = "🛡️ [管理员接管模式] · "
+		}
+		deliverText = fmt.Sprintf("%s%s%s⏱ %s · %s%s · %s",
+			cleanAnswer, sep, elevatedPrefix, timing, b.engine.DisplayName(effAgent), warmBadge, hint)
+	} else if adminElevated && cleanAnswer != "" {
+		sep := "\n\n> "
+		if evidenceLine != "" {
+			sep = "\n> "
+		}
+		deliverText = cleanAnswer + sep + "🛡️ [管理员接管模式]"
 	}
 
 	inline, finishErr := stream.Finish(slotCtx, deliverText)
@@ -634,27 +801,84 @@ func (b *Bot) executeTurn(
 		if _, ok := valid(); !ok {
 			return
 		}
-		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, effAgent)
-		_ = b.store.SaveRecentReply(&store.RecentReply{
-			StreamID:  stream.StreamID(),
-			ChatID:    msg.ChatID,
-			UserID:    msg.UserID,
-			Agent:     effAgent,
-			Model:     res.Model,
-			Role:      role,
-			Question:  truncateForLog(b.replyText(msg.Text, false), 500),
-			Answer:    truncateForLog(wecom.MaskBusiness(cleanAnswer), 4000),
-			CreatedAt: time.Now().Unix(),
-		})
-		log.Info("turn completed",
-			"agent", effAgent,
-			"warm_hit", res.WarmHit,
-			"inline", inline,
-			"duration_ms", audit.DurationMS,
-			"in_tok", res.Usage.InputTokens,
-			"out_tok", res.Usage.OutputTokens,
-		)
+		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
+		if !adminElevated {
+			_ = b.store.SaveRecentReply(&store.RecentReply{
+				StreamID:  stream.StreamID(),
+				ChatID:    msg.ChatID,
+				UserID:    msg.UserID,
+				Agent:     effAgent,
+				Model:     res.Model,
+				Role:      role,
+				Question:  truncateForLog(b.replyText(msg.Text, false), 500),
+				Answer:    truncateForLog(wecom.MaskBusiness(cleanAnswer), 4000),
+				CreatedAt: time.Now().Unix(),
+			})
+		}
+		if adminElevated {
+			slog.Warn("admin group elevated turn completed",
+				"chat", msg.ChatID,
+				"user", msg.UserID,
+				"agent", sessionAgent,
+				"mode", elevatedMode,
+				"warm_hit", res.WarmHit,
+				"inline", inline,
+				"duration_ms", audit.DurationMS,
+				"in_tok", res.Usage.InputTokens,
+				"out_tok", res.Usage.OutputTokens,
+			)
+		} else {
+			log.Info("turn completed",
+				"agent", effAgent,
+				"warm_hit", res.WarmHit,
+				"inline", inline,
+				"duration_ms", audit.DurationMS,
+				"in_tok", res.Usage.InputTokens,
+				"out_tok", res.Usage.OutputTokens,
+			)
+		}
 	}
+}
+
+func sortedStringsCopy(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func mergeDropEnvVars(base, extra []string) []string {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	seen := make(map[string]string, len(base)+len(extra))
+	add := func(list []string) {
+		for _, k := range list {
+			k = strings.TrimSpace(k)
+			if k == "" {
+				continue
+			}
+			nk := envVarNormKey(k)
+			if _, ok := seen[nk]; !ok {
+				seen[nk] = k
+			}
+		}
+	}
+	add(base)
+	add(extra)
+	out := make([]string, 0, len(seen))
+	for _, k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 func formatEvidenceFooter(tools []string, refs string) string {

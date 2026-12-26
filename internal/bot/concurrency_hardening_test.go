@@ -442,7 +442,6 @@ logging:
 	}
 	for _, want := range []string{
 		"data_dir 变更需重启生效",
-		"max_warm_sessions/warm_idle_minutes 变更需重启生效",
 		"observability.health_addr 变更需重启生效",
 		"logging.level/logging.file/logging.max_size_mb/logging.max_backups 变更需重启生效",
 		"机器人增删/改名/连接身份变更需重启生效",
@@ -452,9 +451,15 @@ logging:
 			t.Fatalf("ReloadConfig summary missing %q:\n%s", want, summary2)
 		}
 	}
+	if strings.Contains(summary2, "max_warm_sessions") || strings.Contains(summary2, "warm_idle_minutes") {
+		t.Fatalf("warm pool options should hot-reload without restart note:\n%s", summary2)
+	}
 	curCfg := b.config()
-	if curCfg.Concurrency.MaxWarmSessions != 2 || curCfg.Concurrency.WarmIdleMinutes != 5 {
-		t.Fatalf("restart-only warm pool config should preserve running values, got %+v", curCfg.Concurrency)
+	if curCfg.Concurrency.MaxWarmSessions != 8 || curCfg.Concurrency.WarmIdleMinutes != 30 {
+		t.Fatalf("warm pool config should hot-reload live values, got %+v", curCfg.Concurrency)
+	}
+	if ps := eng.PoolStats(); !ps.Enabled || ps.MaxSessions != 8 {
+		t.Fatalf("engine pool options were not hot-reloaded, got %+v", ps)
 	}
 	if curCfg.Observability.HealthAddr != "127.0.0.1:18900" {
 		t.Fatalf("restart-only health_addr should preserve running value, got %q", curCfg.Observability.HealthAddr)
