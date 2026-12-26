@@ -136,6 +136,7 @@ access:
 - **群回复发给全群。** 提问白名单只限制提问人。混合敏感级别的数据请拆分群和实例。`restricted` 群始终执行网关业务打码。非管理员私聊始终使用受限工具，即使其业务字段获准原样展示。
 - 机器人凭据、可识别令牌和私钥的过滤独立执行。规则过滤无法理解每一种业务字段。上游数据源应限制查询范围，勿把网关当作通用数据防泄漏系统。
 - 审计摘要和同群引用缓存会再次过滤业务字段。个人答案恢复、附件、群文档、CLI 会话和本机工具缓存可能包含业务原文。限制 `data_dir`、Agent 主目录和备份目录的访问权限，避免同步到公共云盘。
+- **Windows 平台 Codex `restricted` 边界：** Windows 非交互/后台运行使用 Codex `unelevated` 沙箱，该模式不支持路径级 `deny-read` 规则。网关仍会隔离 `CODEX_HOME`、禁用网络、剔除敏感环境变量并限制文件只读，但无法阻止进程读取当前运行账号拥有系统读权限的本机文件。在 Windows 上启用 Codex 处理群聊时，建议使用专用的低权限系统账号运行网关，并通过 NTFS ACL 仅授予目标仓库、运行目录和必要配置所需的最小读取权限，与个人目录及无关敏感数据隔离。
 
 ## 通讯录和扫码
 
@@ -219,7 +220,7 @@ read_only_skill_triggers:
 启用 `trusted` 后，Claude Code 和 Codex 还会镜像运行账号的 `~/.agents/skills`、`~/.codex/skills`、`~/.claude/skills`。可用 `trusted_skill_exclude_prefixes: ["desktop-", "personal-"]` 排除技能，用 `trusted_state_dirs: [".skill-state"]` 指定技能自己的状态子目录。推荐先在专用账号下只安装允许全体授权成员使用的技能。
 
 - Claude Code 使用隔离配置和工具名单。允许原生技能与命令执行，群内不开放 Edit/Write。需要使用本机模型配置时可设置 `agents.claude.use_model_settings: true`，只读取支持的模型和认证项。
-- Codex 使用独立的 `CODEX_HOME`，按目录授予技能、专用状态和临时文件写权限。项目与群工作树保留只读。Windows 需允许运行账号创建符号链接。
+- Codex 使用独立的 `CODEX_HOME`，按目录授予技能、专用状态和临时文件写权限。项目与群工作树保留只读。Windows 需允许运行账号创建符号链接；同时受限于 Windows `unelevated` 沙箱不支持 `deny-read`，即使在 `restricted` 模式下也需依赖专用低权限账号与 NTFS ACL 限制可读范围（详见[权限与数据边界](#权限与数据边界)）。
 - OpenCode 群聊保持隔离，不提供这套受控 MCP 和 trusted 原生技能镜像。切换引擎前先确认所需能力。管理员私聊的模型、额外参数、环境和权限按各自 CLI 配置处理。
 - `trusted` 不等于系统级只读沙箱。原生命令和技能可能联网、写入或访问账号现有权限范围内的数据。只在可控团队使用，生产凭据与高权限工具请另行隔离。
 

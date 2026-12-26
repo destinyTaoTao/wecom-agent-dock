@@ -59,6 +59,9 @@ var errThrottled = errors.New("wecom: progress skipped to preserve final deliver
 func (p *OutboundPacer) TryProgress(chat string) bool {
 	return p == nil || chat == "" || p.reserveOrDelay(chat, time.Now(), true) == 0
 }
+
+const pacerPruneThreshold = 256
+
 func (p *OutboundPacer) reserveOrDelay(target string, now time.Time, progress bool) time.Duration {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -66,10 +69,20 @@ func (p *OutboundPacer) reserveOrDelay(target string, now time.Time, progress bo
 	minCut := now.Add(-time.Minute)
 	hrCut := now.Add(-time.Hour)
 
+	// Opportunistically prune stale empty chat keys so maps stay bounded over long runs.
+	if len(p.minHits) > pacerPruneThreshold {
+		pruneStaleHits(p.minHits, minCut)
+	}
+	if len(p.hrHits) > pacerPruneThreshold {
+		pruneStaleHits(p.hrHits, hrCut)
+	}
+
 	m := pruneTimes(p.minHits[target], minCut)
 	h := pruneTimes(p.hrHits[target], hrCut)
 
 	if progress && (len(m) >= max(1, p.perMin*3/4) || len(h) >= max(1, p.perHour*3/4)) {
+		setOrDeleteHits(p.minHits, target, m)
+		setOrDeleteHits(p.hrHits, target, h)
 		return time.Second
 	}
 	var wait time.Duration
@@ -84,13 +97,29 @@ func (p *OutboundPacer) reserveOrDelay(target string, now time.Time, progress bo
 		}
 	}
 	if wait > 0 {
-		p.minHits[target] = m
-		p.hrHits[target] = h
+		setOrDeleteHits(p.minHits, target, m)
+		setOrDeleteHits(p.hrHits, target, h)
 		return wait
 	}
 	p.minHits[target] = append(m, now)
 	p.hrHits[target] = append(h, now)
 	return 0
+}
+
+func pruneStaleHits(hits map[string][]time.Time, cutoff time.Time) {
+	for k, ts := range hits {
+		if len(ts) == 0 || ts[len(ts)-1].Before(cutoff) {
+			delete(hits, k)
+		}
+	}
+}
+
+func setOrDeleteHits(hits map[string][]time.Time, target string, ts []time.Time) {
+	if len(ts) == 0 {
+		delete(hits, target)
+		return
+	}
+	hits[target] = ts
 }
 
 func pruneTimes(ts []time.Time, cutoff time.Time) []time.Time {

@@ -8,14 +8,31 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const MaxMediaBytes = 20 << 20 // 20 MiB
+const (
+	MaxMediaBytes     = 20 << 20 // 20 MiB
+	maxMediaRedirects = 5
+)
+
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+type mediaDownloadOptions struct {
+	transport http.RoundTripper
+	lookupIP  func(ctx context.Context, host string) ([]net.IPAddr, error)
+	allowHTTP bool
+	timeout   time.Duration
+	skipProxy bool
+}
 
 // DecodeAESKey decodes a WeCom WS media AES key (standard/URL-safe Base64 with
 // optional padding, or 64-char hex) into a 32-byte AES-256 key.
@@ -175,11 +192,160 @@ func sanitizeFilename(name string) string {
 }
 
 func DownloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string) ([]byte, string, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	return downloadMedia(ctx, mediaURL, aesKey, fallbackName, mediaDownloadOptions{})
+}
+
+func downloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string, opts mediaDownloadOptions) ([]byte, string, string, error) {
+	parsedURL, err := validateMediaURL(mediaURL, opts.allowHTTP)
 	if err != nil {
 		return nil, "", "", err
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
+	if err != nil {
+		return nil, "", "", err
+	}
+	timeout := opts.timeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	lookup := opts.lookupIP
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
+	}
+
+	var redirectedFromPublic atomic.Bool
+	transport := opts.transport
+	if transport == nil {
+		base, ok := http.DefaultTransport.(*http.Transport)
+		if !ok {
+			return nil, "", "", fmt.Errorf("wecom: unexpected default HTTP transport")
+		}
+		tr := base.Clone()
+		defer tr.CloseIdleConnections()
+
+		var proxyMu sync.RWMutex
+		proxyAddrs := make(map[string]struct{})
+		if opts.skipProxy {
+			tr.Proxy = nil
+		} else {
+			tr.Proxy = func(r *http.Request) (*url.URL, error) {
+				p, err := http.ProxyFromEnvironment(r)
+				if err == nil && p != nil && p.Host != "" {
+					proxyMu.Lock()
+					proxyAddrs[p.Host] = struct{}{}
+					if _, _, splitErr := net.SplitHostPort(p.Host); splitErr != nil {
+						if strings.EqualFold(p.Scheme, "https") {
+							proxyAddrs[net.JoinHostPort(p.Host, "443")] = struct{}{}
+						} else {
+							proxyAddrs[net.JoinHostPort(p.Host, "80")] = struct{}{}
+						}
+					}
+					proxyMu.Unlock()
+				}
+				return p, err
+			}
+		}
+		isProxyAddr := func(addr string) bool {
+			proxyMu.RLock()
+			_, ok := proxyAddrs[addr]
+			proxyMu.RUnlock()
+			return ok
+		}
+
+		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			if !redirectedFromPublic.Load() || isProxyAddr(addr) {
+				return dialer.DialContext(dialCtx, network, addr)
+			}
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if isLocalhostName(host) {
+				return nil, fmt.Errorf("wecom: refusing media dial to restricted host %q", host)
+			}
+			if parsed, err := netip.ParseAddr(host); err == nil {
+				if isRestrictedAddr(parsed) {
+					return nil, fmt.Errorf("wecom: refusing media dial to restricted IP %q", host)
+				}
+				return dialer.DialContext(dialCtx, network, addr)
+			}
+			ips, err := lookup(dialCtx, host)
+			if err != nil {
+				return nil, err
+			}
+			var allowed []netip.Addr
+			for _, ip := range ips {
+				a, ok := netip.AddrFromSlice(ip.IP)
+				if !ok || isRestrictedAddr(a) {
+					return nil, fmt.Errorf("wecom: refusing media dial to restricted IP %s for host %q", ip.IP.String(), host)
+				}
+				allowed = append(allowed, a.Unmap())
+			}
+			if len(allowed) == 0 {
+				return nil, fmt.Errorf("wecom: no public addresses for host %q", host)
+			}
+			var lastErr error
+			for _, ip := range allowed {
+				conn, err := dialer.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		}
+		transport = tr
+	}
+
+	client := &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) > maxMediaRedirects {
+				return fmt.Errorf("wecom: media redirect limit exceeded (%d)", maxMediaRedirects)
+			}
+			if req.URL == nil {
+				return fmt.Errorf("wecom: empty media redirect URL")
+			}
+			if _, err := validateMediaURL(req.URL.String(), opts.allowHTTP); err != nil {
+				return fmt.Errorf("wecom: unsafe media redirect: %w", err)
+			}
+			anyPublic := false
+			for _, prev := range via {
+				if prev.URL == nil {
+					continue
+				}
+				if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("wecom: refusing media redirect downgrade from %s to %s", prev.URL.Scheme, req.URL.Scheme)
+				}
+				if isOriginPublic(prev.URL) {
+					anyPublic = true
+				}
+			}
+			targetHost := req.URL.Hostname()
+			if anyPublic || (isLoopbackHost(parsedURL.Hostname()) && !isLoopbackHost(targetHost)) {
+				viaProxy := false
+				if opts.transport == nil && !opts.skipProxy {
+					if p, err := http.ProxyFromEnvironment(req); err == nil && p != nil {
+						viaProxy = true
+					}
+				}
+				restricted, err := hostTargetsRestrictedIP(req.Context(), targetHost, lookup, viaProxy)
+				if err != nil {
+					return err
+				}
+				if restricted {
+					return fmt.Errorf("wecom: refusing media redirect to restricted host %q", targetHost)
+				}
+				if anyPublic {
+					redirectedFromPublic.Store(true)
+				}
+			}
+			return nil
+		},
+	}
+
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, "", "", err
@@ -208,6 +374,110 @@ func DownloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string) (
 	}
 	mimeType := detectMime(fileName, raw)
 	return raw, fileName, mimeType, nil
+}
+
+func validateMediaURL(rawURL string, allowAnyHTTP bool) (*url.URL, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil, fmt.Errorf("wecom: empty media URL")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("wecom: invalid media URL: %w", err)
+	}
+	host := u.Hostname()
+	if u.Host == "" || host == "" {
+		return nil, fmt.Errorf("wecom: invalid media URL: missing host")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if !allowAnyHTTP && !isLoopbackHost(host) {
+			return nil, fmt.Errorf("wecom: media URL must use https (got %q)", u.Scheme)
+		}
+	default:
+		return nil, fmt.Errorf("wecom: unsupported media URL scheme %q", u.Scheme)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		a := addr.Unmap()
+		if addr.Zone() != "" || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsInterfaceLocalMulticast() || a.IsMulticast() || a.IsUnspecified() {
+			return nil, fmt.Errorf("wecom: refusing media URL targeting restricted IP %q", host)
+		}
+	}
+	return u, nil
+}
+
+func isLocalhostName(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "localhost" || strings.HasSuffix(h, ".localhost")
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Zone() == "" && addr.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func isRestrictedAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	a := addr.Unmap()
+	return a.IsLoopback() ||
+		a.IsPrivate() ||
+		a.IsLinkLocalUnicast() ||
+		a.IsLinkLocalMulticast() ||
+		a.IsInterfaceLocalMulticast() ||
+		a.IsMulticast() ||
+		a.IsUnspecified() ||
+		!a.IsGlobalUnicast() ||
+		cgnatPrefix.Contains(a)
+}
+
+func isOriginPublic(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if host == "" || isLocalhostName(host) {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return !isRestrictedAddr(addr)
+	}
+	return true
+}
+
+func hostTargetsRestrictedIP(ctx context.Context, host string, lookup func(context.Context, string) ([]net.IPAddr, error), viaProxy bool) (bool, error) {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || isLocalhostName(h) {
+		return true, nil
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return isRestrictedAddr(addr), nil
+	}
+	ips, err := lookup(ctx, h)
+	if err != nil {
+		if viaProxy {
+			return false, nil
+		}
+		return false, fmt.Errorf("wecom: resolve redirect host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return true, fmt.Errorf("wecom: redirect host %q resolved to no addresses", host)
+	}
+	for _, ip := range ips {
+		a, ok := netip.AddrFromSlice(ip.IP)
+		if !ok || isRestrictedAddr(a) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func detectMime(fileName string, data []byte) string {

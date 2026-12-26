@@ -19,14 +19,33 @@ var (
 		')': '(', ']': '[',
 	}
 
-	rePEMBlock    = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
-	reUnclosedPEM = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*$`)
-	reBearerToken = regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}`)
-	reOpenAIKey   = regexp.MustCompile(`\b(sk|pk)-[A-Za-z0-9_-]{16,}\b`)
-	reJWT         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	reKeyValueSec = regexp.MustCompile(`(?i)\b(password|passwd|bot_id|token|bot_secret|app_secret|client_secret|api_key|apikey|access_token|refresh_token|private_key|cookie)["']?\s*([=:])\s*(["']?)([^\s"';,\r\n]{6,})("?)`)
-	reGrantURL    = regexp.MustCompile(`(?i)(?:https?:[\\/]*)?work\.weixin\.qq\.com[\\/]+ai[\\/]+aihelper[\\/]+authorizationlist[^\s<>"'）)]*`)
-	reGrantID     = regexp.MustCompile(`(?i)\b((?:str_)?aibotid)["']?\s*(?:[:=]|%3d)\s*["']?[^\s"'&;,)\]}]+`)
+	rePEMBlock        = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
+	reUnclosedPEM     = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*$`)
+	reBearerToken     = regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}`)
+	reOpenAIKey       = regexp.MustCompile(`\b(sk|pk)-[A-Za-z0-9_-]{16,}\b`)
+	reAWSKey          = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	reGitHubToken     = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`)
+	reURIEmbeddedPass = regexp.MustCompile(`(?i)\b((?:mysql|postgres(?:ql)?|rediss?|mongodb(?:\+srv)?|amqps?|https?)://[^/\s?"'<>#@:]*:)([^/\s?"'<>#@]+)(@)`)
+	reJWT             = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	reKeyValueSec     = regexp.MustCompile(`(?i)\b((?:(?:[a-z0-9][a-z0-9_-]*)?(?:password|passwd|secret)|(?:[a-z0-9][a-z0-9_-]*)?(?:secret_?key|api_?key|access_?key(?:_?id)?|private_?key)|bot_id|(?:set[-_])?cookie|(?:(?:access|refresh|auth|api|session|id|private|bearer)[-_]?)?token)["']?\s*[=:]\s*)(?:"([\x21\x23-\x7e]{6,})"|'([\x21-\x26\x28-\x7e]{6,})'|(["']?)([\x21\x23-\x25\x28\x2a\x2b\x2d-\x3a\x3d\x3f-\x5c\x5e\x5f\x61-\x7c\x7e]{6,}))`)
+	reGrantURL        = regexp.MustCompile(`(?i)(?:https?:[\\/]*)?work\.weixin\.qq\.com[\\/]+ai[\\/]+aihelper[\\/]+authorizationlist[^\s<>"'）)]*`)
+	reGrantID         = regexp.MustCompile(`(?i)\b((?:str_)?aibotid)["']?\s*(?:[:=]|%3d)\s*["']?[^\s"'&;,)\]}]+`)
+
+	nonSecretCodeWords = map[string]bool{
+		"string":    true,
+		"number":    true,
+		"integer":   true,
+		"boolean":   true,
+		"object":    true,
+		"array":     true,
+		"undefined": true,
+		"enabled":   true,
+		"disabled":  true,
+		"required":  true,
+		"optional":  true,
+		"nullable":  true,
+		"omitempty": true,
+	}
 )
 
 // CleanText normalizes line endings and removes invisible zero-width spaces.
@@ -85,22 +104,44 @@ func RedactSecrets(s string) string {
 	s = reUnclosedPEM.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
 	s = reGrantURL.ReplaceAllString(s, "[企微授权入口已隐藏]")
 	s = reGrantID.ReplaceAllString(s, "[企微机器人标识已隐藏]")
+	s = reURIEmbeddedPass.ReplaceAllString(s, "${1}[REDACTED]${3}")
 	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reOpenAIKey.ReplaceAllString(s, "${1}-[REDACTED]")
+	s = reAWSKey.ReplaceAllString(s, "[REDACTED_AWS_KEY]")
+	s = reGitHubToken.ReplaceAllString(s, "[REDACTED_GITHUB_TOKEN]")
 	s = reJWT.ReplaceAllString(s, "[REDACTED_JWT]")
 	s = reKeyValueSec.ReplaceAllStringFunc(s, func(match string) string {
 		parts := reKeyValueSec.FindStringSubmatch(match)
 		if len(parts) < 6 {
 			return match
 		}
-		val := parts[4]
-		// Numeric passwords and bot identifiers are sensitive too.
-		if strings.HasPrefix(val, "[REDACTED") {
-			return match
+		prefix := parts[1]
+		switch {
+		case parts[2] != "":
+			if shouldSkipRedactedKV(parts[2]) {
+				return match
+			}
+			return prefix + `"[REDACTED]"`
+		case parts[3] != "":
+			if shouldSkipRedactedKV(parts[3]) {
+				return match
+			}
+			return prefix + `'[REDACTED]'`
+		default:
+			if shouldSkipRedactedKV(parts[5]) {
+				return match
+			}
+			return prefix + parts[4] + "[REDACTED]"
 		}
-		return parts[1] + parts[2] + parts[3] + "[REDACTED]" + parts[5]
 	})
 	return s
+}
+
+func shouldSkipRedactedKV(val string) bool {
+	if strings.HasPrefix(val, "[REDACTED") {
+		return true
+	}
+	return nonSecretCodeWords[strings.ToLower(val)]
 }
 
 // RepairBoldFlanking fixes CommonMark closing-delimiter flanking issues in WeCom
