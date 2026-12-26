@@ -21,6 +21,11 @@ admins: []
 # 升级单中提醒介入的展示名（用于 CONTEXT.md 模板中的 @提醒）
 admin_display_name: "项目负责人"
 
+# 管理员群内显式接管最高权限开关（默认关闭；开启后仅管理员文字直发 `/exec` 或 `/takeover` 可在群内临时提权，绝不向群员扩散）
+admin_group_takeover: false
+# 群内 `/takeover` 限时接管单次最长时间（分钟，有效范围 1~60；纯内存态，进程重启自动失效）
+admin_takeover_max_minutes: 15
+
 # 私聊策略：admin_only（默认，仅管理员可私聊） | allowlist（白名单） | open（全员可私聊）
 dm_policy: "admin_only"
 allowed_dm_users: []
@@ -57,8 +62,19 @@ access:
   raw_roles: []    # 默认全部业务脱敏。填 [admin, dev, qa] 允许管理员、研发和测试展示业务原文。
 
 
-# 可选：group_mode=trusted 镜像本机技能时排除仅限桌面 IDE/个人端的前缀（留空 [] 表示全量镜像）
+# trusted 群三级技能权限控制（优先级：永久排除 > 仅管理员特权 > 可委派动作池 > 默认只读查询技能；支持精确名或末尾 * 前缀）：
+# 1. 永久排除级：不镜像给群员，且不可通过 `/grant` 委派（留空 [] 表示不排除）
 # trusted_skill_exclude_prefixes: ["desktop-", "personal-"]
+# 2. 仅管理员特权技能：默认不对群员镜像且不可委派，仅管理员私聊与群内显式接管可用
+privileged_skills: []
+# privileged_skills: ["ops-deploy", "git-push-*"]
+# 3. 可委派动作技能池：默认不对群员镜像，仅经管理员 `/grant` 按群或按人临时放开后原生执行，到期自动收回
+delegable_skills: []
+# delegable_skills: ["ops-restart-*", "ticket-sync"]
+
+# 可选：在 trusted 受限群会话中额外剥离的本机敏感环境变量名（按需配置，避免一刀切破坏合法技能）
+trusted_drop_env_vars: []
+# trusted_drop_env_vars: ["INTERNAL_ADMIN_SECRET", "CLOUD_ACCESS_KEY"]
 
 # 全局默认 AI 引擎（codex | claude | opencode），每个群可通过 `/claude` `/codex` `/opencode` 随时切换
 default_agent: "claude"
@@ -139,13 +155,13 @@ read_only_skill_triggers: {}
 # read_only_skill_triggers:
 #   order-guide: ["订单+查询", "订单状态"]
 
-# 模型与可执行程序适用于全部会话。权限、额外参数和环境覆盖仅用于管理员私聊。
+# 模型与可执行程序适用于全部会话。权限、额外参数和环境覆盖仅用于管理员私聊（以及开启后的群内显式接管）。
 agents:
   codex:
     binary: "codex"
     # model: ""               # 留空使用 ~/.codex/config.toml 默认模型
     # effort: ""              # 可选 low | medium | high | xhigh
-    sandbox_mode: "read-only" # 管理员私聊默认只读，可显式选择 workspace-write 或 yolo
+    sandbox_mode: "read-only" # 仅管理员私聊（或群内显式接管），默认只读，可显式选择 workspace-write | danger-full-access | yolo
     # codex_home: ""          # 留空直接复用 ~/.codex；如需隔离专用 MCP 配置，可填 "~/.wecom-agent-dock/codex-home"
     extra_args: []
     env: {}
@@ -153,9 +169,10 @@ agents:
   claude:
     binary: "claude"
     use_model_settings: false # 受限会话按需读取 ~/.claude/settings.json 中的模型与认证项
+    admin_inject_read_only_mcp: false # 管理员私聊默认保留本机原生 MCP；设为 true 时额外注入 read_only_mcp
     # model: ""               # 留空使用本机 Claude Code 默认模型（如 opus / sonnet）
     # effort: ""              # 可选 low | medium | high | xhigh | max
-    permission_mode: "dontAsk" # 仅管理员私聊。群聊始终使用独立的工具策略
+    permission_mode: "dontAsk" # 仅管理员私聊（或群内显式接管），如需放开写操作可改为 auto 或 bypassPermissions；群聊默认独立受限
     extra_args: []
     env: {}
 

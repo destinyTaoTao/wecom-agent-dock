@@ -195,7 +195,8 @@ func checkPublicTemplate(path string) error {
 	var c config.Config
 	if yaml.Unmarshal(raw, &c) != nil || len(c.Bots) != 1 ||
 		c.GroupMode != "restricted" || c.DMPolicy != "admin_only" || c.Access.WeComCLI != "" ||
-		len(c.Admins)+len(c.AllowedDMUsers)+len(c.Access.RawRoles)+len(c.Access.Users)+len(c.Access.LookupKeywords)+len(c.Repos)+len(c.ReadOnlyMCP)+len(c.TrustedStateDirs)+len(c.Agents.Claude.Env)+len(c.Agents.Codex.Env)+len(c.Agents.OpenCode.Env) != 0 {
+		c.AdminGroupTakeover || c.Agents.Claude.AdminInjectReadOnlyMCP ||
+		len(c.Admins)+len(c.AllowedDMUsers)+len(c.Access.RawRoles)+len(c.Access.Users)+len(c.Access.LookupKeywords)+len(c.Repos)+len(c.ReadOnlyMCP)+len(c.TrustedStateDirs)+len(c.PrivilegedSkills)+len(c.DelegableSkills)+len(c.TrustedDropEnvVars)+len(c.Agents.Claude.Env)+len(c.Agents.Codex.Env)+len(c.Agents.OpenCode.Env) != 0 {
 		return fmt.Errorf("config.example.yaml must contain only public defaults")
 	}
 	b := c.Bots[0]

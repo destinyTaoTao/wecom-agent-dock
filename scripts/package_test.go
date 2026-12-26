@@ -83,6 +83,9 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 }
 
 func TestPackagingRejectsPrivateTemplate(t *testing.T) {
+	if err := checkPublicTemplate("../config.example.yaml"); err != nil {
+		t.Fatalf("default public template rejected: %v", err)
+	}
 	raw, err := os.ReadFile("../config.example.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -93,12 +96,21 @@ func TestPackagingRejectsPrivateTemplate(t *testing.T) {
 		{"admins: []", "admins: [owner]"},
 		{"raw_roles: []", "raw_roles: [qa]"},
 		{`group_mode: "restricted"`, `group_mode: "trusted"`},
+		{"admin_group_takeover: false", "admin_group_takeover: true"},
+		{"admin_inject_read_only_mcp: false", "admin_inject_read_only_mcp: true"},
+		{"privileged_skills: []", "privileged_skills: [ops-deploy]"},
+		{"delegable_skills: []", "delegable_skills: [ops-restart-*]"},
+		{"trusted_drop_env_vars: []", "trusted_drop_env_vars: [INTERNAL_ADMIN_SECRET]"},
 	} {
-		if err := os.WriteFile(f, []byte(strings.ReplaceAll(string(raw), change[0], change[1])), 0600); err != nil {
+		mutated := strings.ReplaceAll(string(raw), change[0], change[1])
+		if mutated == string(raw) {
+			t.Fatalf("template missing expected default %q", change[0])
+		}
+		if err := os.WriteFile(f, []byte(mutated), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if checkPublicTemplate(f) == nil {
-			t.Fatal("private template accepted")
+			t.Fatalf("private template accepted after replacing %q -> %q", change[0], change[1])
 		}
 	}
 }
