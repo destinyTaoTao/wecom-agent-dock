@@ -2,7 +2,10 @@ package bot
 
 import (
 	"context"
+	"crypto/subtle"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -245,15 +248,13 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return summary
 	}
 
-	room := b.room(msg.ChatID)
-	room.mu.Lock()
-	defer room.mu.Unlock()
-
 	// Reject state-changing commands coming from voice transcription or quotes (except /pin which reads quoted answer).
 	if isStateChangingCommand(cmd) && (msg.FromVoice || (msg.HasQuote && cmd.name != "/pin")) {
 		return "⚠️ 为避免误操作，管理指令请直接发送文字，不要使用语音或引用消息（`/pin` 除外）。"
 	}
 
+	// Commands that do not mutate per-room group config transactions must never
+	// queue behind room.mu (especially /stop, /help, /status, /pair).
 	switch cmd.name {
 	case "/pair":
 		if isGroup {
@@ -266,9 +267,6 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 
 	case "/stop":
 		return b.handleStopCommand(msg, cmd.arg, isAdmin)
-
-	case "/reset":
-		return b.handleResetCommand(msg, cmd.arg, isAdmin)
 
 	case "/status":
 		if isGroup && !isAdmin {
@@ -289,24 +287,47 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 				return "🔒 当前群未对你开放访问权限，请联系管理员。"
 			}
 		}
+		if strings.EqualFold(strings.TrimSpace(cmd.arg), "clear") {
+			room := b.room(msg.ChatID)
+			room.mu.Lock()
+			defer room.mu.Unlock()
+			return b.handleFAQCommand(msg, cmd.arg, isAdmin)
+		}
 		return b.handleFAQCommand(msg, cmd.arg, isAdmin)
+
+	case "/reset":
+		room := b.room(msg.ChatID)
+		room.mu.Lock()
+		defer room.mu.Unlock()
+		return b.handleResetCommand(msg, cmd.arg, isAdmin)
 	}
 
 	if isAdminOnlyCommand(cmd.name) && !isAdmin {
 		return "🔒 该指令仅管理员可用。"
 	}
 
+	// Read-only or Git-network commands manage room.mu only around short DB/state
+	// sections so long network Git operations never block room.mu.
 	switch cmd.name {
+	case "/stats":
+		return b.handleStatsCommand(cmd.arg)
 	case "/project":
 		return b.handleProject(ctx, msg, cmd.arg)
 	case "/init":
 		return b.handleInitCommand(ctx, msg, cmd.arg)
+	case "/sync":
+		return b.handleSyncCommand(ctx, msg)
+	}
+
+	room := b.room(msg.ChatID)
+	room.mu.Lock()
+	defer room.mu.Unlock()
+
+	switch cmd.name {
 	case "/on":
 		return b.handleToggleCommand(msg, true)
 	case "/off":
 		return b.handleToggleCommand(msg, false)
-	case "/sync":
-		return b.handleSyncCommand(ctx, msg)
 	case "/context":
 		return b.handleContextCommand(msg, cmd.arg)
 	case "/pin":
@@ -323,8 +344,6 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleAccessListCommand(msg, cmd.arg, true)
 	case "/deny":
 		return b.handleAccessListCommand(msg, cmd.arg, false)
-	case "/stats":
-		return b.handleStatsCommand(cmd.arg)
 	default:
 		return "未知指令，发送 `/help` 查看可用指令。"
 	}
@@ -371,30 +390,60 @@ func (b *Bot) handlePairCommand(userID, code string) string {
 	if code == "" {
 		return "用法：`/pair <6位配对码>`"
 	}
-	b.adminMu.Lock()
-	defer b.adminMu.Unlock()
-	if b.pairCode == "" {
-		return "当前未启用配对模式（已有管理员配置）。"
+	var rotatedCode string
+	reply := func() string {
+		b.adminMu.Lock()
+		defer b.adminMu.Unlock()
+		if b.pairCode == "" {
+			return "当前未启用配对模式（已有管理员配置）。"
+		}
+		now := b.now()
+		if !b.pairExpiresAt.IsZero() && now.After(b.pairExpiresAt) {
+			b.pairCode = ""
+			b.pairExpiresAt = time.Time{}
+			b.pairFailures = 0
+			slog.Warn("admin pairing code expired", "user", userID)
+			return "⏰ 配对码已过期（有效期 15 分钟），请重启机器人获取新配对码，或在 config.yaml 的 admins 中配置管理员。"
+		}
+		if subtle.ConstantTimeCompare([]byte(code), []byte(b.pairCode)) != 1 {
+			b.pairFailures++
+			if b.pairFailures >= pairCodeMaxFailures {
+				oldCode := b.pairCode
+				nextCode, err := generateRotatedPairCode(oldCode)
+				if err != nil {
+					b.pairCode = ""
+					b.pairExpiresAt = time.Time{}
+					b.pairFailures = 0
+					slog.Warn("admin pairing locked after repeated failures; rotation failed", "user", userID, "err", err)
+					return "❌ 配对码连续错误次数过多，配对已锁定，请重启机器人或在 config.yaml 的 admins 中配置管理员。"
+				}
+				b.pairCode = nextCode
+				b.pairFailures = 0
+				rotatedCode = nextCode
+				slog.Warn("admin pairing code rotated after repeated failures", "user", userID, "failures", pairCodeMaxFailures)
+				return "❌ 配对码连续错误次数过多，已自动轮换新配对码，请查看本机控制台输出后重试。"
+			}
+			remaining := pairCodeMaxFailures - b.pairFailures
+			return fmt.Sprintf("❌ 配对码错误，请核对本机控制台输出（还可尝试 %d 次）。", remaining)
+		}
+		b.pairedAdmins[userID] = true
+		if err := b.saveDynamicAdminsLocked(); err != nil {
+			delete(b.pairedAdmins, userID)
+			return "配对保存失败，请稍后重试。"
+		}
+		b.pairCode = ""
+		b.pairExpiresAt = time.Time{}
+		b.pairFailures = 0
+		return fmt.Sprintf("✅ 管理员绑定成功！你的 UserID `%s` 已加入管理员名单，现在可以在群内发送 `/init` 初始化项目群了。", userID)
+	}()
+	if rotatedCode != "" {
+		b.announceRotatedPairCode(rotatedCode)
 	}
-	if code != b.pairCode {
-		return "❌ 配对码错误，请核对本机控制台输出。"
-	}
-	b.pairedAdmins[userID] = true
-	if err := b.saveDynamicAdminsLocked(); err != nil {
-		delete(b.pairedAdmins, userID)
-		return "配对保存失败，请稍后重试。"
-	}
-	b.pairCode = ""
-	return fmt.Sprintf("✅ 管理员绑定成功！你的 UserID `%s` 已加入管理员名单，现在可以在群内发送 `/init` 初始化项目群了。", userID)
+	return reply
 }
 
 func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage, arg string) string {
 	arg = strings.TrimSpace(arg)
-
-	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
-	if err != nil {
-		return "初始化失败：" + err.Error()
-	}
 
 	// Parse first line tokens to detect `<repo> [branch] [envNote]`.
 	// Bare `/init` initializes with auto-discovery under project_root and opens the group immediately.
@@ -426,17 +475,24 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	}
 
 	if repoPath != "" && branch != "" {
-		wtCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		wtPath, sres, wtErr := b.bindProject(wtCtx, msg.ChatID, repoPath, branch)
-		cancel()
+		wtPath, sres, wtErr := b.bindProject(ctx, msg.ChatID, msg.UserID, repoPath, branch)
 		if wtErr != nil {
+			if ctx.Err() == nil && errors.Is(wtErr, context.Canceled) {
+				return "⏹️ 初始化分支同步已取消。"
+			}
 			return fmt.Sprintf("❌ 初始化分支 worktree 失败：%v", wtErr)
 		}
 		worktreePath = wtPath
-		g.LastSyncAt = time.Now().Unix()
 		syncNote = fmt.Sprintf("（已同步 `%s` %s）", sres.Commit, sres.Subject)
 	}
 
+	room := b.room(msg.ChatID)
+	room.mu.Lock()
+	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
+	if err != nil {
+		room.mu.Unlock()
+		return "初始化失败：" + err.Error()
+	}
 	g.Enabled = true
 	g.RepoAlias = repoAlias
 	g.RepoOriginPath = repoPath
@@ -444,6 +500,9 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	g.WorktreePath = worktreePath
 	g.RelatedDirs = nil
 	g.Projects = nil
+	if worktreePath != "" {
+		g.LastSyncAt = time.Now().Unix()
+	}
 	if detectedEnv := detectSingleEnvironment(b.config(), envNote); detectedEnv != "" {
 		g.DefaultEnv = detectedEnv
 	}
@@ -451,17 +510,22 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	ctxMD := b.ws.DefaultContextTemplate(repoAlias, branch, envNote)
 	hash, err := b.ws.WriteContext(msg.ChatID, ctxMD)
 	if err != nil {
+		room.mu.Unlock()
 		return "写入 CONTEXT.md 失败：" + err.Error()
 	}
 	g.ContextHash = hash
 	if err := b.replaceWorkspace(g); err != nil {
+		room.mu.Unlock()
 		return "保存群配置失败：" + err.Error()
 	}
-
 	effAgent := b.effectiveAgent(g, msg.BotName)
+	role := g.Role
+	defaultEnv := g.DefaultEnv
+	room.mu.Unlock()
+
 	var summary strings.Builder
 	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
-	summary.WriteString(fmt.Sprintf("- 引擎：`%s` | 视角：`%s`\n", effAgent, g.Role))
+	summary.WriteString(fmt.Sprintf("- 引擎：`%s` | 视角：`%s`\n", effAgent, role))
 	if worktreePath != "" {
 		summary.WriteString(fmt.Sprintf("- 绑定分支：`%s` @ `%s` %s\n", repoAlias, branch, syncNote))
 	} else if repoAlias != "" {
@@ -472,8 +536,8 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	if envNote != "" {
 		summary.WriteString(fmt.Sprintf("- 群背景：%s\n", strings.ReplaceAll(envNote, "\n", " / ")))
 	}
-	if g.DefaultEnv != "" {
-		summary.WriteString(fmt.Sprintf("- 默认环境：`%s`\n", strings.ToUpper(g.DefaultEnv)))
+	if defaultEnv != "" {
+		summary.WriteString(fmt.Sprintf("- 默认环境：`%s`\n", strings.ToUpper(defaultEnv)))
 	}
 	summary.WriteString("\n**群成员用法**：直接 `@我 + 问题`（支持图文、语音与引用）；换话题发 `@我 新问题 <问题>`，取消发 `@我 取消`。")
 	return summary.String()
@@ -504,11 +568,7 @@ func (b *Bot) handleToggleCommand(msg *wecom.IncomingMessage, enable bool) strin
 }
 
 func (b *Bot) handleSyncCommand(ctx context.Context, msg *wecom.IncomingMessage) string {
-	g, err := b.store.GetGroup(msg.ChatID)
-	if err != nil || g == nil || len(projects(g)) == 0 {
-		return "当前群未绑定分支。"
-	}
-	return b.syncProjects(ctx, g)
+	return b.syncProjects(ctx, msg)
 }
 
 func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) string {
@@ -841,8 +901,9 @@ func (b *Bot) handleResetCommand(msg *wecom.IncomingMessage, arg string, isAdmin
 
 func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin bool) string {
 	target := strings.TrimPrefix(strings.TrimSpace(arg), "@")
+	room := b.room(msg.ChatID)
 	if target == "" {
-		n := b.sched.CancelUser(msg.ChatID, msg.UserID)
+		n := b.sched.CancelUser(msg.ChatID, msg.UserID) + room.cancelSync(msg.UserID)
 		b.engine.EvictUser(msg.ChatID, msg.UserID)
 		if n == 0 {
 			return "你当前没有正在执行或排队的任务。"
@@ -853,11 +914,11 @@ func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin 
 		return "🔒 普通成员仅可停止自己的任务，请直接发送 `/stop`。"
 	}
 	if strings.EqualFold(target, "all") {
-		n := b.sched.CancelChat(msg.ChatID)
+		n := b.sched.CancelChat(msg.ChatID) + room.cancelSync("")
 		b.engine.EvictChat(msg.ChatID)
 		return fmt.Sprintf("⏹️ 已停止本群全部 %d 个在途/排队任务。", n)
 	}
-	n := b.sched.CancelUser(msg.ChatID, target)
+	n := b.sched.CancelUser(msg.ChatID, target) + room.cancelSync(target)
 	b.engine.EvictUser(msg.ChatID, target)
 	return fmt.Sprintf("⏹️ 已停止 `%s` 的 %d 个任务。", target, n)
 }
@@ -906,6 +967,13 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 			}
 			if cfg.Agents.Codex.Effort != "" {
 				model += " · " + cfg.Agents.Codex.Effort
+			}
+		case "opencode":
+			if cfg.Agents.OpenCode.Model != "" {
+				model = cfg.Agents.OpenCode.Model
+			}
+			if cfg.Agents.OpenCode.AgentName != "" {
+				model += " · " + cfg.Agents.OpenCode.AgentName
 			}
 		}
 	}

@@ -44,12 +44,16 @@ type Bot struct {
 	liveBots map[string]botRuntimeConfig // running connection name -> active policy
 	clients  []*wecom.Client
 
-	adminMu      sync.RWMutex
-	configAdmins map[string]bool
-	pairedAdmins map[string]bool
-	positions    positionCache
-	grants       grantState
-	pairCode     string
+	adminMu       sync.RWMutex
+	configAdmins  map[string]bool
+	pairedAdmins  map[string]bool
+	positions     positionCache
+	grants        grantState
+	pairCode      string
+	pairExpiresAt time.Time
+	pairFailures  int
+	pairNow       func() time.Time
+	pairNotify    func(newCode string)
 
 	batches  sync.Map // (bot, chat, user) -> waiting attachment
 	rooms    sync.Map // chat ID -> *roomState
@@ -159,9 +163,45 @@ func (b *Bot) ReloadConfig() (string, error) {
 		return "", err
 	}
 	var notes []string
-	if !strings.EqualFold(filepath.Clean(fresh.DataDir), filepath.Clean(cur.DataDir)) {
+	if !samePath(fresh.DataDir, cur.DataDir) {
 		fresh.DataDir = cur.DataDir
 		notes = append(notes, "data_dir 变更需重启生效")
+	}
+
+	var warmChanged []string
+	if fresh.Concurrency.MaxWarmSessions != cur.Concurrency.MaxWarmSessions {
+		warmChanged = append(warmChanged, "max_warm_sessions")
+		fresh.Concurrency.MaxWarmSessions = cur.Concurrency.MaxWarmSessions
+	}
+	if fresh.Concurrency.WarmIdleMinutes != cur.Concurrency.WarmIdleMinutes {
+		warmChanged = append(warmChanged, "warm_idle_minutes")
+		fresh.Concurrency.WarmIdleMinutes = cur.Concurrency.WarmIdleMinutes
+	}
+	if len(warmChanged) > 0 {
+		notes = append(notes, strings.Join(warmChanged, "/")+" 变更需重启生效")
+	}
+
+	if strings.TrimSpace(fresh.Observability.HealthAddr) != strings.TrimSpace(cur.Observability.HealthAddr) {
+		fresh.Observability.HealthAddr = cur.Observability.HealthAddr
+		notes = append(notes, "observability.health_addr 变更需重启生效")
+	}
+
+	var logChanged []string
+	if !strings.EqualFold(strings.TrimSpace(fresh.Logging.Level), strings.TrimSpace(cur.Logging.Level)) {
+		logChanged = append(logChanged, "logging.level")
+	}
+	if !samePath(effectiveLogFile(fresh), effectiveLogFile(cur)) {
+		logChanged = append(logChanged, "logging.file")
+	}
+	if fresh.Logging.MaxSizeMB != cur.Logging.MaxSizeMB {
+		logChanged = append(logChanged, "logging.max_size_mb")
+	}
+	if fresh.Logging.MaxBackups != cur.Logging.MaxBackups {
+		logChanged = append(logChanged, "logging.max_backups")
+	}
+	if len(logChanged) > 0 {
+		fresh.Logging = cur.Logging
+		notes = append(notes, strings.Join(logChanged, "/")+" 变更需重启生效")
 	}
 
 	freshByName := make(map[string]config.BotConfig, len(fresh.Bots))
@@ -236,6 +276,8 @@ func (b *Bot) ReloadConfig() (string, error) {
 	b.pairedAdmins = nextPairedAdmins
 	if len(b.configAdmins)+len(b.pairedAdmins) > 0 {
 		b.pairCode = ""
+		b.pairExpiresAt = time.Time{}
+		b.pairFailures = 0
 	}
 	b.adminMu.Unlock()
 
@@ -248,6 +290,17 @@ func (b *Bot) ReloadConfig() (string, error) {
 
 	if b.engine != nil {
 		b.engine.UpdateConfig(fresh.Agents)
+	}
+	if b.sched != nil {
+		b.sched.UpdateOptions(scheduler.Options{
+			MaxGlobal:       fresh.Concurrency.MaxGlobal,
+			MaxPerGroup:     fresh.Concurrency.MaxPerGroup,
+			MaxQueuePerUser: fresh.Concurrency.MaxQueuePerUser,
+			RateLimitPerMin: fresh.Concurrency.RateLimitPerMin,
+		})
+	}
+	if b.ws != nil {
+		b.ws.SetAdminDisplayName(fresh.AdminDisplayName)
 	}
 
 	claudeSpec := fresh.Agents.Claude.Model
@@ -264,13 +317,20 @@ func (b *Bot) ReloadConfig() (string, error) {
 	if fresh.Agents.Codex.Effort != "" {
 		codexSpec += " / " + fresh.Agents.Codex.Effort
 	}
+	opencodeSpec := fresh.Agents.OpenCode.Model
+	if opencodeSpec == "" {
+		opencodeSpec = "默认"
+	}
+	if fresh.Agents.OpenCode.AgentName != "" {
+		opencodeSpec += " / " + fresh.Agents.OpenCode.AgentName
+	}
 	summary := fmt.Sprintf(
 		"✅ **配置热重载完成**（已清理空闲热会话，下轮提问立即生效）\n"+
 			"- 默认引擎：`%s` | 群模式：`%s`\n"+
-			"- Claude：`%s` | Codex：`%s`\n"+
+			"- Claude：`%s` | Codex：`%s` | OpenCode：`%s`\n"+
 			"- 仓库别名：%d 个 | 只读 MCP：%d 个 | 技能：%d 个",
 		fresh.DefaultAgent, fresh.GroupMode,
-		claudeSpec, codexSpec,
+		claudeSpec, codexSpec, opencodeSpec,
 		len(fresh.Repos), len(fresh.ReadOnlyMCP), len(fresh.ReadOnlySkills),
 	)
 	if len(notes) > 0 {
@@ -335,6 +395,8 @@ func New(cfg *config.Config, st *store.Store, wsMgr *workspace.Manager, eng *age
 		if err != nil {
 			return nil, err
 		}
+		b.pairExpiresAt = b.now().Add(pairCodeTTL)
+		b.pairFailures = 0
 	}
 	for _, bc := range cfg.Bots {
 		b.liveBots[bc.Name] = botRuntimeConfig{
@@ -895,13 +957,32 @@ func (p *pendingMedia) offer(text string) bool {
 	return true
 }
 func (p *pendingMedia) take(ctx context.Context) string {
-	select {
-	case <-p.ready:
-	case <-ctx.Done():
-	case <-time.After(time.Until(p.until)):
+	if d := time.Until(p.until); d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-p.ready:
+		case <-ctx.Done():
+		case <-timer.C:
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
 	return p.text
+}
+
+func effectiveLogFile(cfg *config.Config) string {
+	if strings.TrimSpace(cfg.Logging.File) != "" {
+		return filepath.Clean(cfg.Logging.File)
+	}
+	return filepath.Clean(filepath.Join(cfg.DataDir, "bot.log"))
+}
+
+func samePath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }

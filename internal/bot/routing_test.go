@@ -290,6 +290,7 @@ func TestReloadRevokesConfigAdminPreservesPairedAdminAndCancelsQueuedDM(t *testi
 			"dm_policy: \"admin_only\"\n" +
 			"group_mode: \"trusted\"\n" +
 			"default_agent: \"claude\"\n" +
+			"concurrency:\n  max_global: 1\n  max_per_group: 1\n" +
 			"admins: " + adminsYAML + "\n" +
 			"bots:\n  - name: \"main\"\n    bot_id: \"b1\"\n    bot_secret: \"s1\"\n    default_agent: \"claude\"\n"
 		if err := os.WriteFile(cfgFile, []byte(body), 0600); err != nil {

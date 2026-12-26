@@ -286,3 +286,139 @@ func TestQueueTimeoutConcurrentWithCancelAndClose(t *testing.T) {
 		t.Fatalf("scheduler counts non-zero after concurrent timeout/cancel/close: %+v", snap)
 	}
 }
+
+func TestSubmitRejectedDoesNotConsumeRateQuota(t *testing.T) {
+	// Case 1: ErrUserQueueFull must not consume per-minute rate limit tokens.
+	sched := New(Options{MaxGlobal: 1, MaxPerGroup: 1, MaxQueuePerUser: 1, RateLimitPerMin: 2})
+	defer sched.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- sched.Submit(context.Background(), "c1", "u1", false, nil, func(ctx context.Context) {
+			close(started)
+			<-release
+		})
+	}()
+	<-started
+
+	// Queue is now full for u1 (inFlight == 1 == MaxQueuePerUser).
+	// Repeated rejected submissions must all return ErrUserQueueFull and never burn rate quota.
+	for i := 0; i < 5; i++ {
+		err := sched.Submit(context.Background(), "c1", "u1", false, nil, func(ctx context.Context) {})
+		if !errors.Is(err, ErrUserQueueFull) {
+			close(release)
+			t.Fatalf("attempt %d: expected ErrUserQueueFull, got %v", i+1, err)
+		}
+	}
+
+	close(release)
+	if err := <-done1; err != nil {
+		t.Fatalf("task1 failed: %v", err)
+	}
+
+	// Second real submission must still succeed using the 2nd rate token.
+	ran := false
+	if err := sched.Submit(context.Background(), "c1", "u1", false, nil, func(ctx context.Context) {
+		ran = true
+	}); err != nil || !ran {
+		t.Fatalf("expected 2nd submission to succeed with remaining rate quota, err=%v ran=%v", err, ran)
+	}
+
+	// Third submission within the same minute must now hit ErrRateLimited.
+	if err := sched.Submit(context.Background(), "c1", "u1", false, nil, func(ctx context.Context) {}); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited on 3rd submission, got %v", err)
+	}
+
+	// Case 2: ErrStopped must not consume rate quota either.
+	closedSched := New(Options{MaxGlobal: 1, MaxPerGroup: 1, MaxQueuePerUser: 2, RateLimitPerMin: 1})
+	closedSched.Close()
+	for i := 0; i < 3; i++ {
+		if err := closedSched.Submit(context.Background(), "c2", "u2", false, nil, func(ctx context.Context) {}); !errors.Is(err, ErrStopped) {
+			t.Fatalf("closed submit %d: expected ErrStopped, got %v", i+1, err)
+		}
+	}
+	if !closedSched.AllowRate("c2", "u2", false) {
+		t.Fatal("stopped scheduler consumed rate quota on rejected submissions")
+	}
+}
+
+func TestUpdateOptionsRuntimeBoundsAndDispatch(t *testing.T) {
+	sched := New(Options{MaxGlobal: 1, MaxPerGroup: 1, MaxQueuePerUser: 1, RateLimitPerMin: 1})
+	defer sched.Close()
+
+	started1 := make(chan struct{})
+	release1 := make(chan struct{})
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- sched.Submit(context.Background(), "c1", "u1", false, nil, func(ctx context.Context) {
+			close(started1)
+			<-release1
+		})
+	}()
+	<-started1
+
+	// u2 queues behind u1 because MaxGlobal=1.
+	started2 := make(chan struct{})
+	release2 := make(chan struct{})
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- sched.Submit(context.Background(), "c1", "u2", false, nil, func(ctx context.Context) {
+			close(started2)
+			<-release2
+		})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for sched.Stats("c1").QueuedGlobal < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sched.Stats("c1").QueuedGlobal != 1 {
+		close(release1)
+		close(release2)
+		t.Fatalf("expected u2 queued, got %+v", sched.Stats("c1"))
+	}
+
+	// Hot-update options to raise concurrency, queue depth, and rate limit.
+	sched.UpdateOptions(Options{MaxGlobal: 2, MaxPerGroup: 2, MaxQueuePerUser: 3, RateLimitPerMin: 5})
+
+	// u2 must be dispatched immediately while u1 is still running!
+	select {
+	case <-started2:
+	case <-time.After(time.Second):
+		close(release1)
+		close(release2)
+		t.Fatal("UpdateOptions did not dispatch queued task after capacity increase")
+	}
+
+	// u1 can now enqueue a 2nd task because MaxQueuePerUser increased from 1 to 3 and RateLimitPerMin to 5.
+	done3 := make(chan error, 1)
+	go func() {
+		done3 <- sched.Submit(context.Background(), "c1", "u1", false, nil, func(ctx context.Context) {})
+	}()
+	deadline = time.Now().Add(time.Second)
+	for sched.Stats("c1").QueuedGlobal < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sched.Stats("c1").QueuedGlobal != 1 {
+		close(release1)
+		close(release2)
+		t.Fatalf("expected u1 follow-up queued under updated limits, got %+v", sched.Stats("c1"))
+	}
+
+	close(release1)
+	close(release2)
+	for i, ch := range []chan error{done1, done2, done3} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("task %d failed: %v", i+1, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("task %d timed out", i+1)
+		}
+	}
+	if snap := sched.Stats("c1"); snap.ActiveGlobal != 0 || snap.QueuedGlobal != 0 {
+		t.Fatalf("scheduler counts leaked after UpdateOptions: %+v", snap)
+	}
+}

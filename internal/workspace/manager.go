@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +43,8 @@ type StagedMedia struct {
 }
 
 func NewManager(dataDir, adminDisplayName string) *Manager {
-	if strings.TrimSpace(adminDisplayName) == "" {
+	adminDisplayName = strings.TrimSpace(adminDisplayName)
+	if adminDisplayName == "" {
 		adminDisplayName = "开发负责人"
 	}
 	return &Manager{
@@ -48,6 +52,25 @@ func NewManager(dataDir, adminDisplayName string) *Manager {
 		adminDisplayName: adminDisplayName,
 		syncLocks:        make(map[string]*sync.Mutex),
 	}
+}
+
+// SetAdminDisplayName updates the escalation display name used in new CONTEXT.md templates.
+func (m *Manager) SetAdminDisplayName(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "开发负责人"
+	}
+	m.mu.Lock()
+	m.adminDisplayName = name
+	m.mu.Unlock()
+}
+
+// AdminDisplayName returns the current escalation display name.
+func (m *Manager) AdminDisplayName() string {
+	m.mu.Lock()
+	name := m.adminDisplayName
+	m.mu.Unlock()
+	return name
 }
 
 func (m *Manager) lockForChat(chatID string) *sync.Mutex {
@@ -135,7 +158,7 @@ func (m *Manager) DefaultContextTemplate(project, branch, envNote string) string
 	b.WriteString("# 排查规则\n")
 	b.WriteString("1. 优先参考本文件、`FAQ.md`、`docs/`，结合接口定义和只读日志/数据库/配置工具按类或接口精准定位，避免无目的全仓扫描。\n")
 	b.WriteString("2. 区分已验证的事实、代码逻辑与未验证项；给出关键文件:行号、表名、配置键或 TraceId 作为证据。\n")
-	b.WriteString(fmt.Sprintf("3. 若排查确认属于【后端真实 Bug 需改代码】、【需求逻辑歧义】或【缺少环境权限】，不要猜测，按以下格式输出升级单并提醒 @%s 介入：\n", m.adminDisplayName))
+	b.WriteString(fmt.Sprintf("3. 若排查确认属于【后端真实 Bug 需改代码】、【需求逻辑歧义】或【缺少环境权限】，不要猜测，按以下格式输出升级单并提醒 @%s 介入：\n", m.AdminDisplayName()))
 	b.WriteString("   - 现象与触发条件：\n")
 	b.WriteString("   - 已查证位置（文件:行号 / TraceId）：\n")
 	b.WriteString("   - 根因判断：\n")
@@ -355,6 +378,9 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 		if name == "origin" {
 			target := "refs/remotes/origin/" + branch
 			if _, err = runGit(ctx, repo, "fetch", "--no-tags", "origin", "+"+ref+":"+target); err != nil {
+				if ctx.Err() != nil {
+					return empty, fmt.Errorf("远端分支拉取失败: %w", ctx.Err())
+				}
 				return empty, errors.New("远端分支拉取失败，未将缓存标为最新")
 			}
 			ref = target
@@ -407,6 +433,21 @@ func currentCommitInfo(ctx context.Context, gitDir, ref string) SyncResult {
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	cmd.WaitDelay = 300 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		cmd.Cancel = func() error {
+			if cmd.Process == nil {
+				return nil
+			}
+			// Terminate the whole git child tree (e.g. git-remote-https.exe)
+			// so cancelled fetches never leave orphaned helpers holding repo handles.
+			tk := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+			if err := tk.Run(); err != nil {
+				return cmd.Process.Kill()
+			}
+			return nil
+		}
+	}
 	// Never hang waiting for interactive credential prompts.
 	cmd.Env = append(config.FilterBotEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr bytes.Buffer
@@ -508,33 +549,40 @@ func (m *Manager) SaveDocs(chatID, customName string, images, files []wecom.Medi
 	return saved, nil
 }
 
-// Publish the completed file without replacing a concurrent upload.
+// archiveDoc atomically reserves a non-existing target file via O_CREATE|O_EXCL
+// without relying on hard links (compatible with exFAT/FAT32/network shares),
+// and cleans up the placeholder file if writing or closing fails.
 func archiveDoc(dir, name string, data []byte) (string, error) {
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return "", err
-	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	stamp := time.Now().Format("0102_150405")
-	for i := 0; ; i++ {
+	const maxAttempts = 10000
+	for i := 0; i < maxAttempts; i++ {
 		candidate := name
 		if i > 0 {
 			candidate = fmt.Sprintf("%s_%s_%d%s", stem, stamp, i, ext)
 		}
-		err = os.Link(tmp.Name(), filepath.Join(dir, candidate))
-		if !errors.Is(err, os.ErrExist) {
-			return candidate, err
+		target := filepath.Join(dir, candidate)
+		f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
 		}
+		if err != nil {
+			return "", err
+		}
+		_, writeErr := f.Write(data)
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = os.Remove(target)
+			return "", writeErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(target)
+			return "", closeErr
+		}
+		return candidate, nil
 	}
+	return "", fmt.Errorf("归档文件名冲突过多: %s", name)
 }
 
 // ListDocs returns archived files in groups/<chat>/docs/ sorted by newest first.
@@ -569,8 +617,9 @@ func (m *Manager) ListDocs(chatID string) ([]DocInfo, error) {
 
 // DeleteDoc removes a single archived document from groups/<chat>/docs/.
 func (m *Manager) DeleteDoc(chatID, name string) error {
-	base := sanitizeBase(name, "")
-	if base == "" || strings.ContainsAny(name, `/\`) {
+	trimmed := strings.TrimSpace(name)
+	base := sanitizeBase(trimmed, "")
+	if base == "" || base != trimmed || strings.ContainsAny(trimmed, `/\`) {
 		return errors.New("无效的文件名")
 	}
 	target := filepath.Join(m.DocsDir(chatID), base)
@@ -623,6 +672,12 @@ func (m *Manager) CleanupOldTmp(maxAge time.Duration) (int, error) {
 // CleanupPrivateHomes deletes isolated per-session private home directories
 // (<data_dir>/private/<kind>/<hash>) that have not been touched for maxAge.
 func (m *Manager) CleanupPrivateHomes(maxAge time.Duration) (int, error) {
+	return m.CleanupPrivateHomesWithFilter(maxAge, nil)
+}
+
+// CleanupPrivateHomesWithFilter deletes expired private home directories while
+// allowing callers to skip protected/active paths via shouldSkip.
+func (m *Manager) CleanupPrivateHomesWithFilter(maxAge time.Duration, shouldSkip func(homePath string) bool) (int, error) {
 	if maxAge <= 0 {
 		return 0, nil
 	}
@@ -637,7 +692,7 @@ func (m *Manager) CleanupPrivateHomes(maxAge time.Duration) (int, error) {
 	cutoff := time.Now().Add(-maxAge)
 	removed := 0
 	for _, kind := range kinds {
-		if !kind.IsDir() {
+		if !kind.IsDir() || kind.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		kindDir := filepath.Join(privateRoot, kind.Name())
@@ -646,10 +701,13 @@ func (m *Manager) CleanupPrivateHomes(maxAge time.Duration) (int, error) {
 			continue
 		}
 		for _, home := range homes {
-			if !home.IsDir() {
+			if !home.IsDir() || home.Type()&os.ModeSymlink != 0 {
 				continue
 			}
 			homePath := filepath.Join(kindDir, home.Name())
+			if shouldSkip != nil && shouldSkip(homePath) {
+				continue
+			}
 			latest := latestModTime(homePath)
 			if !latest.IsZero() && latest.Before(cutoff) {
 				if err := os.RemoveAll(homePath); err == nil {
@@ -662,28 +720,99 @@ func (m *Manager) CleanupPrivateHomes(maxAge time.Duration) (int, error) {
 }
 
 func latestModTime(dir string) time.Time {
+	return latestModTimeBounded(dir, 5, 4096)
+}
+
+func latestModTimeBounded(dir string, maxDepth, maxEntries int) time.Time {
 	var latest time.Time
-	if info, err := os.Stat(dir); err == nil {
+	if info, err := os.Lstat(dir); err == nil {
 		latest = info.ModTime()
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return latest
-	}
-	for _, e := range entries {
-		if info, err := e.Info(); err == nil && info.ModTime().After(latest) {
-			latest = info.ModTime()
+	visited := 0
+	truncated := false
+	var walk func(cur string, depth int)
+	walk = func(cur string, depth int) {
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			return
 		}
+		for _, e := range entries {
+			visited++
+			if maxEntries > 0 && visited > maxEntries {
+				truncated = true
+				return
+			}
+			if e.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			if info, err := e.Info(); err == nil && info.ModTime().After(latest) {
+				latest = info.ModTime()
+			}
+			if e.IsDir() && depth < maxDepth {
+				walk(filepath.Join(cur, e.Name()), depth+1)
+				if truncated {
+					return
+				}
+			}
+		}
+	}
+	walk(dir, 1)
+	if truncated {
+		return time.Now()
 	}
 	return latest
 }
 
+func isWindowsReservedName(stem string) bool {
+	switch strings.ToUpper(strings.TrimSpace(stem)) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
 func sanitizeBase(name, fallback string) string {
-	base := filepath.Base(strings.TrimSpace(strings.ReplaceAll(name, `\`, "/")))
+	cleaned := strings.TrimSpace(strings.ReplaceAll(name, `\`, "/"))
+	if cleaned == "" {
+		return fallback
+	}
+	base := path.Base(cleaned)
 	if base == "" || base == "." || base == ".." || base == "/" {
 		return fallback
 	}
-	return base
+	var b strings.Builder
+	b.Grow(len(base))
+	hasSafeChar := false
+	for _, r := range base {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		switch r {
+		case '<', '>', ':', '"', '/', '\\', '|', '?', '*':
+			b.WriteByte('_')
+		default:
+			b.WriteRune(r)
+			if r != '.' && r != ' ' {
+				hasSafeChar = true
+			}
+		}
+	}
+	s := strings.TrimLeft(b.String(), " ")
+	s = strings.TrimRight(s, ". ")
+	if !hasSafeChar || s == "" || s == "." || s == ".." || strings.Trim(s, "._ ") == "" {
+		return fallback
+	}
+	stem := s
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	if isWindowsReservedName(strings.TrimRight(stem, " ")) {
+		s = "_" + s
+	}
+	return s
 }
 
 func atomicWriteFile(path string, data []byte) error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -120,5 +121,198 @@ func TestConcurrentDocNames(t *testing.T) {
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 24 {
 		t.Fatalf("expected 24 documents, got %d (%v)", len(files), err)
+	}
+}
+
+func TestSanitizeBaseWindowsHardening(t *testing.T) {
+	cases := []struct {
+		name     string
+		fallback string
+		want     string
+	}{
+		{"spec.md", "fb.bin", "spec.md"},
+		{"需求文档_v2.pdf", "fb.bin", "需求文档_v2.pdf"},
+		{"../../etc/passwd", "fb.bin", "passwd"},
+		{`C:\Users\demo\report.pdf`, "fb.bin", "report.pdf"},
+		{"report.md:Zone.Identifier", "fb.bin", "report.md_Zone.Identifier"},
+		{"evil.txt:$DATA", "fb.bin", "evil.txt_$DATA"},
+		{"C:secret.txt", "fb.bin", "C_secret.txt"},
+		{`a<b>c:d"e|f?g*h.txt`, "fb.bin", "a_b_c_d_e_f_g_h.txt"},
+		{"bad\x00\x07\x1fname\x7f.txt", "fb.bin", "badname.txt"},
+		{"trailing.txt...", "fb.bin", "trailing.txt"},
+		{"trailing.txt   ", "fb.bin", "trailing.txt"},
+		{"trailing. . .", "fb.bin", "trailing"},
+		{"...", "fb.bin", "fb.bin"},
+		{"   ", "fb.bin", "fb.bin"},
+		{"???", "fb.bin", "fb.bin"},
+		{"\x00\x01\x02", "fb.bin", "fb.bin"},
+		{"CON", "fb.bin", "_CON"},
+		{"prn", "fb.bin", "_prn"},
+		{"Aux.txt", "fb.bin", "_Aux.txt"},
+		{"NUL.tar.gz", "fb.bin", "_NUL.tar.gz"},
+		{"COM1", "fb.bin", "_COM1"},
+		{"com9.log", "fb.bin", "_com9.log"},
+		{"LPT1 .pdf", "fb.bin", "_LPT1 .pdf"},
+		{"lpt9.md", "fb.bin", "_lpt9.md"},
+		{"C\x00ON.txt", "fb.bin", "_CON.txt"},
+		{"CON.", "fb.bin", "_CON"},
+		{"console.log", "fb.bin", "console.log"},
+		{"COM10.log", "fb.bin", "COM10.log"},
+	}
+	for _, tc := range cases {
+		got := sanitizeBase(tc.name, tc.fallback)
+		if got != tc.want {
+			t.Errorf("sanitizeBase(%q, %q) = %q, want %q", tc.name, tc.fallback, got, tc.want)
+		}
+		if strings.ContainsAny(got, `<>:"/\|?*`) {
+			t.Errorf("sanitizeBase(%q) kept illegal char: %q", tc.name, got)
+		}
+		if strings.HasSuffix(got, ".") || strings.HasSuffix(got, " ") {
+			t.Errorf("sanitizeBase(%q) kept trailing dot/space: %q", tc.name, got)
+		}
+	}
+
+	// End-to-end SaveDocs + DeleteDoc safety on Windows NTFS (ADS & reserved device names).
+	tmp := t.TempDir()
+	m := NewManager(tmp, "x")
+	saved, err := m.SaveDocs("chat-win", "", nil, []wecom.MediaAttachment{
+		{Kind: "file", FileName: "CON.txt", Data: []byte("reserved")},
+		{Kind: "file", FileName: "notes.md:hidden", Data: []byte("ads")},
+	})
+	if err != nil {
+		t.Fatalf("SaveDocs failed for hardened filenames: %v", err)
+	}
+	if len(saved) != 2 || saved[0] != "_CON.txt" || saved[1] != "notes.md_hidden" {
+		t.Fatalf("unexpected saved names: %v", saved)
+	}
+	if err := m.DeleteDoc("chat-win", "notes.md:hidden"); err == nil {
+		t.Fatal("DeleteDoc should reject unsanitized ADS filename")
+	}
+	if err := m.DeleteDoc("chat-win", "CON.txt"); err == nil {
+		t.Fatal("DeleteDoc should reject reserved device filename")
+	}
+	if err := m.DeleteDoc("chat-win", "_CON.txt"); err != nil {
+		t.Fatalf("DeleteDoc should allow deleting sanitized _CON.txt: %v", err)
+	}
+}
+
+func TestArchiveDocExclNoOverwriteAndErrorHandling(t *testing.T) {
+	dir := t.TempDir()
+	n1, err := archiveDoc(dir, "report.md", []byte("v1"))
+	if err != nil || n1 != "report.md" {
+		t.Fatalf("first archiveDoc failed: name=%q err=%v", n1, err)
+	}
+	n2, err := archiveDoc(dir, "report.md", []byte("v2"))
+	if err != nil || n2 == "report.md" {
+		t.Fatalf("second archiveDoc should allocate distinct name, got name=%q err=%v", n2, err)
+	}
+	b1, _ := os.ReadFile(filepath.Join(dir, n1))
+	b2, _ := os.ReadFile(filepath.Join(dir, n2))
+	if string(b1) != "v1" || string(b2) != "v2" {
+		t.Fatalf("archiveDoc overwrote existing content: b1=%q b2=%q", string(b1), string(b2))
+	}
+
+	// Non-existent target dir must return error cleanly.
+	if _, err := archiveDoc(filepath.Join(dir, "missing"), "x.md", []byte("data")); err == nil {
+		t.Fatal("expected error when archiving into missing directory")
+	}
+}
+
+func TestCleanupPrivateHomesDeepSubdirAndSkipFilter(t *testing.T) {
+	tmp := t.TempDir()
+	m := NewManager(tmp, "x")
+	past := time.Now().Add(-48 * time.Hour)
+
+	// 1. Fully expired deep home -> should be removed.
+	oldHome := filepath.Join(tmp, "private", "claude", "expired-deep")
+	oldNested := filepath.Join(oldHome, ".claude", "projects", "projA")
+	if err := os.MkdirAll(oldNested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldFile := filepath.Join(oldNested, "old.jsonl")
+	if err := os.WriteFile(oldFile, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{oldFile, oldNested, filepath.Join(oldHome, ".claude", "projects"), filepath.Join(oldHome, ".claude"), oldHome} {
+		_ = os.Chtimes(p, past, past)
+	}
+
+	// 2. Active deep home whose parent directories have stale mtime (NTFS behavior),
+	//    with only a 4-level deep file recently touched -> MUST be preserved!
+	activeHome := filepath.Join(tmp, "private", "claude", "active-deep")
+	activeNested := filepath.Join(activeHome, ".claude", "projects", "projB")
+	if err := os.MkdirAll(activeNested, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	activeFile := filepath.Join(activeNested, "session.jsonl")
+	if err := os.WriteFile(activeFile, []byte("active"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate all ancestor dirs while keeping activeFile fresh.
+	for _, p := range []string{activeNested, filepath.Join(activeHome, ".claude", "projects"), filepath.Join(activeHome, ".claude"), activeHome} {
+		_ = os.Chtimes(p, past, past)
+	}
+
+	// 3. Expired home protected by explicit skip filter -> MUST be preserved!
+	skipHome := filepath.Join(tmp, "private", "codex", "protected-home")
+	if err := os.MkdirAll(skipHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(skipHome, past, past)
+
+	removed, err := m.CleanupPrivateHomesWithFilter(24*time.Hour, func(homePath string) bool {
+		return homePath == skipHome
+	})
+	if err != nil {
+		t.Fatalf("CleanupPrivateHomesWithFilter failed: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected exactly 1 removed home, got %d", removed)
+	}
+	if _, err := os.Stat(oldHome); !os.IsNotExist(err) {
+		t.Fatal("expired deep home was not removed")
+	}
+	if _, err := os.Stat(activeHome); err != nil {
+		t.Fatalf("active deep home was wrongly deleted: %v", err)
+	}
+	if _, err := os.Stat(skipHome); err != nil {
+		t.Fatalf("skip-protected home was wrongly deleted: %v", err)
+	}
+}
+
+func TestSetAdminDisplayNameThreadSafe(t *testing.T) {
+	m := NewManager(t.TempDir(), "初始负责人")
+	if got := m.AdminDisplayName(); got != "初始负责人" {
+		t.Fatalf("unexpected initial display name: %q", got)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(2)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				m.SetAdminDisplayName("负责人A")
+			} else {
+				m.SetAdminDisplayName("")
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			tmpl := m.DefaultContextTemplate("proj", "main", "")
+			if !strings.Contains(tmpl, "@") {
+				t.Errorf("template missing escalation mention: %q", tmpl)
+			}
+		}()
+	}
+	wg.Wait()
+
+	m.SetAdminDisplayName("   ")
+	if got := m.AdminDisplayName(); got != "开发负责人" {
+		t.Fatalf("empty SetAdminDisplayName should fallback to default, got %q", got)
+	}
+	m.SetAdminDisplayName("研发值班")
+	if tmpl := m.DefaultContextTemplate("proj", "main", ""); !strings.Contains(tmpl, "@研发值班") {
+		t.Fatalf("DefaultContextTemplate missing updated admin name: %q", tmpl)
 	}
 }

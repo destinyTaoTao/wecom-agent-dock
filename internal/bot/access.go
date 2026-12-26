@@ -13,10 +13,43 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
 
+const (
+	pairCodeTTL         = 15 * time.Minute
+	pairCodeMaxFailures = 5
+)
+
+func (b *Bot) now() time.Time {
+	if b.pairNow != nil {
+		return b.pairNow()
+	}
+	return time.Now()
+}
+
 func (b *Bot) PairCode() string {
 	b.adminMu.RLock()
 	defer b.adminMu.RUnlock()
+	if b.pairCode == "" {
+		return ""
+	}
+	if !b.pairExpiresAt.IsZero() && b.now().After(b.pairExpiresAt) {
+		return ""
+	}
 	return b.pairCode
+}
+
+func (b *Bot) announceRotatedPairCode(code string) {
+	b.adminMu.RLock()
+	notify := b.pairNotify
+	b.adminMu.RUnlock()
+	if notify != nil {
+		notify(code)
+		return
+	}
+	fmt.Printf("\n============================================================\n")
+	fmt.Printf("配对码连续失败次数过多，已自动轮换新配对码！请在企业微信【私聊】机器人发送：\n")
+	fmt.Printf("    /pair %s\n", code)
+	fmt.Printf("（或在 config.yaml 的 admins 中填写你的企微 userid 后重启）\n")
+	fmt.Printf("============================================================\n\n")
 }
 
 func (b *Bot) IsAdmin(userID string) bool {
@@ -266,4 +299,17 @@ func generatePairCode() (string, error) {
 		return "", fmt.Errorf("generate pairing code: %w", err)
 	}
 	return fmt.Sprintf("%06d", n.Int64()+100000), nil
+}
+
+func generateRotatedPairCode(previous string) (string, error) {
+	for i := 0; i < 8; i++ {
+		code, err := generatePairCode()
+		if err != nil {
+			return "", err
+		}
+		if code != previous {
+			return code, nil
+		}
+	}
+	return generatePairCode()
 }

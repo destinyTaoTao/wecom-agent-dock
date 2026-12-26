@@ -67,7 +67,7 @@ type Scheduler struct {
 	wg          sync.WaitGroup
 }
 
-func New(opts Options) *Scheduler {
+func normalizeOptions(opts Options) Options {
 	if opts.MaxGlobal <= 0 {
 		opts.MaxGlobal = 4
 	}
@@ -80,6 +80,11 @@ func New(opts Options) *Scheduler {
 	if opts.RateLimitPerMin <= 0 {
 		opts.RateLimitPerMin = 6
 	}
+	return opts
+}
+
+func New(opts Options) *Scheduler {
+	opts = normalizeOptions(opts)
 	return &Scheduler{
 		opts:       opts,
 		activeChat: make(map[string]int),
@@ -89,8 +94,27 @@ func New(opts Options) *Scheduler {
 	}
 }
 
+// UpdateOptions updates concurrency and rate-limit bounds at runtime.
+// Waiting ready tasks are dispatched immediately if capacity increased.
+func (s *Scheduler) UpdateOptions(opts Options) {
+	opts = normalizeOptions(opts)
+	s.mu.Lock()
+	s.opts = opts
+	s.dispatchLocked()
+	s.mu.Unlock()
+}
+
 // AllowRate checks sliding-window per-minute rate limit for non-admin users.
 func (s *Scheduler) AllowRate(chatID, userID string, isAdmin bool) bool {
+	if isAdmin {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowRateLocked(chatID, userID, isAdmin)
+}
+
+func (s *Scheduler) allowRateLocked(chatID, userID string, isAdmin bool) bool {
 	if isAdmin {
 		return true
 	}
@@ -98,8 +122,6 @@ func (s *Scheduler) AllowRate(chatID, userID string, isAdmin bool) bool {
 	now := time.Now()
 	cutoff := now.Add(-time.Minute)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	// Opportunistically prune stale empty keys so rateHits stays bounded over months.
 	if len(s.rateHits) > 256 {
 		for k, ts := range s.rateHits {
@@ -136,11 +158,27 @@ func (s *Scheduler) SubmitWithQueueTimeout(parent context.Context, chatID, userI
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	if !s.AllowRate(chatID, userID, isAdmin) {
+
+	userKey := chatID + ":" + userID
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return ErrStopped
+	}
+	inFlight := len(s.userQueues[userKey])
+	if s.activeUser[userKey] != nil {
+		inFlight++
+	}
+	if !isAdmin && inFlight >= s.opts.MaxQueuePerUser {
+		s.mu.Unlock()
+		return ErrUserQueueFull
+	}
+	if !s.allowRateLocked(chatID, userID, isAdmin) {
+		s.mu.Unlock()
 		return ErrRateLimited
 	}
 
-	userKey := chatID + ":" + userID
 	runCtx, cancel := context.WithCancel(parent)
 	task := &queuedTask{
 		chatID:   chatID,
@@ -151,22 +189,6 @@ func (s *Scheduler) SubmitWithQueueTimeout(parent context.Context, chatID, userI
 		fn:       fn,
 		onQueued: onAdmitted,
 		done:     make(chan struct{}), ready: make(chan struct{}),
-	}
-
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		cancel()
-		return ErrStopped
-	}
-	inFlight := len(s.userQueues[userKey])
-	if s.activeUser[userKey] != nil {
-		inFlight++
-	}
-	if !isAdmin && inFlight >= s.opts.MaxQueuePerUser {
-		s.mu.Unlock()
-		cancel()
-		return ErrUserQueueFull
 	}
 
 	s.nextID++

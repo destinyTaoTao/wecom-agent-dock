@@ -167,34 +167,61 @@ func (b *Bot) executeTurn(
 		if ttl > 0 && (g.LastSyncAt == 0 || time.Since(time.Unix(g.LastSyncAt, 0)) >= ttl) {
 			stream.UpdateStage("正在同步项目分支…")
 			var syncErr error
-			room.mu.Lock()
-			fresh, validNow := valid()
-			if validNow && fresh.LastSyncAt == g.LastSyncAt {
-				if room.code.TryLock() {
-					syncCtx, stop := context.WithTimeout(turnCtx, 45*time.Second)
-					_, syncErr = b.projectRefs(syncCtx, g, true)
-					stop()
-					room.code.Unlock()
-				} else {
-					// Concurrent turn is actively reading this checkout; reuse
-					// the verified snapshot instead of aborting this user's turn.
-					log.Info("skipping automatic ttl sync while another turn reads worktree")
+			validNow := true
+			if room.code.TryLock() {
+				var needSync bool
+				var syncList []store.Project
+				room.mu.Lock()
+				fresh, ok := valid()
+				if !ok {
+					validNow = false
+				} else if fresh.LastSyncAt == 0 || time.Since(time.Unix(fresh.LastSyncAt, 0)) >= ttl {
+					needSync = true
+					syncList = projects(fresh)
 				}
+				room.mu.Unlock()
+
+				if needSync {
+					syncCtx, stop := context.WithTimeout(turnCtx, 45*time.Second)
+					_, syncErr = b.syncProjectList(syncCtx, msg.ChatID, syncList, true)
+					stop()
+					if syncErr == nil {
+						room.mu.Lock()
+						if _, ok := valid(); ok {
+							syncErr = b.store.UpdateGroupLastSync(msg.ChatID, time.Now().Unix())
+						} else {
+							validNow = false
+						}
+						room.mu.Unlock()
+					}
+				}
+				room.code.Unlock()
+			} else {
+				// Concurrent turn is actively reading this checkout; reuse
+				// the verified snapshot instead of aborting this user's turn.
+				log.Info("skipping automatic ttl sync while another turn reads worktree")
 			}
-			room.mu.Unlock()
 			if !validNow {
 				finish("cancelled", "会话已变更。")
 				return
 			}
 			if syncErr != nil {
+				if slotCtx.Err() != nil {
+					finish("cancelled", "⏹️ 本次排查已停止。")
+					return
+				}
 				finish("error", "分支同步失败，已停止排查。"+b.replyText(syncErr.Error(), false))
 				return
 			}
 		}
 		room.code.RLock()
 		locked = true
-		refs, err = b.projectRefs(turnCtx, g, false)
+		refs, err = b.syncProjectList(turnCtx, msg.ChatID, projects(g), false)
 		if err != nil {
+			if slotCtx.Err() != nil {
+				finish("cancelled", "⏹️ 本次排查已停止。")
+				return
+			}
 			finish("error", "无法核对工作树，请重新同步。")
 			return
 		}
