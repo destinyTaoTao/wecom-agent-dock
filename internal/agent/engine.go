@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -75,6 +76,13 @@ func (e *Engine) Capabilities(name string) Capabilities {
 
 func (e *Engine) PoolStats() PoolStats {
 	return e.pool.Stats()
+}
+
+func (e *Engine) UpdatePoolOptions(opts PoolOptions) {
+	if e == nil || e.pool == nil {
+		return
+	}
+	e.pool.UpdateOptions(opts)
 }
 
 func (e *Engine) EvictSession(sessionKey string) {
@@ -167,6 +175,18 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 		}
 	}
 
+	// Hard security guardrail: non-admins can NEVER be elevated, regardless of
+	// caller flags on TurnRequest or PromptInput.
+	if !req.PromptInput.IsAdmin {
+		req.AdminElevated = false
+		req.PromptInput.AdminElevated = false
+	} else {
+		req.PromptInput.AdminElevated = req.AdminElevated
+	}
+	if len(req.PromptInput.DocNames) == 0 && len(req.DocNames) > 0 {
+		req.PromptInput.DocNames = slices.Clone(req.DocNames)
+	}
+
 	caps := adapter.Capabilities()
 	if req.scoped() {
 		if !caps.SupportsTrustedGroup {
@@ -176,6 +196,23 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 		if !caps.SupportsScopedMCP {
 			req.ReadOnlyMCP = nil
 		}
+		if len(req.PrivilegedSkills) == 0 && len(req.PromptInput.PrivilegedSkills) > 0 {
+			req.PrivilegedSkills = slices.Clone(req.PromptInput.PrivilegedSkills)
+		}
+		if len(req.DelegableSkills) == 0 && len(req.PromptInput.DelegableSkills) > 0 {
+			req.DelegableSkills = slices.Clone(req.PromptInput.DelegableSkills)
+		}
+		if len(req.GrantedSkills) == 0 && len(req.PromptInput.GrantedSkills) > 0 {
+			req.GrantedSkills = slices.Clone(req.PromptInput.GrantedSkills)
+		}
+		if !req.TrustedGroup {
+			req.GrantedSkills = nil
+		} else {
+			req.GrantedSkills = req.skillPolicy().effectiveGrantedSkills()
+		}
+		req.PromptInput.PrivilegedSkills = req.PrivilegedSkills
+		req.PromptInput.DelegableSkills = req.DelegableSkills
+		req.PromptInput.GrantedSkills = req.GrantedSkills
 	}
 
 	renderPrompts := func(r *TurnRequest, isResume, ctxChanged bool) {

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
 type OpenCodeAdapter struct {
@@ -84,7 +85,7 @@ func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
 	return args
 }
 
-func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
+func (a *OpenCodeAdapter) buildEnv(req TurnRequest) (string, map[string]string, error) {
 	cfg := a.getConfig()
 	overrides := make(map[string]string, len(cfg.Env)+2)
 	for k, v := range cfg.Env {
@@ -97,27 +98,49 @@ func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit 
 			overrides["PWD"] = req.WorkDir
 		}
 	}
-	overrides["OPENCODE_PERMISSION"] = mergeOpenCodeQuestionDeny(os.Getenv("OPENCODE_PERMISSION"))
+	basePerm, hasOverride := "", false
+	for k, v := range overrides {
+		if strings.EqualFold(k, "OPENCODE_PERMISSION") {
+			basePerm = v
+			hasOverride = true
+			if k != "OPENCODE_PERMISSION" {
+				delete(overrides, k)
+			}
+		}
+	}
+	if !hasOverride {
+		basePerm = os.Getenv("OPENCODE_PERMISSION")
+	}
+	overrides["OPENCODE_PERMISSION"] = mergeOpenCodeQuestionDeny(basePerm)
 
 	work := req.WorkDir
 	if req.scoped() {
 		user, err := os.UserHomeDir()
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		home, err := req.privateHome("opencode", "data/opencode/auth.json", filepath.Join(user, ".local", "share", "opencode", "auth.json"))
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		work = filepath.Join(home, "work")
 		if err := os.MkdirAll(work, 0700); err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		permissions, err := buildOpenCodeScopedPermissions(append(append([]string{req.WorkDir, req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)...)
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
 		overrides = map[string]string{"PWD": work, "XDG_CONFIG_HOME": filepath.Join(home, "config"), "XDG_DATA_HOME": filepath.Join(home, "data"), "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_STATE_HOME": filepath.Join(home, "state"), "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_PERMISSION": permissions, "OPENCODE_CONFIG_CONTENT": `{"permission":` + permissions + "}"}
+	}
+	return work, overrides, nil
+}
+
+func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
+	cfg := a.getConfig()
+	work, overrides, err := a.buildEnv(req)
+	if err != nil {
+		return nil, err
 	}
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
 		Restricted:      req.scoped(),
@@ -225,6 +248,11 @@ func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*
 				}
 				if txt, ok := part["text"].(string); ok && strings.TrimSpace(txt) != "" {
 					textParts = append(textParts, strings.TrimSpace(txt))
+					if emit != nil {
+						if preview := wecom.RedactSecrets(strings.TrimSpace(strings.Join(textParts, "\n\n"))); preview != "" {
+							emit(Event{Kind: EventPreview, Text: preview})
+						}
+					}
 				}
 			}
 		case "tool_use":

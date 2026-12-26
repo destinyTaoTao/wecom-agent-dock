@@ -610,10 +610,47 @@ func TestClaudeTrustedCleanHomeAndLiveSkillMirroring(t *testing.T) {
 			t.Fatalf("unexpected mirrored skill %s", skip)
 		}
 	}
-	args := strings.Join(a.buildBaseArgsWithMCP(r, "", filepath.Join(dir, "mcp.json"), true), " ")
-	for _, want := range []string{"--include-partial-messages", "--tools Read,Glob,Grep,Bash,Skill,Agent,ToolSearch", "ToolSearch,Bash,Skill,Agent,Task", "--model deepseek-v4.1-flash[1m]", "--effort max", "--add-dir " + filepath.Join(base, ".agents", "skills"), "--add-dir " + filepath.Join(base, ".codex", "skills"), "--add-dir " + filepath.Join(base, ".claude", "skills")} {
+	rawArgs := a.buildBaseArgsWithMCP(r, "", filepath.Join(dir, "mcp.json"), true)
+	args := strings.Join(rawArgs, " ")
+	for _, want := range []string{"--include-partial-messages", "--tools Read,Glob,Grep,Bash,Skill,Agent,ToolSearch", "ToolSearch,Bash,Skill,Agent,Task", "--model deepseek-v4.1-flash[1m]", "--effort max"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("missing trusted claude arg %q in %s", want, args)
+		}
+	}
+	// With SkillExcludePrefixes configured (and <= 120 mirrored skills), --add-dir
+	// must converge to individual mirrored skill directories instead of parent roots.
+	var addDirs []string
+	for i := 0; i < len(rawArgs)-1; i++ {
+		if rawArgs[i] == "--add-dir" {
+			addDirs = append(addDirs, normalizePathForCompare(rawArgs[i+1]))
+		}
+	}
+	hasAddDir := func(p string) bool {
+		want := normalizePathForCompare(p)
+		for _, d := range addDirs {
+			if d == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, wantDir := range []string{
+		filepath.Join(base, ".agents", "skills", "demo-logs-query"),
+		filepath.Join(base, ".codex", "skills", "demo-business-diff"),
+	} {
+		realDir, _ := canonicalPath(wantDir)
+		if !hasAddDir(realDir) {
+			t.Fatalf("missing converged mirrored skill --add-dir %q in %v", realDir, addDirs)
+		}
+	}
+	for _, forbiddenDir := range []string{
+		filepath.Join(base, ".agents", "skills"),
+		filepath.Join(base, ".codex", "skills"),
+		filepath.Join(base, ".claude", "skills"),
+		filepath.Join(base, ".agents", "skills", "lark-doc"),
+	} {
+		if hasAddDir(forbiddenDir) {
+			t.Fatalf("converged --add-dir unexpectedly exposed %q in %v", forbiddenDir, addDirs)
 		}
 	}
 }

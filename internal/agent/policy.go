@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,11 +22,17 @@ import (
 // In group_mode=trusted (company-internal trusted groups), all authorized group
 // members may run local read-only troubleshooting skills (SIT logs, Disconf,
 // DB SELECT, Redis, Sonar, GitNexus). Ordinary DMs and group_mode=restricted
-// remain strictly isolated.
-func (r TurnRequest) trustedOperator() bool {
-	return r.TrustedGroup && r.PromptInput.IsGroup
+// remain strictly isolated. Admin group takeover (AdminElevated) is strictly
+// restricted to authenticated admins.
+func (r TurnRequest) adminElevated() bool {
+	return r.AdminElevated && r.PromptInput.IsAdmin
 }
-func (r TurnRequest) scoped() bool     { return r.PromptInput.IsGroup || !r.PromptInput.IsAdmin }
+func (r TurnRequest) scoped() bool {
+	return (r.PromptInput.IsGroup && !r.adminElevated()) || !r.PromptInput.IsAdmin
+}
+func (r TurnRequest) trustedOperator() bool {
+	return r.scoped() && r.TrustedGroup && r.PromptInput.IsGroup
+}
 func (r TurnRequest) restricted() bool { return r.scoped() && !r.trustedOperator() }
 
 // droppedEnvVars returns the deduplicated, sorted list of env var names to strip
@@ -187,27 +195,165 @@ func addTrustedModelEnv(user string, env map[string]string) error {
 	return nil
 }
 
+type liveSkillRawEntry struct {
+	name    string
+	rawPath string
+}
+
 type liveSkillCacheEntry struct {
-	expiresAt time.Time
-	skills    map[string]string
+	expiresAt  time.Time
+	version    uint64
+	skills     map[string]string
+	allEntries []liveSkillRawEntry
+}
+
+type mirrorSyncEntry struct {
+	version    uint64
+	filterHash string
+	mirrored   map[string]string
+}
+
+type codexModelCacheEntry struct {
+	modTime time.Time
+	size    int64
+	model   string
 }
 
 var (
 	liveSkillCacheMu sync.Mutex
+	liveSkillSeq     uint64
 	liveSkillCache   = map[string]liveSkillCacheEntry{}
+	mirrorSyncCache  = map[string]mirrorSyncEntry{}
+	mirrorWriteMu    sync.Mutex
+
+	codexModelCacheMu sync.Mutex
+	codexModelCache   = map[string]codexModelCacheEntry{}
 )
 
-func scanLiveSkillsCached(user, codexSource string) map[string]string {
+type skillFilterPolicy struct {
+	excludePrefixes  []string
+	privilegedSkills []string
+	delegableSkills  []string
+	grantedSkills    []string
+}
+
+func (r TurnRequest) skillPolicy() skillFilterPolicy {
+	return skillFilterPolicy{
+		excludePrefixes:  r.SkillExcludePrefixes,
+		privilegedSkills: r.PrivilegedSkills,
+		delegableSkills:  r.DelegableSkills,
+		grantedSkills:    r.GrantedSkills,
+	}
+}
+
+func (p skillFilterPolicy) hasFilteringRules() bool {
+	return len(p.excludePrefixes) > 0 || len(p.privilegedSkills) > 0 || len(p.delegableSkills) > 0
+}
+
+func (p skillFilterPolicy) isGranted(name string) bool {
+	if name == "" || len(p.grantedSkills) == 0 {
+		return false
+	}
+	for _, g := range p.grantedSkills {
+		g = strings.TrimSpace(g)
+		if g != "" && strings.EqualFold(name, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// allowed reports whether skill name may be mirrored into a scoped trusted turn.
+// Precedence:
+//  1. excludePrefixes (highest priority: never mirrored, never delegable)
+//  2. privilegedSkills (admin-only: hidden in scoped mode, never delegable)
+//  3. delegableSkills (hidden by default; mirrored only when explicitly granted)
+//  4. remaining local skills (mirrored natively)
+func (p skillFilterPolicy) allowed(name string) bool {
+	if skillExcluded(name, p.excludePrefixes) {
+		return false
+	}
+	if config.MatchSkillPattern(name, p.privilegedSkills) {
+		return false
+	}
+	if config.MatchSkillPattern(name, p.delegableSkills) {
+		return p.isGranted(name)
+	}
+	return true
+}
+
+func (p skillFilterPolicy) effectiveGrantedSkills() []string {
+	if len(p.grantedSkills) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(p.grantedSkills))
+	out := make([]string, 0, len(p.grantedSkills))
+	for _, raw := range p.grantedSkills {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if skillExcluded(name, p.excludePrefixes) {
+			continue
+		}
+		if config.MatchSkillPattern(name, p.privilegedSkills) {
+			continue
+		}
+		if len(p.delegableSkills) > 0 && !config.MatchSkillPattern(name, p.delegableSkills) {
+			continue
+		}
+		low := strings.ToLower(name)
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (p skillFilterPolicy) filterHash() string {
+	h := sha256.New()
+	writeSlice := func(items []string) {
+		norm := make([]string, 0, len(items))
+		for _, item := range items {
+			if t := strings.ToLower(strings.TrimSpace(item)); t != "" {
+				norm = append(norm, t)
+			}
+		}
+		slices.Sort(norm)
+		fmt.Fprintf(h, "%d\x00", len(norm))
+		for _, item := range norm {
+			h.Write([]byte(item))
+			h.Write([]byte{0})
+		}
+	}
+	writeSlice(p.excludePrefixes)
+	writeSlice(p.privilegedSkills)
+	writeSlice(p.delegableSkills)
+	writeSlice(p.grantedSkills)
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func scanLiveSkillsCached(user, codexSource string) (map[string]string, []liveSkillRawEntry, uint64) {
 	cacheKey := strings.ToLower(filepath.Clean(user)) + "\x00" + strings.ToLower(filepath.Clean(codexSource))
 	now := time.Now()
 	liveSkillCacheMu.Lock()
 	if ent, ok := liveSkillCache[cacheKey]; ok && now.Before(ent.expiresAt) {
-		out := make(map[string]string, len(ent.skills))
-		for k, v := range ent.skills {
-			out[k] = v
-		}
+		outSkills := cloneStringMap(ent.skills)
+		outEntries := slices.Clone(ent.allEntries)
+		ver := ent.version
 		liveSkillCacheMu.Unlock()
-		return out
+		return outSkills, outEntries, ver
 	}
 	liveSkillCacheMu.Unlock()
 
@@ -220,6 +366,7 @@ func scanLiveSkillsCached(user, codexSource string) map[string]string {
 	sources = append(sources, filepath.Join(user, ".claude", "skills"))
 
 	wanted := make(map[string]string)
+	var allEntries []liveSkillRawEntry
 	for _, srcRoot := range sources {
 		entries, err := os.ReadDir(srcRoot)
 		if err != nil {
@@ -230,10 +377,11 @@ func scanLiveSkillsCached(user, codexSource string) map[string]string {
 			if name == "" || strings.HasPrefix(name, ".") {
 				continue
 			}
+			cand := filepath.Join(srcRoot, name)
+			allEntries = append(allEntries, liveSkillRawEntry{name: name, rawPath: cand})
 			if _, exists := wanted[name]; exists {
 				continue
 			}
-			cand := filepath.Join(srcRoot, name)
 			resolved, err := filepath.EvalSymlinks(cand)
 			if err != nil {
 				continue
@@ -249,17 +397,18 @@ func scanLiveSkillsCached(user, codexSource string) map[string]string {
 	liveSkillCacheMu.Lock()
 	if len(liveSkillCache) > 16 {
 		clear(liveSkillCache)
+		clear(mirrorSyncCache)
 	}
-	stored := make(map[string]string, len(wanted))
-	for k, v := range wanted {
-		stored[k] = v
-	}
+	liveSkillSeq++
+	ver := liveSkillSeq
 	liveSkillCache[cacheKey] = liveSkillCacheEntry{
-		expiresAt: now.Add(30 * time.Second),
-		skills:    stored,
+		expiresAt:  now.Add(30 * time.Second),
+		version:    ver,
+		skills:     cloneStringMap(wanted),
+		allEntries: slices.Clone(allEntries),
 	}
 	liveSkillCacheMu.Unlock()
-	return wanted
+	return wanted, allEntries, ver
 }
 
 func skillExcluded(name string, excludePrefixes []string) bool {
@@ -276,38 +425,112 @@ func skillExcluded(name string, excludePrefixes []string) bool {
 	return false
 }
 
-// InvalidateLiveSkillCache clears the 30s local skill discovery cache (e.g. on /reload)
-// so newly installed or updated local skills become visible immediately.
+// InvalidateLiveSkillCache clears the 30s local skill discovery cache, mirror
+// sync cache, and codex config model cache (e.g. on /reload) so newly installed
+// or updated local skills and config become visible immediately.
 func InvalidateLiveSkillCache() {
 	liveSkillCacheMu.Lock()
+	liveSkillSeq++
 	clear(liveSkillCache)
+	clear(mirrorSyncCache)
 	liveSkillCacheMu.Unlock()
+
+	codexModelCacheMu.Lock()
+	clear(codexModelCache)
+	codexModelCacheMu.Unlock()
 }
+
+func writeFileIfChanged(path string, data []byte, perm os.FileMode) error {
+	if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() && st.Size() == int64(len(data)) {
+		if existing, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(existing, data) {
+			return nil
+		}
+	}
+	return os.WriteFile(path, data, perm)
+}
+
+const maxConvergedSkillAddDirs = 120
 
 // trustedSkillAddDirs returns existing local skill & runtime state roots that
 // Claude Code in trusted group mode should pass via --add-dir so native Read,
-// Glob, and Grep can inspect any mirrored skill's references and state files
-// without permission prompts.
-func trustedSkillAddDirs(stateDirs []string) []string {
+// Glob, and Grep can inspect mirrored skill references and state files without
+// permission prompts. When any skill is hidden (or skill filtering rules are
+// configured) and the mirrored skill count is <= 120, only individual mirrored
+// skill directories (plus state dirs) are passed so hidden/privileged skills
+// stay physically invisible to Read/Glob/Grep.
+func (r TurnRequest) trustedSkillAddDirs() []string {
 	user, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(user) == "" {
 		return nil
 	}
-	candidates := []string{
-		filepath.Join(user, ".agents", "skills"),
-		filepath.Join(user, ".codex", "skills"),
-		filepath.Join(user, ".claude", "skills"),
+	policy := r.skillPolicy()
+	allSkills, allEntries, _ := scanLiveSkillsCached(user, "")
+
+	names := make([]string, 0, len(allSkills))
+	for name := range allSkills {
+		names = append(names, name)
 	}
-	for _, name := range stateDirs {
+	slices.Sort(names)
+
+	hiddenCount := 0
+	var hiddenPaths []string
+	for _, entry := range allEntries {
+		if !policy.allowed(entry.name) {
+			hiddenCount++
+			hiddenPaths = append(hiddenPaths, entry.rawPath)
+		}
+	}
+	hiddenVariants := expandProtectedVariants(hiddenPaths...)
+
+	allowedDirs := make([]string, 0, len(names))
+	for _, name := range names {
+		if !policy.allowed(name) {
+			continue
+		}
+		target := allSkills[name]
+		overlapsHidden := false
+		for _, hv := range hiddenVariants {
+			if pathsOverlap(target, hv) {
+				overlapsHidden = true
+				break
+			}
+		}
+		if overlapsHidden {
+			continue
+		}
+		allowedDirs = append(allowedDirs, target)
+	}
+
+	var candidates []string
+	if (hiddenCount > 0 || policy.hasFilteringRules()) && len(allowedDirs) <= maxConvergedSkillAddDirs {
+		candidates = append(candidates, allowedDirs...)
+	} else {
+		candidates = append(candidates,
+			filepath.Join(user, ".agents", "skills"),
+			filepath.Join(user, ".codex", "skills"),
+			filepath.Join(user, ".claude", "skills"),
+		)
+	}
+	for _, name := range r.StateDirs {
 		dir := filepath.Join(user, name)
 		if info, err := os.Lstat(dir); err == nil && info.IsDir() && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
 			candidates = append(candidates, dir)
 		}
 	}
+	seen := make(map[string]struct{}, len(candidates))
 	out := make([]string, 0, len(candidates))
 	for _, p := range candidates {
-		if info, statErr := os.Stat(p); statErr == nil && info.IsDir() {
-			out = append(out, filepath.Clean(p))
+		cleaned := filepath.Clean(p)
+		norm := normalizePathForCompare(cleaned)
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		if info, statErr := os.Stat(cleaned); statErr == nil && info.IsDir() {
+			seen[norm] = struct{}{}
+			out = append(out, cleaned)
 		}
 	}
 	return out
@@ -316,12 +539,41 @@ func trustedSkillAddDirs(stateDirs []string) []string {
 // mirrorLiveSkills populates dstSkillsDir with per-skill symlinks pointing directly
 // to live local skill roots (~/.agents/skills first, then ~/.codex/skills, then
 // ~/.claude/skills) and returns the active map of skillName -> resolved target dir.
-// Dangling links, hidden/system dirs, and excluded prefixes are skipped so both
-// Claude and Codex stay fast and always see the latest skills.
-func mirrorLiveSkills(user, codexSource, dstSkillsDir string, excludePrefixes []string) map[string]string {
+// Single-pass directory reconciliation and (dstDir, liveSkillVersion, filterHash)
+// caching skip redundant disk syncs when neither local skills nor filters changed.
+func mirrorLiveSkills(user, codexSource, dstSkillsDir string, policy skillFilterPolicy) map[string]string {
 	if dstSkillsDir == "" {
 		return nil
 	}
+	all, _, version := scanLiveSkillsCached(user, codexSource)
+	dstKey := normalizePathForCompare(dstSkillsDir)
+	fHash := policy.filterHash()
+
+	checkCache := func() (map[string]string, bool) {
+		st, err := os.Lstat(dstSkillsDir)
+		if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+			return nil, false
+		}
+		liveSkillCacheMu.Lock()
+		ent, ok := mirrorSyncCache[dstKey]
+		if ok && ent.version == version && ent.filterHash == fHash {
+			out := cloneStringMap(ent.mirrored)
+			liveSkillCacheMu.Unlock()
+			return out, true
+		}
+		liveSkillCacheMu.Unlock()
+		return nil, false
+	}
+	if cached, ok := checkCache(); ok {
+		return cached
+	}
+
+	mirrorWriteMu.Lock()
+	defer mirrorWriteMu.Unlock()
+	if cached, ok := checkCache(); ok {
+		return cached
+	}
+
 	// Upgrade legacy whole-directory symlink (from earlier versions) into a real dir.
 	if st, err := os.Lstat(dstSkillsDir); err == nil && st.Mode()&os.ModeSymlink != 0 {
 		_ = os.Remove(dstSkillsDir)
@@ -330,22 +582,27 @@ func mirrorLiveSkills(user, codexSource, dstSkillsDir string, excludePrefixes []
 		return nil
 	}
 
-	all := scanLiveSkillsCached(user, codexSource)
 	wanted := make(map[string]string, len(all))
 	for name, target := range all {
-		if skillExcluded(name, excludePrefixes) {
+		if !policy.allowed(name) {
 			continue
 		}
 		wanted[name] = target
 	}
 
-	// Prune stale, excluded, or dangling symlinks.
+	// Single-pass scan: prune stale/hidden/dangling symlinks and record already-valid ones.
+	existingOK := make(map[string]bool, len(wanted))
+	nonSymlinkConflict := make(map[string]bool)
 	if existing, err := os.ReadDir(dstSkillsDir); err == nil {
 		for _, entry := range existing {
 			name := entry.Name()
 			dst := filepath.Join(dstSkillsDir, name)
 			st, lerr := os.Lstat(dst)
-			if lerr != nil || st.Mode()&os.ModeSymlink == 0 {
+			if lerr != nil {
+				continue
+			}
+			if st.Mode()&os.ModeSymlink == 0 {
+				nonSymlinkConflict[name] = true
 				continue
 			}
 			target, ok := wanted[name]
@@ -353,9 +610,11 @@ func mirrorLiveSkills(user, codexSource, dstSkillsDir string, excludePrefixes []
 				_ = os.Remove(dst)
 				continue
 			}
-			if cur, rerr := os.Readlink(dst); rerr != nil || !strings.EqualFold(filepath.Clean(cur), filepath.Clean(target)) {
-				_ = os.Remove(dst)
+			if cur, rerr := os.Readlink(dst); rerr == nil && normalizePathForCompare(cur) == normalizePathForCompare(target) {
+				existingOK[name] = true
+				continue
 			}
+			_ = os.Remove(dst)
 		}
 	}
 
@@ -365,27 +624,40 @@ func mirrorLiveSkills(user, codexSource, dstSkillsDir string, excludePrefixes []
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		dst := filepath.Join(dstSkillsDir, name)
-		link, err := os.Readlink(dst)
-		if os.IsNotExist(err) {
-			err = os.Symlink(wanted[name], dst)
-			link = wanted[name]
+		if existingOK[name] {
+			continue
 		}
-		if err != nil || normalizePathForCompare(link) != normalizePathForCompare(wanted[name]) {
+		if nonSymlinkConflict[name] {
 			// Never grant the source directory write access for a failed mirror.
+			delete(wanted, name)
+			continue
+		}
+		dst := filepath.Join(dstSkillsDir, name)
+		if err := os.Symlink(wanted[name], dst); err != nil {
 			delete(wanted, name)
 		}
 	}
 	if len(wanted) != len(names) {
 		slog.Warn("native skills not linked; check symlink permission and local conflicts", "skipped", len(names)-len(wanted))
 	}
+
+	liveSkillCacheMu.Lock()
+	if len(mirrorSyncCache) > 128 {
+		clear(mirrorSyncCache)
+	}
+	mirrorSyncCache[dstKey] = mirrorSyncEntry{
+		version:    version,
+		filterHash: fHash,
+		mirrored:   cloneStringMap(wanted),
+	}
+	liveSkillCacheMu.Unlock()
 	return wanted
 }
 
 // claudeTrustedHome creates a clean per-session CLAUDE_CONFIG_DIR for trusted
 // group chats: strips desktop UI hooks (orca/brim/statusLine) and interactive
 // plugins (superpowers), writes a minimal secret-free settings.json, and mirrors
-// all live local skills (~/.agents/skills + ~/.codex/skills + ~/.claude/skills).
+// allowed live local skills (~/.agents/skills + ~/.codex/skills + ~/.claude/skills).
 // Model auth settings (when use_model_settings=true) are injected via subprocess
 // env overrides in ClaudeAdapter.buildEnv instead of writing plaintext keys to disk.
 func (r TurnRequest) claudeTrustedHome() (string, error) {
@@ -397,21 +669,35 @@ func (r TurnRequest) claudeTrustedHome() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte("{}\n"), 0600); err != nil {
+	if err := writeFileIfChanged(filepath.Join(dir, "settings.json"), []byte("{}\n"), 0600); err != nil {
 		return "", err
 	}
-	mirrorLiveSkills(user, "", filepath.Join(dir, "skills"), r.SkillExcludePrefixes)
+	mirrorLiveSkills(user, "", filepath.Join(dir, "skills"), r.skillPolicy())
 	return dir, nil
 }
 
 // codexModelFromConfig reads the top-level `model = "..."` setting from a user's
-// ~/.codex/config.toml so isolated group configs inherit the configured model
-// when config.yaml leaves agents.codex.model unset.
+// ~/.codex/config.toml (cached by mtime + size) so isolated group configs inherit
+// the configured model when config.yaml leaves agents.codex.model unset.
 func codexModelFromConfig(source string) string {
-	raw, err := os.ReadFile(filepath.Join(source, "config.toml"))
+	cfgPath := filepath.Join(source, "config.toml")
+	st, err := os.Stat(cfgPath)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	key := normalizePathForCompare(cfgPath)
+	codexModelCacheMu.Lock()
+	if ent, ok := codexModelCache[key]; ok && ent.modTime.Equal(st.ModTime()) && ent.size == st.Size() {
+		codexModelCacheMu.Unlock()
+		return ent.model
+	}
+	codexModelCacheMu.Unlock()
+
+	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
 		return ""
 	}
+	model := ""
 	for _, line := range strings.Split(string(raw), "\n") {
 		t := strings.TrimSpace(line)
 		if t == "" || strings.HasPrefix(t, "#") {
@@ -430,10 +716,22 @@ func codexModelFromConfig(source string) string {
 		}
 		v = strings.Trim(v, `"'`)
 		if v != "" {
-			return v
+			model = v
+			break
 		}
 	}
-	return ""
+
+	codexModelCacheMu.Lock()
+	if len(codexModelCache) > 32 {
+		clear(codexModelCache)
+	}
+	codexModelCache[key] = codexModelCacheEntry{
+		modTime: st.ModTime(),
+		size:    st.Size(),
+		model:   model,
+	}
+	codexModelCacheMu.Unlock()
+	return model
 }
 
 func (r TurnRequest) sortedMCPNames() []string {
@@ -479,7 +777,7 @@ func (r TurnRequest) writeClaudeMCPFile(configDir string) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(dir, "mcp.json")
-	if err := os.WriteFile(path, raw, 0600); err != nil {
+	if err := writeFileIfChanged(path, raw, 0600); err != nil {
 		return "", err
 	}
 	now := time.Now()
@@ -603,32 +901,15 @@ func expandProtectedVariants(paths ...string) []string {
 	return out
 }
 
-func collectExcludedSkillPaths(user, codexSource string, excludePrefixes []string) []string {
-	if len(excludePrefixes) == 0 {
+func collectExcludedSkillPaths(user, codexSource string, policy skillFilterPolicy) []string {
+	if !policy.hasFilteringRules() {
 		return nil
 	}
-	sources := []string{filepath.Join(user, ".agents", "skills")}
-	if codexSource != "" {
-		sources = append(sources, filepath.Join(codexSource, "skills"))
-	} else {
-		sources = append(sources, filepath.Join(user, ".codex", "skills"))
-	}
-	sources = append(sources, filepath.Join(user, ".claude", "skills"))
-
+	_, allEntries, _ := scanLiveSkillsCached(user, codexSource)
 	var out []string
-	for _, srcRoot := range sources {
-		entries, err := os.ReadDir(srcRoot)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if name == "" || strings.HasPrefix(name, ".") {
-				continue
-			}
-			if skillExcluded(name, excludePrefixes) {
-				out = append(out, filepath.Join(srcRoot, name))
-			}
+	for _, entry := range allEntries {
+		if !policy.allowed(entry.name) {
+			out = append(out, entry.rawPath)
 		}
 	}
 	return out
@@ -660,10 +941,10 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 	}
 	var mirroredSkills map[string]string
 	if r.trustedOperator() {
-		// Mirror all live local skills (~/.agents/skills + ~/.codex/skills + ~/.claude/skills)
+		// Mirror allowed live local skills (~/.agents/skills + ~/.codex/skills + ~/.claude/skills)
 		// into the isolated CODEX_HOME so trusted group members get the exact same
 		// up-to-date troubleshooting skills on Codex as Claude.
-		mirroredSkills = mirrorLiveSkills(user, source, filepath.Join(dir, "skills"), r.SkillExcludePrefixes)
+		mirroredSkills = mirrorLiveSkills(user, source, filepath.Join(dir, "skills"), r.skillPolicy())
 		if err := os.MkdirAll(filepath.Join(dir, "tmp"), 0700); err != nil {
 			return "", err
 		}
@@ -688,7 +969,7 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 		// explicit MCP allowlist; in trusted group mode allow targeted writes
 		// to mirrored self-learning skill dirs, configured runtime state,
 		// isolated CODEX_HOME, and safe temp dir while keeping repos, worktrees,
-		// group dirs, and excluded skills strictly read-only.
+		// group dirs, and hidden skills strictly read-only.
 		b.WriteString("[windows]\nsandbox = \"unelevated\"\n")
 	}
 	fmt.Fprintf(&b, "[permissions.group_read.network]\nenabled = %t\n[permissions.group_read.filesystem]\n\":root\" = \"read\"\n", r.trustedOperator())
@@ -706,6 +987,11 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 	}
 	if r.trustedOperator() {
 		r.grantCodexWrites(paths, user, botDataDir, source, dir, mirroredSkills)
+	} else if runtime.GOOS != "windows" {
+		hiddenRaw := collectExcludedSkillPaths(user, source, r.skillPolicy())
+		for _, hp := range expandProtectedVariants(hiddenRaw...) {
+			paths[filepath.ToSlash(hp)] = "deny"
+		}
 	}
 	for _, path := range append(append([]string{r.GroupDir, r.WorkDir}, r.ExtraDirs...), r.SkillDirs...) {
 		if path == "" {
@@ -715,8 +1001,11 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 		if denied[cleanKey] {
 			return "", errors.New("工作目录不能是个人或机器人配置目录")
 		}
-		if runtime.GOOS != "windows" && paths[filepath.ToSlash(path)] != "write" {
-			paths[filepath.ToSlash(path)] = "read"
+		if runtime.GOOS != "windows" {
+			slash := filepath.ToSlash(path)
+			if paths[slash] != "write" && paths[slash] != "deny" {
+				paths[slash] = "read"
+			}
 		}
 	}
 	if runtime.GOOS != "windows" {
@@ -744,7 +1033,7 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 			fmt.Fprintf(&b, "bearer_token_env_var = %q\n", svc.BearerEnv)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(b.String()), 0600); err != nil {
+	if err := writeFileIfChanged(filepath.Join(dir, "config.toml"), []byte(b.String()), 0600); err != nil {
 		return "", err
 	}
 	return dir, nil

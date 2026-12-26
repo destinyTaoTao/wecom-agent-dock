@@ -33,9 +33,10 @@ const (
 	DefaultMentionMode      = "always"
 	DefaultMaxWarmSessions  = 4
 	DefaultWarmIdleMinutes  = 10
-	DefaultHealthAddr       = "127.0.0.1:18900"
-	DefaultLogMaxSizeMB     = 10
-	DefaultLogMaxBackups    = 3
+	DefaultHealthAddr              = "127.0.0.1:18900"
+	DefaultLogMaxSizeMB            = 10
+	DefaultLogMaxBackups           = 3
+	DefaultAdminTakeoverMaxMinutes = 15
 )
 
 type ReadOnlyServer struct {
@@ -53,6 +54,11 @@ type Config struct {
 	ReadOnlySkillTriggers       map[string][]string       `yaml:"read_only_skill_triggers"` // optional keyword rules per skill (use "a+b" for AND)
 	ReadOnlyMCP                 map[string]ReadOnlyServer `yaml:"read_only_mcp"`
 	TrustedSkillExcludePrefixes []string                  `yaml:"trusted_skill_exclude_prefixes"` // excluded when mirroring trusted skills
+	PrivilegedSkills            []string                  `yaml:"privileged_skills"`              // admin-only skill patterns (hidden in scoped mode, never delegable)
+	DelegableSkills             []string                  `yaml:"delegable_skills"`               // delegable skill patterns (hidden until explicitly granted via /grant)
+	TrustedDropEnvVars          []string                  `yaml:"trusted_drop_env_vars"`          // extra env var names stripped in scoped trusted turns
+	AdminGroupTakeover          bool                      `yaml:"admin_group_takeover"`           // default false: allow admin /exec and /takeover in groups
+	AdminTakeoverMaxMinutes     int                       `yaml:"admin_takeover_max_minutes"`     // default 15 (valid 1..60)
 	DataDir                     string                    `yaml:"data_dir"`
 	ProjectRoot                 string                    `yaml:"project_root"`
 	Admins                      []string                  `yaml:"admins"`
@@ -121,13 +127,14 @@ type CodexConfig struct {
 }
 
 type ClaudeConfig struct {
-	UseModelSettings bool              `yaml:"use_model_settings"`
-	Binary           string            `yaml:"binary"`
-	Model            string            `yaml:"model"`
-	Effort           string            `yaml:"effort"`          // low | medium | high | xhigh | max
-	PermissionMode   string            `yaml:"permission_mode"` // bypassPermissions | dontAsk (default) | plan | auto
-	ExtraArgs        []string          `yaml:"extra_args"`
-	Env              map[string]string `yaml:"env"`
+	UseModelSettings       bool              `yaml:"use_model_settings"`
+	AdminInjectReadOnlyMCP bool              `yaml:"admin_inject_read_only_mcp"` // default false: keep admin DM native MCP without auto-injecting read_only_mcp
+	Binary                 string            `yaml:"binary"`
+	Model                  string            `yaml:"model"`
+	Effort                 string            `yaml:"effort"`          // low | medium | high | xhigh | max
+	PermissionMode         string            `yaml:"permission_mode"` // bypassPermissions | dontAsk (default) | plan | auto
+	ExtraArgs              []string          `yaml:"extra_args"`
+	Env                    map[string]string `yaml:"env"`
 }
 
 type OpenCodeConfig struct {
@@ -198,7 +205,9 @@ func (c *Config) IsTrustedGroupMode() bool {
 
 func DefaultConfig() *Config {
 	return &Config{
-		DataDir:      ExpandHome("~/.wecom-agent-dock"),
+		AdminGroupTakeover:      false,
+		AdminTakeoverMaxMinutes: DefaultAdminTakeoverMaxMinutes,
+		DataDir:                 ExpandHome("~/.wecom-agent-dock"),
 		DMPolicy:     DefaultDMPolicy,
 		GroupMode:    DefaultGroupMode,
 		DefaultAgent: DefaultAgent,
@@ -421,7 +430,52 @@ func (c *Config) ApplyDefaults() {
 	}
 }
 
-var validMCPNamePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
+var (
+	validMCPNamePattern    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,63}$`)
+	validSkillPatternRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\*?$`)
+	validEnvVarNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+)
+
+// ValidSkillPattern reports whether pattern is a valid exact skill name or a
+// trailing-wildcard prefix pattern (e.g. "ops-git-*"). Empty strings, lone
+// "*", internal wildcards, path separators, dot-dot segments, and leading dots
+// are rejected.
+func ValidSkillPattern(pattern string) bool {
+	if pattern == "" || strings.Contains(pattern, "..") {
+		return false
+	}
+	return validSkillPatternRe.MatchString(pattern)
+}
+
+// MatchSkillPattern checks whether skill name matches any valid pattern in
+// patterns (case-insensitive exact match or trailing "*" prefix match).
+// Invalid skill names or invalid patterns never match.
+func MatchSkillPattern(name string, patterns []string) bool {
+	if name == "" || len(patterns) == 0 || strings.TrimSpace(name) != name ||
+		strings.HasPrefix(name, ".") || strings.Contains(name, "..") || strings.ContainsAny(name, `/\*`) {
+		return false
+	}
+	lowName := strings.ToLower(name)
+	for _, pat := range patterns {
+		if !ValidSkillPattern(pat) {
+			continue
+		}
+		lowPat := strings.ToLower(pat)
+		if strings.HasSuffix(lowPat, "*") {
+			if strings.HasPrefix(lowName, lowPat[:len(lowPat)-1]) {
+				return true
+			}
+		} else if lowName == lowPat {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidEnvVarName reports whether name is a valid environment variable identifier.
+func ValidEnvVarName(name string) bool {
+	return validEnvVarNamePattern.MatchString(name)
+}
 
 func validMCPServerName(name string) bool {
 	return validMCPNamePattern.MatchString(name) && !strings.Contains(name, "__")
@@ -540,6 +594,24 @@ func ScopeIndex(haystackLower, tokenLower string) int {
 func (c *Config) ValidateForRun() error {
 	if err := c.validateAccess(); err != nil {
 		return err
+	}
+	if c.AdminTakeoverMaxMinutes < 1 || c.AdminTakeoverMaxMinutes > 60 {
+		return errors.New("config: admin_takeover_max_minutes must be 1..60")
+	}
+	for _, pat := range c.PrivilegedSkills {
+		if !ValidSkillPattern(pat) {
+			return fmt.Errorf("config: invalid privileged_skills pattern %q", pat)
+		}
+	}
+	for _, pat := range c.DelegableSkills {
+		if !ValidSkillPattern(pat) {
+			return fmt.Errorf("config: invalid delegable_skills pattern %q", pat)
+		}
+	}
+	for _, envName := range c.TrustedDropEnvVars {
+		if !ValidEnvVarName(envName) {
+			return fmt.Errorf("config: invalid trusted_drop_env_vars entry %q", envName)
+		}
 	}
 	for _, pattern := range c.RepoPatterns {
 		if !strings.Contains(pattern, "{name}") || !filepath.IsLocal(pattern) {

@@ -141,7 +141,7 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 	seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
 	addDirs := append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)
 	if req.trustedOperator() {
-		addDirs = append(addDirs, trustedSkillAddDirs(req.StateDirs)...)
+		addDirs = append(addDirs, req.trustedSkillAddDirs()...)
 	}
 	for _, d := range addDirs {
 		d = strings.TrimSpace(d)
@@ -195,13 +195,15 @@ func (a *ClaudeAdapter) buildEnv(req TurnRequest) (map[string]string, error) {
 		}
 	} else if !req.scoped() {
 		for k, v := range cfg.Env {
-			if !strings.EqualFold(k, "CLAUDECODE") && !strings.EqualFold(k, "CLAUDE_CODE_DISABLE_AUTO_MEMORY") {
+			if !strings.EqualFold(k, "CLAUDECODE") {
 				overrides[k] = v
 			}
 		}
 		req.addMCPEnv(overrides)
 	}
-	overrides["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+	if req.scoped() {
+		overrides["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+	}
 	return overrides, nil
 }
 
@@ -270,8 +272,9 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 	return res, err
 }
 
-// SessionFingerprint changes whenever workspace, model, or system rules change
-// so SessionPool automatically recycles the warm process cleanly.
+// SessionFingerprint changes whenever workspace, model, or security/policy rules
+// change so SessionPool automatically recycles the warm process cleanly without
+// unnecessary misses on role-only switches (delivered via resumed user prompt).
 func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	cfg := a.getConfig()
 	model := strings.TrimSpace(req.Model)
@@ -281,16 +284,38 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	effort := strings.TrimSpace(cfg.Effort)
 
 	h := sha256.New()
-	if req.restricted() {
-		h.Write([]byte{1})
-	} else {
-		h.Write([]byte{0})
+	writeBool := func(b bool) {
+		if b {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
 	}
-	if req.TrustedGroup {
-		h.Write([]byte{1})
-	} else {
-		h.Write([]byte{0})
+	writeSortedSlice := func(items []string, lower bool) {
+		norm := make([]string, 0, len(items))
+		for _, item := range items {
+			t := strings.TrimSpace(item)
+			if t == "" {
+				continue
+			}
+			if lower {
+				t = strings.ToLower(t)
+			}
+			norm = append(norm, t)
+		}
+		slices.Sort(norm)
+		fmt.Fprintf(h, "%d\x00", len(norm))
+		for _, item := range norm {
+			h.Write([]byte(item))
+			h.Write([]byte{0})
+		}
 	}
+
+	writeBool(req.restricted())
+	writeBool(req.trustedOperator())
+	writeBool(req.scoped())
+	writeBool(req.adminElevated())
+	writeBool(req.TrustedGroup)
 	h.Write([]byte(strings.ToLower(req.WorkDir)))
 	h.Write([]byte{0})
 	h.Write([]byte(model))
@@ -301,11 +326,8 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimSpace(cfg.PermissionMode)))
 	h.Write([]byte{0})
-	if cfg.UseModelSettings {
-		h.Write([]byte{1})
-	} else {
-		h.Write([]byte{0})
-	}
+	writeBool(cfg.UseModelSettings)
+	writeBool(cfg.AdminInjectReadOnlyMCP)
 	h.Write([]byte{0})
 	fmt.Fprintf(h, "%d\x00", len(cfg.ExtraArgs))
 	for _, arg := range cfg.ExtraArgs {
@@ -326,7 +348,14 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	}
 	h.Write([]byte(req.GroupDir))
 	h.Write([]byte{0})
-	h.Write([]byte(req.SystemPrompt))
+	sysPrompt := req.SystemPrompt
+	if sysPrompt != "" && sysPrompt == BuildSystemPrompt(req.PromptInput) {
+		in := req.PromptInput
+		in.Role = ""
+		sysPrompt = BuildSystemPrompt(in)
+	}
+	h.Write([]byte(sysPrompt))
+	h.Write([]byte{0})
 	policy, _ := json.Marshal(req.ReadOnlyMCP)
 	h.Write(policy)
 	h.Write([]byte{0})
@@ -334,13 +363,13 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	// changes on /reload force a fresh warm process instead of reusing stale env.
 	h.Write([]byte(strings.Join(req.droppedEnvVars(), "\x00")))
 	h.Write([]byte{0})
-	h.Write([]byte(strings.Join(req.StateDirs, "\x00")))
-	h.Write([]byte{0})
-	h.Write([]byte(strings.Join(req.SkillExcludePrefixes, "\x00")))
-	h.Write([]byte{0})
-	h.Write([]byte(strings.Join(req.ExtraDirs, "\x00")))
-	h.Write([]byte{0})
-	h.Write([]byte(strings.Join(req.SkillDirs, "\x00")))
+	writeSortedSlice(req.StateDirs, false)
+	writeSortedSlice(req.SkillExcludePrefixes, true)
+	writeSortedSlice(req.PrivilegedSkills, true)
+	writeSortedSlice(req.DelegableSkills, true)
+	writeSortedSlice(req.GrantedSkills, true)
+	writeSortedSlice(req.ExtraDirs, false)
+	writeSortedSlice(req.SkillDirs, false)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 

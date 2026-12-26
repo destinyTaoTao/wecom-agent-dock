@@ -53,8 +53,21 @@ func (c *Config) validateAccess() error {
 	if a.WeComCLI != "" && a.WeComCLI != "wecom-cli" && !filepath.IsAbs(a.WeComCLI) {
 		return errors.New("config: access.wecom_cli must be wecom-cli or an absolute path")
 	}
+	forbiddenStateDirs := []string{
+		".ssh", ".gnupg", ".git", ".agents", ".codex", ".claude", ".config",
+		".aws", ".kube", ".azure", ".docker", ".npm", ".local", ".cache", ".wecom-cli",
+		".gcloud", ".aliyun", ".tencentcloud", ".terraform.d", ".helm", ".m2", ".gradle", ".cargo",
+		".netrc", ".git-credentials", ".password-store", ".1password",
+		".cursor", ".windsurf", ".gemini", ".opencode",
+		".wecom-agent-dock", ".wecom-agent-bot",
+	}
+	dataDirBase := ""
+	if trimmedDataDir := strings.TrimSpace(c.DataDir); trimmedDataDir != "" {
+		dataDirBase = strings.ToLower(filepath.Base(filepath.Clean(trimmedDataDir)))
+	}
 	for _, name := range c.TrustedStateDirs {
-		if !stateName.MatchString(name) || slices.Contains([]string{".ssh", ".gnupg", ".git", ".agents", ".codex", ".claude", ".config", ".aws", ".kube", ".azure", ".docker", ".npm", ".local", ".cache", ".wecom-cli"}, strings.ToLower(name)) {
+		low := strings.ToLower(name)
+		if !stateName.MatchString(name) || slices.Contains(forbiddenStateDirs, low) || (dataDirBase != "" && low == dataDirBase) {
 			return errors.New("config: trusted_state_dirs requires dedicated hidden skill state directories under home")
 		}
 	}

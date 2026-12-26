@@ -22,12 +22,30 @@ func TestExampleAndAccessBoundaries(t *testing.T) {
 	if c.GroupMode != "restricted" || c.Access.WeComCLI != "" || len(c.Access.RawRoles) > 0 || len(c.TrustedStateDirs) > 0 || len(c.Repos) > 0 {
 		t.Fatal("example contains local grants")
 	}
-	for _, bad := range []string{".ssh", ".CLAUDE", ".codex", "../dir", "x", ".", "~/.state", ".tools/x"} {
+	for _, bad := range []string{
+		".ssh", ".CLAUDE", ".codex", "../dir", "x", ".", "~/.state", ".tools/x",
+		".gcloud", ".GCLOUD", ".aliyun", ".tencentcloud", ".terraform.d", ".helm",
+		".m2", ".gradle", ".cargo", ".netrc", ".git-credentials", ".password-store",
+		".1password", ".cursor", ".CURSOR", ".windsurf", ".gemini", ".opencode",
+		".wecom-agent-dock", ".wecom-agent-bot",
+	} {
 		c.TrustedStateDirs = []string{bad}
 		if c.ValidateForRun() == nil {
 			t.Errorf("accepted invalid state directory %q", bad)
 		}
 	}
+	// State dir matching filepath.Base(c.DataDir) must also be rejected.
+	origDataDir := c.DataDir
+	c.DataDir = filepath.Join(t.TempDir(), ".custom-bot-runtime")
+	c.TrustedStateDirs = []string{".custom-bot-runtime"}
+	if c.ValidateForRun() == nil {
+		t.Error("accepted trusted_state_dirs matching filepath.Base(DataDir)")
+	}
+	c.TrustedStateDirs = []string{".CUSTOM-BOT-RUNTIME"}
+	if c.ValidateForRun() == nil {
+		t.Error("accepted case-variant trusted_state_dirs matching filepath.Base(DataDir)")
+	}
+	c.DataDir = origDataDir
 	c.TrustedStateDirs = []string{".test-state"}
 	c.Access.Positions = map[string]string{"主管": "admin"}
 	if c.ValidateForRun() == nil {

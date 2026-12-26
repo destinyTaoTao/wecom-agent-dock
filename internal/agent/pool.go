@@ -29,44 +29,126 @@ type poolEntry struct {
 // SessionPool maintains a bounded LRU pool of warm PersistentSession processes
 // across active users, automatically reaping idle processes and evicting stale ones.
 type SessionPool struct {
+	mu          sync.Mutex
 	maxSessions int
 	idleTTL     time.Duration
-
-	mu         sync.Mutex
-	closed     bool
-	generation uint64
-	sequence   uint64
-	entries    map[string]*poolEntry
+	closed      bool
+	reapStarted bool
+	generation  uint64
+	sequence    uint64
+	entries     map[string]*poolEntry
+	unpooled    map[*poolEntry]struct{} // active cold-started entries not yet in entries (still tracked for eviction/close)
 
 	hits      atomic.Int64
 	misses    atomic.Int64
 	evictions atomic.Int64
 
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	reapWakeCh chan struct{}
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
-func NewSessionPool(opts PoolOptions) *SessionPool {
+func normalizePoolOptions(opts PoolOptions) PoolOptions {
 	if opts.MaxSessions < 0 {
 		opts.MaxSessions = 0
 	}
 	if opts.IdleTTL <= 0 {
 		opts.IdleTTL = 10 * time.Minute
 	}
+	return opts
+}
+
+func NewSessionPool(opts PoolOptions) *SessionPool {
+	opts = normalizePoolOptions(opts)
 	p := &SessionPool{
 		maxSessions: opts.MaxSessions,
 		idleTTL:     opts.IdleTTL,
 		entries:     make(map[string]*poolEntry),
+		unpooled:    make(map[*poolEntry]struct{}),
+		reapWakeCh:  make(chan struct{}, 1),
 		stopCh:      make(chan struct{}),
 	}
 	if p.maxSessions > 0 {
+		p.reapStarted = true
 		go p.reapLoop()
 	}
 	return p
 }
 
 func (p *SessionPool) Enabled() bool {
-	return p != nil && p.maxSessions > 0
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	enabled := !p.closed && p.maxSessions > 0
+	p.mu.Unlock()
+	return enabled
+}
+
+// UpdateOptions hot-reloads pool capacity and idle TTL without dropping active turns.
+// Shrinking capacity evicts oldest idle entries immediately; setting MaxSessions=0
+// evicts all idle entries and marks active turns stale so they close on completion.
+func (p *SessionPool) UpdateOptions(opts PoolOptions) {
+	if p == nil {
+		return
+	}
+	opts = normalizePoolOptions(opts)
+	var toClose []PersistentSession
+	startReaper := false
+	wakeReaper := false
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	ttlChanged := p.idleTTL != opts.IdleTTL
+	p.maxSessions = opts.MaxSessions
+	p.idleTTL = opts.IdleTTL
+
+	if p.maxSessions == 0 {
+		for k, e := range p.entries {
+			if e.inUse {
+				e.stale = true
+				continue
+			}
+			delete(p.entries, k)
+			toClose = append(toClose, e.session)
+			p.evictions.Add(1)
+		}
+		for e := range p.unpooled {
+			e.stale = true
+		}
+	} else {
+		for len(p.entries) > p.maxSessions {
+			victim := p.oldestIdleLocked()
+			if victim == nil {
+				break
+			}
+			delete(p.entries, victim.key)
+			toClose = append(toClose, victim.session)
+			p.evictions.Add(1)
+		}
+		if !p.reapStarted {
+			p.reapStarted = true
+			startReaper = true
+		} else if ttlChanged {
+			wakeReaper = true
+		}
+	}
+	p.mu.Unlock()
+
+	for _, s := range toClose {
+		_ = s.Close()
+	}
+	if startReaper {
+		go p.reapLoop()
+	} else if wakeReaper {
+		select {
+		case p.reapWakeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (p *SessionPool) Stats() PoolStats {
@@ -74,6 +156,7 @@ func (p *SessionPool) Stats() PoolStats {
 		return PoolStats{}
 	}
 	p.mu.Lock()
+	maxSess := p.maxSessions
 	cur := len(p.entries)
 	inUse := 0
 	for _, e := range p.entries {
@@ -83,8 +166,8 @@ func (p *SessionPool) Stats() PoolStats {
 	}
 	p.mu.Unlock()
 	return PoolStats{
-		Enabled:     p.maxSessions > 0,
-		MaxSessions: p.maxSessions,
+		Enabled:     maxSess > 0,
+		MaxSessions: maxSess,
 		Current:     cur,
 		InUse:       inUse,
 		Idle:        cur - inUse,
@@ -111,6 +194,10 @@ func (p *SessionPool) RunTurn(
 		p.mu.Unlock()
 		return nil, context.Canceled
 	}
+	if p.maxSessions <= 0 {
+		p.mu.Unlock()
+		return nil, ErrNotSent
+	}
 	startGen := p.generation
 	p.mu.Unlock()
 
@@ -124,6 +211,10 @@ func (p *SessionPool) RunTurn(
 	if p.closed {
 		p.mu.Unlock()
 		return nil, context.Canceled
+	}
+	if p.maxSessions <= 0 {
+		p.mu.Unlock()
+		return nil, ErrNotSent
 	}
 	if existing, ok := p.entries[key]; ok {
 		// Reuse only if idle, not stale, current generation, alive, fingerprint matches, and thread matches.
@@ -179,11 +270,13 @@ func (p *SessionPool) RunTurn(
 			_ = sess.Close()
 			return nil, context.Canceled
 		}
-		if p.generation != startGen {
-			// EvictAll bumped generation while OpenSession was running; never pool this session.
+		if p.generation != startGen || p.maxSessions <= 0 {
+			// EvictAll bumped generation or pool was disabled while OpenSession ran; never pool this session.
 			entry.stale = true
 		} else if _, exists := p.entries[key]; !exists && len(p.entries) < p.maxSessions {
 			p.entries[key] = entry
+		} else {
+			p.unpooled[entry] = struct{}{}
 		}
 		p.mu.Unlock()
 	}
@@ -195,24 +288,69 @@ func (p *SessionPool) RunTurn(
 	}
 
 	// Mark idle and keep warm only if still current, non-stale, and pool is open.
+	// Cold-started entries that could not enter while all slots were busy get a
+	// second chance to enter on return (evicting an LRU idle victim if needed).
+	var returnClose []PersistentSession
 	p.mu.Lock()
-	if cur, ok := p.entries[key]; ok && cur == entry && !p.closed && !entry.stale && entry.generation == p.generation {
-		p.sequence++
-		entry.order = p.sequence
-		entry.inUse = false
-		entry.lastUsed = time.Now()
-		p.mu.Unlock()
+	delete(p.unpooled, entry)
+	cur, exists := p.entries[key]
+	if !p.closed && !entry.stale && entry.generation == p.generation && p.maxSessions > 0 {
+		if exists && cur == entry {
+			for len(p.entries) > p.maxSessions {
+				victim := p.oldestIdleLocked()
+				if victim == nil || victim == entry {
+					break
+				}
+				delete(p.entries, victim.key)
+				returnClose = append(returnClose, victim.session)
+				p.evictions.Add(1)
+			}
+			if len(p.entries) <= p.maxSessions {
+				p.sequence++
+				entry.order = p.sequence
+				entry.inUse = false
+				entry.lastUsed = time.Now()
+			} else {
+				delete(p.entries, key)
+				returnClose = append(returnClose, entry.session)
+				p.evictions.Add(1)
+			}
+		} else if !exists {
+			for len(p.entries) >= p.maxSessions {
+				victim := p.oldestIdleLocked()
+				if victim == nil {
+					break
+				}
+				delete(p.entries, victim.key)
+				returnClose = append(returnClose, victim.session)
+				p.evictions.Add(1)
+			}
+			if len(p.entries) < p.maxSessions {
+				p.sequence++
+				entry.order = p.sequence
+				entry.inUse = false
+				entry.lastUsed = time.Now()
+				p.entries[key] = entry
+			} else {
+				returnClose = append(returnClose, entry.session)
+			}
+		} else {
+			returnClose = append(returnClose, entry.session)
+		}
 	} else {
 		removedStale := false
-		if cur, ok := p.entries[key]; ok && cur == entry {
+		if exists && cur == entry {
 			delete(p.entries, key)
 			removedStale = entry.stale || entry.generation != p.generation
 		}
-		p.mu.Unlock()
 		if removedStale {
 			p.evictions.Add(1)
 		}
-		_ = entry.session.Close()
+		returnClose = append(returnClose, entry.session)
+	}
+	p.mu.Unlock()
+	for _, s := range returnClose {
+		_ = s.Close()
 	}
 
 	if res != nil {
@@ -223,6 +361,7 @@ func (p *SessionPool) RunTurn(
 
 func (p *SessionPool) removeAndClose(key string, target *poolEntry) {
 	p.mu.Lock()
+	delete(p.unpooled, target)
 	if cur, ok := p.entries[key]; ok && cur == target {
 		delete(p.entries, key)
 	}
@@ -255,6 +394,11 @@ func (p *SessionPool) Evict(sessionKey string) {
 		delete(p.entries, sessionKey)
 		p.evictions.Add(1)
 	}
+	for u := range p.unpooled {
+		if u.key == sessionKey {
+			u.stale = true
+		}
+	}
 	p.mu.Unlock()
 	if ok {
 		_ = e.session.Close()
@@ -275,6 +419,11 @@ func (p *SessionPool) EvictPrefix(prefix string) int {
 			delete(p.entries, k)
 			closing = append(closing, e.session)
 			p.evictions.Add(1)
+		}
+	}
+	for u := range p.unpooled {
+		if strings.HasPrefix(u.key, prefix) {
+			u.stale = true
 		}
 	}
 	p.mu.Unlock()
@@ -323,6 +472,11 @@ func (p *SessionPool) EvictUserAllChats(userID string) int {
 			p.evictions.Add(1)
 		}
 	}
+	for u := range p.unpooled {
+		if sessionKeyMatchesUser(u.key, userID) {
+			u.stale = true
+		}
+	}
 	p.mu.Unlock()
 	for _, s := range closing {
 		_ = s.Close()
@@ -352,6 +506,12 @@ func (p *SessionPool) EvictAll() int {
 		closing = append(closing, e.session)
 		p.evictions.Add(1)
 	}
+	for u := range p.unpooled {
+		if !u.stale {
+			u.stale = true
+			markedStale++
+		}
+	}
 	p.mu.Unlock()
 	for _, s := range closing {
 		_ = s.Close()
@@ -359,20 +519,37 @@ func (p *SessionPool) EvictAll() int {
 	return len(closing) + markedStale
 }
 
-func (p *SessionPool) reapLoop() {
-	interval := p.idleTTL / 3
+func reapIntervalForTTL(ttl time.Duration) time.Duration {
+	interval := ttl / 3
 	if interval < 15*time.Second {
 		interval = 15 * time.Second
 	}
 	if interval > time.Minute {
 		interval = time.Minute
 	}
+	return interval
+}
+
+func (p *SessionPool) reapLoop() {
+	p.mu.Lock()
+	interval := reapIntervalForTTL(p.idleTTL)
+	p.mu.Unlock()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-p.stopCh:
 			return
+		case <-p.reapWakeCh:
+			p.mu.Lock()
+			nextInterval := reapIntervalForTTL(p.idleTTL)
+			p.mu.Unlock()
+			if nextInterval != interval {
+				interval = nextInterval
+				ticker.Reset(interval)
+			}
+			p.reapIdle()
 		case <-ticker.C:
 			p.reapIdle()
 		}
@@ -380,9 +557,9 @@ func (p *SessionPool) reapLoop() {
 }
 
 func (p *SessionPool) reapIdle() {
-	cutoff := time.Now().Add(-p.idleTTL)
 	var expired []PersistentSession
 	p.mu.Lock()
+	cutoff := time.Now().Add(-p.idleTTL)
 	for k, e := range p.entries {
 		if !e.inUse && (e.stale || e.generation != p.generation || e.lastUsed.Before(cutoff) || !e.session.Alive()) {
 			delete(p.entries, k)
@@ -411,6 +588,10 @@ func (p *SessionPool) Close() {
 		for k, e := range p.entries {
 			delete(p.entries, k)
 			all = append(all, e.session)
+		}
+		for u := range p.unpooled {
+			delete(p.unpooled, u)
+			all = append(all, u.session)
 		}
 		p.mu.Unlock()
 		for _, s := range all {

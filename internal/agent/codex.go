@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
 type CodexAdapter struct {
@@ -64,7 +65,7 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 	}
 
 	if req.scoped() {
-		args = append(args, "--ignore-rules", "--strict-config", "-c", `approval_policy="never"`)
+		args = append(args, "--ignore-rules", "--strict-config")
 	} else {
 		switch strings.ToLower(strings.TrimSpace(cfg.SandboxMode)) {
 		case "read-only":
@@ -79,10 +80,16 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 			} else {
 				args = append(args, "--sandbox", "workspace-write", "-c", `approval_policy="never"`)
 			}
+		case "danger-full-access":
+			if isResume {
+				args = append(args, "-c", `sandbox_mode="danger-full-access"`, "-c", `approval_policy="never"`)
+			} else {
+				args = append(args, "--sandbox", "danger-full-access", "-c", `approval_policy="never"`)
+			}
 		case "yolo":
 			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 		default:
-			args = append(args, "-c", `sandbox_mode="read-only"`)
+			args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
 		}
 	}
 
@@ -212,10 +219,15 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 						phase, _ := item["phase"].(string)
 						if phase == "commentary" {
 							if emit != nil {
-								emit(Event{Kind: EventStage, Stage: "💭 正在汇总排查线索并组织结论"})
+								emit(Event{Kind: EventStage, Stage: codexCommentaryStage(txt)})
 							}
 						} else {
 							finalMsgs = append(finalMsgs, txt)
+							if emit != nil {
+								if preview := wecom.RedactSecrets(strings.TrimSpace(strings.Join(finalMsgs, "\n\n"))); preview != "" {
+									emit(Event{Kind: EventPreview, Text: preview})
+								}
+							}
 						}
 					}
 				case "reasoning":
@@ -269,6 +281,26 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 		return res, errors.New("codex exited before turn.completed")
 	}
 	return res, nil
+}
+
+func codexCommentaryStage(txt string) string {
+	cleaned := wecom.RedactSecrets(txt)
+	firstLine := ""
+	for _, rawLine := range strings.Split(cleaned, "\n") {
+		line := strings.Join(strings.Fields(strings.TrimSpace(rawLine)), " ")
+		if line != "" {
+			firstLine = line
+			break
+		}
+	}
+	if firstLine == "" {
+		return "💭 正在汇总排查线索并组织结论"
+	}
+	runes := []rune(firstLine)
+	if len(runes) > 78 {
+		firstLine = string(runes[:77]) + "…"
+	}
+	return "💭 " + firstLine
 }
 
 func codexStageFromItem(item map[string]any) string {

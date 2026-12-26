@@ -63,8 +63,13 @@ type TurnRequest struct {
 	ReadOnlyMCP          map[string]config.ReadOnlyServer
 	DropEnvVars          []string // env var names only (never values) stripped from scoped CLI subprocesses
 	TrustedGroup         bool     // true when config group_mode=trusted grants local troubleshooting skills in company-internal chats
+	AdminElevated        bool     // true only when admin explicitly runs /exec or active /takeover in a group (Engine clears for non-admins)
 	StateDirs            []string // dedicated user-home subdirectories for trusted skill state
 	SkillExcludePrefixes []string // optional prefixes excluded from live skill mirroring in trusted group mode
+	PrivilegedSkills     []string // admin-only skill patterns (hidden in scoped mode, never delegable)
+	DelegableSkills      []string // delegable skill patterns (hidden until explicitly granted)
+	GrantedSkills        []string // active delegated skill names granted for this scoped turn
+	DocNames             []string // optional archived docs/ filenames (synced to PromptInput.DocNames when empty)
 	OnPreview            func(text string)
 	Agent                string // codex | claude | opencode | future adapters
 	SessionKey           string // "<chat_id>:<user_id>:<agent>" for warm pool lookup

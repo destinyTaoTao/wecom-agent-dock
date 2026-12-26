@@ -184,3 +184,156 @@ func TestValidateHealthAddr(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminTakeoverSkillTiersAndDropEnvConfig(t *testing.T) {
+	// Defaults from DefaultConfig & Parse when fields are omitted.
+	yamlMinimal := `
+bots:
+  - name: main
+    bot_id: "b1"
+    bot_secret: "s1"
+`
+	cfg, err := Parse([]byte(yamlMinimal))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if err := cfg.ValidateForRun(); err != nil {
+		t.Fatalf("ValidateForRun failed: %v", err)
+	}
+	if cfg.AdminGroupTakeover {
+		t.Fatal("admin_group_takeover must default to false")
+	}
+	if cfg.AdminTakeoverMaxMinutes != DefaultAdminTakeoverMaxMinutes {
+		t.Fatalf("expected default admin_takeover_max_minutes=%d, got %d", DefaultAdminTakeoverMaxMinutes, cfg.AdminTakeoverMaxMinutes)
+	}
+	if cfg.Agents.Claude.AdminInjectReadOnlyMCP {
+		t.Fatal("agents.claude.admin_inject_read_only_mcp must default to false")
+	}
+
+	// Explicit YAML parsing for all new fields.
+	yamlFull := `
+admin_group_takeover: true
+admin_takeover_max_minutes: 30
+privileged_skills:
+  - "ops-git-*"
+  - "ops-release-upgrade"
+delegable_skills:
+  - "ops-ci-deploy"
+  - "ops-config-*"
+trusted_drop_env_vars:
+  - "CORP_INTERNAL_SECRET"
+  - "_EXTRA_TOKEN_2"
+agents:
+  claude:
+    admin_inject_read_only_mcp: true
+bots:
+  - name: main
+    bot_id: "b1"
+    bot_secret: "s1"
+`
+	cfgFull, err := Parse([]byte(yamlFull))
+	if err != nil {
+		t.Fatalf("Parse full failed: %v", err)
+	}
+	if err := cfgFull.ValidateForRun(); err != nil {
+		t.Fatalf("ValidateForRun full failed: %v", err)
+	}
+	if !cfgFull.AdminGroupTakeover || cfgFull.AdminTakeoverMaxMinutes != 30 || !cfgFull.Agents.Claude.AdminInjectReadOnlyMCP {
+		t.Fatalf("unexpected parsed takeover/claude fields: %+v", cfgFull)
+	}
+	if len(cfgFull.PrivilegedSkills) != 2 || len(cfgFull.DelegableSkills) != 2 || len(cfgFull.TrustedDropEnvVars) != 2 {
+		t.Fatalf("unexpected skill/drop slices: priv=%v deleg=%v drop=%v", cfgFull.PrivilegedSkills, cfgFull.DelegableSkills, cfgFull.TrustedDropEnvVars)
+	}
+
+	// AdminTakeoverMaxMinutes range validation (1..60).
+	for _, badMin := range []int{-5, 0, 61, 120} {
+		c := DefaultConfig()
+		c.Bots = []BotConfig{{Name: "one", BotID: "b1", BotSecret: "s1"}}
+		c.AdminTakeoverMaxMinutes = badMin
+		if c.ValidateForRun() == nil {
+			t.Errorf("expected admin_takeover_max_minutes=%d to be rejected", badMin)
+		}
+	}
+	for _, okMin := range []int{1, 15, 60} {
+		c := DefaultConfig()
+		c.Bots = []BotConfig{{Name: "one", BotID: "b1", BotSecret: "s1"}}
+		c.AdminTakeoverMaxMinutes = okMin
+		if err := c.ValidateForRun(); err != nil {
+			t.Errorf("expected admin_takeover_max_minutes=%d to pass, got %v", okMin, err)
+		}
+	}
+
+	// PrivilegedSkills & DelegableSkills pattern validation.
+	for _, badPat := range []string{"", " ", "*", "**", "a**", "a*b", "*foo", "a/b", `a\b`, "../x", "a..b", ".hidden", ".hidden*", "-flag", "foo bar", " foo", "foo ", "foo?", "foo[0]"} {
+		if ValidSkillPattern(badPat) {
+			t.Errorf("ValidSkillPattern(%q) = true, want false", badPat)
+		}
+		c1 := DefaultConfig()
+		c1.Bots = []BotConfig{{Name: "one", BotID: "b1", BotSecret: "s1"}}
+		c1.PrivilegedSkills = []string{badPat}
+		if c1.ValidateForRun() == nil {
+			t.Errorf("ValidateForRun accepted invalid privileged_skills pattern %q", badPat)
+		}
+		c2 := DefaultConfig()
+		c2.Bots = []BotConfig{{Name: "one", BotID: "b1", BotSecret: "s1"}}
+		c2.DelegableSkills = []string{badPat}
+		if c2.ValidateForRun() == nil {
+			t.Errorf("ValidateForRun accepted invalid delegable_skills pattern %q", badPat)
+		}
+	}
+
+	// TrustedDropEnvVars validation.
+	for _, badEnv := range []string{"", " ", "1ABC", "FOO=BAR", "FOO-BAR", "*TOKEN*", "${SECRET}", " FOO", "FOO ", "FOO.BAR"} {
+		if ValidEnvVarName(badEnv) {
+			t.Errorf("ValidEnvVarName(%q) = true, want false", badEnv)
+		}
+		c := DefaultConfig()
+		c.Bots = []BotConfig{{Name: "one", BotID: "b1", BotSecret: "s1"}}
+		c.TrustedDropEnvVars = []string{badEnv}
+		if c.ValidateForRun() == nil {
+			t.Errorf("ValidateForRun accepted invalid trusted_drop_env_vars %q", badEnv)
+		}
+	}
+	for _, okEnv := range []string{"A", "_PRIVATE", "CORP_SECRET_1", "lower_var"} {
+		if !ValidEnvVarName(okEnv) {
+			t.Errorf("ValidEnvVarName(%q) = false, want true", okEnv)
+		}
+	}
+}
+
+func TestMatchSkillPattern(t *testing.T) {
+	patterns := []string{"ops-git-*", "ops-ci-deploy", "k8s.io_ops*", "Tool.V2"}
+	cases := []struct {
+		name string
+		pats []string
+		want bool
+	}{
+		{"ops-git-push", patterns, true},
+		{"OPS-GIT-COMMIT-PUSH", patterns, true},
+		{"ops-git-", patterns, true},
+		{"ops-git", patterns, false},
+		{"ops-ci-deploy", patterns, true},
+		{"OPS-CI-DEPLOY", patterns, true},
+		{"ops-ci-deploy-extra", patterns, false},
+		{"k8s.io_ops-apply", patterns, true},
+		{"tool.v2", patterns, true},
+		{"regular-logs-query", patterns, false},
+		// Invalid patterns must never match even if passed unvalidated.
+		{"anything", []string{"*"}, false},
+		{"anything", []string{""}, false},
+		{"anything", []string{"a/b*", "../anything"}, false},
+		// Invalid skill names must never match.
+		{"", patterns, false},
+		{" ops-git-push", patterns, false},
+		{".ops-git-push", patterns, false},
+		{"ops-git-push/sub", patterns, false},
+		{`ops-git-push\sub`, patterns, false},
+		{"ops-git-..push", patterns, false},
+		{"ops-git-*", patterns, false},
+	}
+	for _, tc := range cases {
+		if got := MatchSkillPattern(tc.name, tc.pats); got != tc.want {
+			t.Errorf("MatchSkillPattern(%q, %v) = %v, want %v", tc.name, tc.pats, got, tc.want)
+		}
+	}
+}

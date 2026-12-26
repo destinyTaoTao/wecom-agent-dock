@@ -8,13 +8,82 @@ import (
 	"strings"
 )
 
+type canonicalCacheResult struct {
+	path string
+	ok   bool
+}
+
+// pathCanonicalizer deduplicates expensive EvalSymlinks / Abs calls within a
+// single Codex permission computation pass.
+type pathCanonicalizer struct {
+	cache map[string]canonicalCacheResult
+}
+
+func newPathCanonicalizer() *pathCanonicalizer {
+	return &pathCanonicalizer{cache: make(map[string]canonicalCacheResult, 64)}
+}
+
+func (c *pathCanonicalizer) canonical(p string) (string, bool) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", false
+	}
+	key := normalizePathForCompare(p)
+	if res, hit := c.cache[key]; hit {
+		return res.path, res.ok
+	}
+	resolved, ok := canonicalPath(p)
+	c.cache[key] = canonicalCacheResult{path: resolved, ok: ok}
+	if ok {
+		c.cache[normalizePathForCompare(resolved)] = canonicalCacheResult{path: resolved, ok: true}
+	}
+	return resolved, ok
+}
+
+func (c *pathCanonicalizer) expandVariants(paths ...string) []string {
+	seen := make(map[string]struct{}, len(paths)*2)
+	out := make([]string, 0, len(paths)*2)
+	add := func(p string) {
+		norm := normalizePathForCompare(p)
+		if norm == "" {
+			return
+		}
+		if _, ok := seen[norm]; ok {
+			return
+		}
+		seen[norm] = struct{}{}
+		out = append(out, p)
+	}
+	for _, raw := range paths {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(raw); err == nil {
+			add(filepath.Clean(abs))
+		} else {
+			add(filepath.Clean(raw))
+		}
+		if realPath, ok := c.canonical(raw); ok {
+			add(realPath)
+		}
+	}
+	return out
+}
+
 // grantCodexWrites is the only place that expands a trusted group's write scope.
 // It receives the actual mirror for this session, not the entire skill root.
 func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir, source, dir string, mirroredSkills map[string]string) {
+	r.grantCodexWritesForOS(runtime.GOOS == "windows", paths, user, botDataDir, source, dir, mirroredSkills)
+}
+
+func (r TurnRequest) grantCodexWritesForOS(isWindows bool, paths map[string]string, user, botDataDir, source, dir string, mirroredSkills map[string]string) {
+	pc := newPathCanonicalizer()
+
 	// Parent/container roots may host legitimate writable subdirs (single
 	// mirrored skills, configured runtime state, isolated CODEX_HOME), so block only
 	// grants that equal or enclose these containers as a whole.
-	noEncloseContainers := expandProtectedVariants(
+	noEncloseContainers := pc.expandVariants(
 		user,
 		botDataDir,
 		source,
@@ -26,9 +95,11 @@ func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir,
 		filepath.Join(botDataDir, "private"),
 	)
 	// Strictly read-only core trees (all groups & their worktrees/docs, active
-	// repos/worktrees, related business dirs, curated restricted skills, and
-	// excluded skills) must never be equal to, ancestors of, OR descendants of
-	// any write grant — including isolated CODEX_HOME.
+	// repos/worktrees, related business dirs, curated restricted skills, and all
+	// ungranted hidden skills) must never be equal to, ancestors of, OR descendants
+	// of any write grant — including isolated CODEX_HOME.
+	hiddenSkillRaw := collectExcludedSkillPaths(user, source, r.skillPolicy())
+	hiddenSkillVariants := pc.expandVariants(hiddenSkillRaw...)
 	coreRaw := []string{
 		filepath.Join(botDataDir, "groups"),
 		r.GroupDir,
@@ -36,8 +107,16 @@ func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir,
 		filepath.Join(botDataDir, "skills"),
 	}
 	coreRaw = append(coreRaw, r.ExtraDirs...)
-	coreRaw = append(coreRaw, collectExcludedSkillPaths(user, source, r.SkillExcludePrefixes)...)
-	coreReadOnlyTrees := expandProtectedVariants(coreRaw...)
+	coreRaw = append(coreRaw, hiddenSkillRaw...)
+	coreReadOnlyTrees := pc.expandVariants(coreRaw...)
+
+	// On macOS/Linux, explicitly mark every ungranted hidden skill path as "deny"
+	// so even symlinks resolving outside user home stay physically unreadable.
+	if !isWindows {
+		for _, hp := range hiddenSkillVariants {
+			paths[filepath.ToSlash(hp)] = "deny"
+		}
+	}
 
 	// Business repository roots (bound/configured origins and ProjectRoot) must
 	// ALWAYS stay protected even when botDataDir OR the user's home directory
@@ -56,10 +135,10 @@ func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir,
 	if pr := strings.TrimSpace(r.PromptInput.ProjectRoot); pr != "" {
 		repoRaw = append(repoRaw, pr)
 	}
-	repoReadOnlyTrees := expandProtectedVariants(repoRaw...)
-	privateRootVariants := expandProtectedVariants(filepath.Join(botDataDir, "private"))
-	userReal, userRealOK := canonicalPath(user)
-	userVariants := expandProtectedVariants(user)
+	repoReadOnlyTrees := pc.expandVariants(repoRaw...)
+	privateRootVariants := pc.expandVariants(filepath.Join(botDataDir, "private"))
+	userReal, userRealOK := pc.canonical(user)
+	userVariants := pc.expandVariants(user)
 
 	isStrictDescendantOfAny := func(p string, roots []string) bool {
 		normP := normalizePathForCompare(p)
@@ -97,24 +176,24 @@ func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir,
 			{".claude", "skills"},
 		} {
 			expected := filepath.Clean(filepath.Join(append([]string{userReal}, rel...)...))
-			if realRoot, ok := canonicalPath(expected); ok && normalizePathForCompare(realRoot) == normalizePathForCompare(expected) {
+			if realRoot, ok := pc.canonical(expected); ok && normalizePathForCompare(realRoot) == normalizePathForCompare(expected) {
 				trustedUserSkillRoots = append(trustedUserSkillRoots, realRoot)
 			}
 		}
-		if srcReal, ok := canonicalPath(source); ok && isPathSameOrAncestor(userReal, srcReal) {
+		if srcReal, ok := pc.canonical(source); ok && isPathSameOrAncestor(userReal, srcReal) {
 			expected := filepath.Clean(filepath.Join(srcReal, "skills"))
-			if realRoot, ok := canonicalPath(expected); ok && normalizePathForCompare(realRoot) == normalizePathForCompare(expected) {
+			if realRoot, ok := pc.canonical(expected); ok && normalizePathForCompare(realRoot) == normalizePathForCompare(expected) {
 				trustedUserSkillRoots = append(trustedUserSkillRoots, realRoot)
 			}
 		}
 		for _, name := range r.StateDirs {
 			expected := filepath.Clean(filepath.Join(userReal, name))
-			if realState, ok := canonicalPath(expected); ok && normalizePathForCompare(realState) == normalizePathForCompare(expected) {
+			if realState, ok := pc.canonical(expected); ok && normalizePathForCompare(realState) == normalizePathForCompare(expected) {
 				trustedUserStateDirs = append(trustedUserStateDirs, realState)
 			}
 		}
 		expectedUserTmp := filepath.Clean(filepath.Join(userReal, "AppData", "Local", "Temp"))
-		if realTmp, ok := canonicalPath(expectedUserTmp); ok && normalizePathForCompare(realTmp) == normalizePathForCompare(expectedUserTmp) {
+		if realTmp, ok := pc.canonical(expectedUserTmp); ok && normalizePathForCompare(realTmp) == normalizePathForCompare(expectedUserTmp) {
 			trustedUserTempRoots = append(trustedUserTempRoots, realTmp)
 		}
 	}
@@ -183,7 +262,7 @@ func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir,
 	}
 
 	// Permit writes to runtime state/temp dirs AND every active mirrored
-	// (non-excluded) self-learning skill directory whose resolved real path
+	// (allowed / granted) self-learning skill directory whose resolved real path
 	// stays strictly outside all protected business trees.
 	type writeCandidate struct {
 		path          string
@@ -195,7 +274,7 @@ func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir,
 	}
 	// Unix temp directories may be shared by all users. The provider uses
 	// its own <CODEX_HOME>/tmp there, covered by the private home grant.
-	if runtime.GOOS == "windows" {
+	if isWindows {
 		writeCandidates = append(writeCandidates, writeCandidate{path: os.TempDir(), kind: candKindTemp})
 	}
 	for _, name := range r.StateDirs {
@@ -229,7 +308,7 @@ func (r TurnRequest) grantCodexWrites(paths map[string]string, user, botDataDir,
 				continue
 			}
 		}
-		realWP, ok := canonicalPath(absWP)
+		realWP, ok := pc.canonical(absWP)
 		if !ok {
 			continue
 		}
