@@ -27,14 +27,20 @@ const (
 // A warm process may span many messages, but its file capability lasts
 // exactly one SendTurn. Expose a read-only snapshot to concurrent MCP calls.
 type turnFiles struct {
-	files, images []string
-	docs          map[string]bool
+	trusted, admin bool
+	scopes         map[string]bool
+	files, images  []string
+	docs           map[string]bool
 }
 type turnResources struct{ active atomic.Pointer[turnFiles] }
 
 func (a *turnResources) set(req TurnRequest) {
 	current := &turnFiles{files: slices.Clone(req.FilePaths), images: slices.Clone(req.ImagePaths)}
-	if req.trustedOperator() && req.TrustedLarkDocsAs != "" {
+	current.trusted, current.admin = req.trustedOperator(), req.PromptInput.IsAdmin
+	if current.trusted {
+		current.scopes = queryScopes(req.ReadOnlyMCP)
+	}
+	if current.trusted && req.TrustedLarkDocsAs != "" {
 		current.docs = turnDocuments(req.PromptInput)
 	}
 	a.active.Store(current)

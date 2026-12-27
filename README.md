@@ -93,7 +93,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Act
 | 已授权的 `trusted` 群成员 | 额外加载允许的原生技能。可单独接入飞书文档和管理员审查过的查询脚本 |
 | 管理员私聊 | 使用本机 CLI 的技能、MCP 和配置的权限模式。群内原生接管需另外开启，默认关闭 |
 
-普通群聊不开放通用 Shell、构建、改库、改代码或 Git 推送入口。网关保留获准技能的原文件。需要执行脚本的技能要登记具体只读入口。**脚本以运行账号执行，数据源也必须使用只读账号。** 建议单独建立低权限系统账号，避免将个人凭据交给群聊。
+普通群聊不开放通用 Shell、构建、改库、改代码或 Git 推送入口。网关保留获准技能的原文件。只用 MCP 的技能无需登记脚本。需要 Python 时，可[一次接入一组查询](docs/GETTING_STARTED.md#需要运行脚本的技能)，用 `skills -config config.yaml` 离线核对版本和权限。**脚本以运行账号执行，数据源也必须使用只读账号。** 建议单独建立低权限系统账号，避免将个人凭据交给群聊。
 
 群回复所有成员可见，`access.raw_roles` 默认为空。模型会接收本次问题和用到的上下文，接入前请确认代码和数据的使用范围。[技能、飞书与 MCP](docs/GETTING_STARTED.md#技能和工具) · [权限和存储](docs/GETTING_STARTED.md#权限与数据边界) · [上线验收](docs/GETTING_STARTED.md#验收清单)
 

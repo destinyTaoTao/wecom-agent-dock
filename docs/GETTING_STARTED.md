@@ -297,7 +297,44 @@ trusted_lark_docs_as: "bot"
 
 ### 需要运行脚本的技能
 
-保留原始技能说明不等于放行其中的每条操作。需要调用脚本时，优先使用已有的只读 MCP。确实需要在本机执行的查询，可由管理员逐个核实脚本源码、依赖、缓存路径和上游账号，再登记入口。
+只读文档或调用已有 MCP 的技能直接使用原有流程。排查步骤需要 Python 时，可以一次接入一组查询。主配置只引用本机管理员维护的技能包，路径相对主配置文件。不要从群消息、代码仓库或技能说明里自动加载权限。
+
+```yaml
+group_mode: trusted
+trusted_skill_packs: ["private/diagnostics.yaml"]
+```
+
+下面是 `private/diagnostics.yaml` 的示例。假设已安装 `diagnose`，且两个只读 MCP 的 `scopes` 首项分别为 `test1` 和 `test2`。复核脚本、依赖、凭据和缓存位置后，用 `wecom-agent-dock skills -inspect diagnose` 的输出替换示例的 `code_sha256`。
+
+```yaml
+version: 1
+skills:
+  diagnose:
+    code_sha256: "<审核后填写本机代码摘要>"
+    actions:
+      log_page:
+        description: 按服务查最近一页日志
+        script: adapters/logs/scripts/read.py
+        args: ["--env", "{env}", "--service", "{service}", "--limit", "50"]
+        params:
+          env: {type: environment, values: [test1, test2]}
+          service: {type: name}
+          level: {flag: --level, values: [WARN, ERROR]}
+      trace:
+        description: 按跟踪号查调用链
+        script: scripts/trace.py
+        args: ["--trace-id", "{trace_id}"]
+        params:
+          trace_id: {type: trace}
+        admin_only: true
+```
+
+- 用 `wecom-agent-dock skills -config config.yaml` 检查本机安装、入口和 MCP 配置。写入主配置前可以加 `-pack private/diagnostics.yaml` 预检。两处重复引用会被拒绝。检查不启动模型、读取企微凭据文件、打开数据库或连接外部服务。
+- 同一个包可列多个技能，动作名全局唯一。工具名是 `query_` 加动作名。`args` 里的占位符必填。带 `flag` 的可选参数只在有值时追加。`values` 限定枚举值，`environment` 还要与本轮路由匹配，没选中环境就不开放该动作。`admin_only` 仅允许管理员在受信群调用，群内回答仍对所有人可见。
+- 参数默认为简单标识符。`name` 只接收英文字母、数字、下划线和连字符，适合服务名。只有这种类型可嵌在固定参数内。`trace` 还接受点、冒号和 `^`，`milliseconds` 用毫秒时间戳，`datetime` 用 `YYYY-MM-DD HH:MM:SS`。需要 `--out` 的脚本可设置 `output_json: true`，由网关分配一次性 JSON 输出文件，读取后清理。
+- 每次调用前重新计算技能目录内脚本及常见可执行文件的摘要。辅助模块增删或升级后会暂停相关调用，复核变更后更新摘要并 `/reload`。Markdown 笔记和缓存变动不要求重新登记。摘要不覆盖解释器、外部依赖、连接配置和系统权限。用专用运行账号和只读服务凭据限制这些资源。
+
+只有一两个简单查询时也可沿用 `trusted_queries`，这种写法默认不锁定代码版本。
 
 ```yaml
 group_mode: trusted

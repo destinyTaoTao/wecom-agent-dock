@@ -132,6 +132,17 @@ func TestGuideConfigurationExamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, m := range blocks[2:] {
+		if bytes.HasPrefix(m[1], []byte("version: 1\n")) || bytes.HasPrefix(m[1], []byte("version: 1\r\n")) {
+			pack := filepath.Join(home, "diagnostics.yaml")
+			body := bytes.ReplaceAll(m[1], []byte("<审核后填写本机代码摘要>"), bytes.Repeat([]byte("a"), 64))
+			if err := os.WriteFile(pack, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.DefaultConfig().ImportSkillPack(pack); err != nil {
+				t.Errorf("pack example %d: %v", i+3, err)
+			}
+			continue
+		}
 		cfg, err := config.Parse(m[1])
 		if err != nil {
 			t.Errorf("example %d: %v", i+3, err)

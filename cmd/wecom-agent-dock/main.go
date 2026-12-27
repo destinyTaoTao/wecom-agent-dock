@@ -32,6 +32,8 @@ func main() {
 			os.Exit(cmdRun(os.Args[2:]))
 		case "check":
 			os.Exit(cmdCheck(os.Args[2:]))
+		case "skills":
+			os.Exit(cmdSkills(os.Args[2:], os.Stdout))
 		case "stats":
 			os.Exit(cmdStats(os.Args[2:]))
 		case "init-config":
@@ -53,6 +55,8 @@ func printUsage() {
 Usage:
   wecom-agent-dock [run] [-config config.yaml]      Start the WeCom WebSocket bot
   wecom-agent-dock check [-config config.yaml]      Verify config, SQLite, git, and agent CLIs
+  wecom-agent-dock skills [-config config.yaml] [-pack actions.yaml] [-inspect name]
+                                                   Check local skill policy without running tools
   wecom-agent-dock stats [-config config.yaml]      Show recent usage, latency, tokens, and feedback
   wecom-agent-dock init-config [-out config.yaml]   Create a starter config.yaml
   wecom-agent-dock version                          Print version`)

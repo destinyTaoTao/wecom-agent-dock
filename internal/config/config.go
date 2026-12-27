@@ -52,6 +52,7 @@ type Config struct {
 	RepoPatterns                []string                  `yaml:"repo_patterns"`
 	Access                      AccessConfig              `yaml:"access"`
 	TrustedLarkDocsAs           string                    `yaml:"trusted_lark_docs_as"`
+	TrustedSkillPacks           []string                  `yaml:"trusted_skill_packs"`
 	TrustedQueries              map[string]TrustedQuery   `yaml:"trusted_queries"`
 	TrustedStateDirs            []string                  `yaml:"trusted_state_dirs"`
 	ReadOnlySkills              map[string]string         `yaml:"read_only_skills"`
@@ -266,12 +267,25 @@ func DefaultConfig() *Config {
 	}
 }
 
-func Load(path string) (*Config, error) {
+// LoadPolicy expands configured local packs, without opening credentials files,
+// connecting to any service or touching the bot's database.
+func LoadPolicy(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
 	cfg, err := Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.loadSkillPacks(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func Load(path string) (*Config, error) {
+	cfg, err := LoadPolicy(path)
 	if err != nil {
 		return nil, err
 	}
@@ -720,34 +734,8 @@ func (c *Config) ValidateForRun() error {
 		}
 	}
 	for name, server := range c.ReadOnlyMCP {
-		if !validMCPServerName(name) || strings.EqualFold(name, "dock_read") {
-			return errors.New("config: invalid read_only_mcp server name")
-		}
-		if k := server.BearerEnv; k != "" && (!AllowedBearer(name, k) || strings.TrimSpace(os.Getenv(k)) == "") {
-			return errors.New("config: unsupported or missing read_only_mcp bearer environment variable")
-		}
-		for _, sc := range server.Scopes {
-			if strings.TrimSpace(sc) == "" {
-				return errors.New("config: empty read_only_mcp scope")
-			}
-		}
-		if !validEndpoint(server.URL, "http") || len(server.Tools) == 0 {
-			return fmt.Errorf("config: read_only_mcp.%s 需要 HTTPS 地址和明确的工具列表，仅回环地址可使用 HTTP", name)
-		}
-		for _, tool := range server.Tools {
-			if UnsafeMCPTool(tool) {
-				return fmt.Errorf("config: %s.%s is not allowed in read_only_mcp", name, tool)
-			}
-		}
-		seenTools := map[string]bool{}
-		for _, tool := range append(append([]string{}, server.Tools...), server.DisabledTools...) {
-			if seenTools[tool] {
-				return errors.New("config: duplicate or conflicting MCP tool")
-			}
-			seenTools[tool] = true
-			if tool == "" || strings.Contains(tool, "__") || strings.Trim(tool, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
-				return errors.New("config: exact MCP tool names required")
-			}
+		if err := server.Validate(name); err != nil {
+			return err
 		}
 	}
 	seenName := make(map[string]bool)
@@ -841,4 +829,40 @@ func normalizeDMPolicy(raw string) string {
 	default:
 		return DefaultDMPolicy
 	}
+}
+
+// Validate performs the same local server checks for diagnostics and startup.
+// It never opens an upstream connection.
+func (server ReadOnlyServer) Validate(name string) error {
+	if !validMCPServerName(name) || strings.EqualFold(name, "dock_read") {
+		return errors.New("config: invalid read_only_mcp server name")
+	}
+	if !validEndpoint(server.URL, "http") || len(server.Tools) == 0 {
+		return fmt.Errorf("config: read_only_mcp.%s 需要 HTTPS 地址和明确的工具列表，仅回环地址可使用 HTTP", name)
+	}
+	if k := server.BearerEnv; k != "" && (!AllowedBearer(name, k) || strings.TrimSpace(os.Getenv(k)) == "") {
+		return errors.New("config: unsupported or missing read_only_mcp bearer environment variable")
+	}
+	for _, sc := range server.Scopes {
+		if strings.TrimSpace(sc) == "" {
+			return errors.New("config: empty read_only_mcp scope")
+		}
+	}
+	for _, tool := range server.Tools {
+		if UnsafeMCPTool(tool) {
+			return fmt.Errorf("config: %s contains a tool that is not allowed in read_only_mcp", name)
+		}
+	}
+	seenTools := map[string]bool{}
+	for _, tool := range append(append([]string{}, server.Tools...), server.DisabledTools...) {
+		if seenTools[tool] {
+			return errors.New("config: duplicate or conflicting MCP tool")
+		}
+		seenTools[tool] = true
+		if tool == "" || strings.Contains(tool, "__") || strings.Trim(tool, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != "" {
+			return errors.New("config: exact MCP tool names required")
+		}
+	}
+
+	return nil
 }

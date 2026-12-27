@@ -107,23 +107,25 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 			},
 		}
 	}
+	scopes := queryScopes(r.ReadOnlyMCP)
 	for name, q := range r.TrustedQueries {
 		dir := visible[q.Skill]
-		if dir == "" || q.Validate() != nil {
+		if dir == "" || q.Validate() != nil || q.AdminOnly && !r.PromptInput.IsAdmin {
+			continue
+		}
+		params, ok := queryParams(q, scopes)
+		if !ok {
 			continue
 		}
 		tool := "query_" + name
 		tools[tool] = localTool{
-			description: "Read-only entry for " + q.Skill + ". " + q.Description, required: q.Fields(),
+			description: "Read-only entry for " + q.Skill + " (" + q.Script + "). " + q.Description,
+			required:    q.Fields(), optional: q.OptionalFields(), params: params,
 			run: func(ctx context.Context, values map[string]string) (string, error) {
-				if active.active.Load() == nil {
+				if !active.active.Load().allowsQuery(q, values) {
 					return "", fs.ErrPermission
 				}
-				binary, args, err := skillCommand(dir, q, values)
-				if err != nil {
-					return "", err
-				}
-				return runLookup(ctx, id, tool, binary, dir, args, drop)
+				return runSkillQuery(ctx, id, tool, dir, q, values, drop)
 			},
 		}
 	}
@@ -134,11 +136,9 @@ func skillCommand(dir string, q config.TrustedQuery, values map[string]string) (
 	if err != nil {
 		return "", nil, fs.ErrInvalid
 	}
-	entry := filepath.Join(dir, filepath.FromSlash(q.Script))
-	real, ok := canonicalPath(entry)
-	info, err := os.Lstat(entry)
-	if !ok || err != nil || !info.Mode().IsRegular() || normalizePathForCompare(real) != normalizePathForCompare(entry) || !isPathSameOrAncestor(dir, real) {
-		return "", nil, errQueryUnavailable
+	real, err := skillEntry(dir, q)
+	if err != nil {
+		return "", nil, err
 	}
 	return queryPython(), append([]string{"-B", "-X", "utf8", real}, tail...), nil
 }
@@ -163,14 +163,22 @@ func (w *lookupOutput) Write(p []byte) (int, error) {
 // This runs only locally reviewed code. Never interpret a shell string or
 // let a caller specify a binary, script path, flags or working directory.
 func runLookup(ctx context.Context, id [32]byte, tool, binary, dir string, args, drop []string) (text string, err error) {
-	start := time.Now()
-	defer func() {
-		slog.Info("read-only skill query", "session", fmt.Sprintf("%x", id[:8]), "tool", tool, "ok", err == nil, "duration_ms", time.Since(start).Milliseconds())
-	}()
+	defer auditLookup(id, tool, &err)()
 	return runBoundedLookup(ctx, binary, dir, args, drop, nil)
 }
 
+func auditLookup(id [32]byte, tool string, err *error) func() {
+	start := time.Now()
+	return func() {
+		slog.Info("read-only skill query", "session", fmt.Sprintf("%x", id[:8]), "tool", tool, "ok", *err == nil, "duration_ms", time.Since(start).Milliseconds())
+	}
+}
+
 func runBoundedLookup(ctx context.Context, binary, dir string, args, drop []string, env map[string]string) (string, error) {
+	return lookupProcess(ctx, binary, dir, args, drop, env, "")
+}
+
+func lookupProcess(ctx context.Context, binary, dir string, args, drop []string, env map[string]string, output string) (string, error) {
 	exe, prefix, err := ResolveCommand(binary)
 	if err != nil || runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(exe), ".exe") {
 		return "", errQueryUnavailable
@@ -190,10 +198,23 @@ func runBoundedLookup(ctx context.Context, binary, dir string, args, drop []stri
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if err != nil || out.over || !utf8.Valid(out.buf.Bytes()) {
+	if err != nil {
 		return "", errQueryUnavailable
 	}
-	text := wecom.RedactSecrets(out.buf.String())
+	if out.over {
+		return "", errQueryTooLarge
+	}
+	raw := out.buf.Bytes()
+	if output != "" {
+		raw, err = readEvidence(output)
+		if err != nil {
+			return "", err
+		}
+	}
+	if !utf8.Valid(raw) || len(bytes.TrimSpace(raw)) == 0 {
+		return "", errQueryUnavailable
+	}
+	text := wecom.RedactSecrets(string(raw))
 	if len(text) > maxListingBytes {
 		text = clipLine([]byte(text), maxListingBytes) + "\n[结果不完整，请缩小范围或指定关键词]"
 	}
@@ -209,7 +230,12 @@ func queryPython() string {
 
 // QueryWarnings checks optional local prerequisites without running a script,
 // initiating a login or sending requests to a business service.
-func QueryWarnings(cfg *config.Config) []string {
+func QueryWarnings(cfg *config.Config) []string { return queryWarnings(cfg, true) }
+
+// PreviewQueryWarnings does not assume an MCP configuration is present.
+func PreviewQueryWarnings(cfg *config.Config) []string { return queryWarnings(cfg, false) }
+
+func queryWarnings(cfg *config.Config, checkScopes bool) []string {
 	if len(cfg.TrustedQueries) == 0 && cfg.TrustedLarkDocsAs == "" {
 		return nil
 	}
@@ -243,19 +269,30 @@ func QueryWarnings(cfg *config.Config) []string {
 	if len(cfg.TrustedQueries) > 0 {
 		check(queryPython())
 	}
+	hashes := map[string]string{}
+	scopes := queryScopes(cfg.ReadOnlyMCP)
 	for name, q := range cfg.TrustedQueries {
-		params := map[string]string{}
-		for _, field := range q.Fields() {
-			params[field] = "example"
-		}
 		dir := visible[q.Skill]
-		if dir != "" {
-			if _, _, e := skillCommand(dir, q, params); e == nil {
-				continue
+		if dir == "" || q.Validate() != nil {
+			warns = append(warns, "查询 "+name+" 的技能不可用，请核对授权。")
+			continue
+		}
+		if _, err := skillEntry(dir, q); err != nil {
+			warns = append(warns, "查询 "+name+" 的脚本不可用，请核对路径。")
+			continue
+		}
+		if q.CodeSHA256 != "" {
+			if _, ok := hashes[dir]; !ok {
+				hashes[dir], _ = skillCodeHash(dir)
+			}
+			if hashes[dir] != q.CodeSHA256 {
+				warns = append(warns, "技能 "+q.Skill+" 的代码版本未通过校验，请复核后更新技能包。")
 			}
 		}
-		warns = append(warns, "查询 "+name+" 的技能或脚本不可用，请核对路径和授权。")
+		if _, ok := queryParams(q, scopes); checkScopes && !ok {
+			warns = append(warns, "查询 "+name+" 没有匹配的 MCP 环境，请核对 scopes 的首项。")
+		}
 	}
 	slices.Sort(warns)
-	return warns
+	return slices.Compact(warns)
 }

@@ -42,7 +42,11 @@ group_mode: "restricted"
 # 仅接受本轮问题、引用、群背景或 FAQ 里明确给出的飞书 docx/wiki 链接。
 trusted_lark_docs_as: ""
 
-# 可选。只登记管理员核过源码、依赖和数据权限的本机只读查询脚本。
+# 可选。每个技能包只需引用一次，路径相对本配置文件。仅使用本机管理员审过的包。
+# trusted_skill_packs: ["private/diagnostics.yaml"]
+trusted_skill_packs: []
+
+# 可选。没有技能包时，也可以单独登记只读脚本。
 # 脚本以运行账号执行，可保留自己的缓存。网关限制入口和参数，无法保证脚本内部只读。
 # 一个占位符只能占一个参数，接受简单标识符。命令行、URL、SQL 均不能作为动态参数。
 trusted_queries: {}
@@ -156,7 +160,7 @@ read_only_mcp: {}
 #     scopes: ["stage", "预发布"]  # 首项为环境名，其余为别名，供 /env 与提问匹配
 #     tools: ["orders-list-tables", "redis-get"]
 
-# 普通成员不能执行通用 Shell。先为技能接入只读工具，需要脚本时在 trusted_queries 单独登记。
+# 普通成员不能执行通用 Shell。先为技能接入只读工具，需要脚本时引用 trusted_skill_packs 或单独登记 trusted_queries。
 # 只读参考技能放在 <data_dir>/skills/<技能名>/SKILL.md。trusted 模式另外镜像本机原生技能。
 read_only_skills: {}
 # read_only_skills:

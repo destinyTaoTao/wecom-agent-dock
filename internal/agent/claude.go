@@ -328,6 +328,7 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	writeBool(req.scoped())
 	writeBool(req.adminElevated())
 	writeBool(req.TrustedGroup)
+	writeBool(req.PromptInput.IsAdmin)
 	h.Write([]byte(strings.ToLower(req.WorkDir)))
 	h.Write([]byte{0})
 	h.Write([]byte(model))

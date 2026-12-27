@@ -20,6 +20,7 @@ const localServer = "dock_read"
 
 type localTool struct {
 	description        string
+	params             map[string]config.QueryParam
 	required, optional []string
 	run                func(context.Context, map[string]string) (string, error)
 	image              func(string) ([]byte, string, error)
@@ -35,10 +36,26 @@ func (tools localTools) names() []string {
 	return names
 }
 
+var queryFieldHelp = map[string]string{
+	"environment":  "Environment selected for this turn",
+	"name":         "Letters, numbers, hyphens and underscores only",
+	"trace":        "Trace ID, including ^ or : separators",
+	"milliseconds": "Unix timestamp in milliseconds",
+	"datetime":     "YYYY-MM-DD HH:MM:SS",
+}
+
 func (t localTool) schema(name string) map[string]any {
 	props := map[string]any{}
 	for _, key := range append(slices.Clone(t.required), t.optional...) {
-		props[key] = map[string]string{"type": "string"}
+		field := map[string]any{"type": "string"}
+		param := t.params[key]
+		if len(param.Values) > 0 {
+			field["enum"] = param.Values
+		}
+		if desc := queryFieldHelp[param.Type]; desc != "" {
+			field["description"] = desc
+		}
+		props[key] = field
 	}
 	return map[string]any{"name": name, "description": t.description,
 		"inputSchema": map[string]any{"type": "object", "properties": props, "required": append([]string{}, t.required...), "additionalProperties": false},
@@ -124,7 +141,14 @@ func (tools localTools) serve(w http.ResponseWriter, req *http.Request, svc conf
 		if err != nil {
 			result["isError"] = true
 			text = "读取失败。请检查目标是否在授权范围、文件格式和参数是否正确。"
-			if errors.Is(err, errQueryUnavailable) {
+			switch {
+			case errors.Is(err, errSkillChanged):
+				text = "技能代码版本与已审核的版本不一致，已停止调用。请管理员复核技能包。"
+			case errors.Is(err, errQueryTooLarge):
+				text = "查询结果过大，请缩小时间范围、分页或使用关键词。"
+			case errors.Is(err, context.DeadlineExceeded):
+				text = "本次查询超时，请缩小查询范围。超时不代表没有数据。"
+			case errors.Is(err, errQueryUnavailable):
 				text = "只读查询入口不可用，请管理员检查 CLI 登录状态、脚本与权限。"
 			}
 		}

@@ -5,16 +5,21 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 )
 
 // TrustedQuery is an administrator-reviewed entry point into a local skill.
-// Each substitution occupies exactly one argument. There is no shell template.
+// The gateway never evaluates a shell command.
 type TrustedQuery struct {
-	Skill       string   `yaml:"skill"`
-	Script      string   `yaml:"script"`
-	Description string   `yaml:"description"`
-	Args        []string `yaml:"args"`
+	Skill       string                `yaml:"skill"`
+	Script      string                `yaml:"script"`
+	Description string                `yaml:"description"`
+	Args        []string              `yaml:"args"`
+	CodeSHA256  string                `yaml:"code_sha256"`
+	Params      map[string]QueryParam `yaml:"params"`
+	AdminOnly   bool                  `yaml:"admin_only"`
+	OutputJSON  bool                  `yaml:"output_json"`
 }
 
 var (
@@ -27,19 +32,38 @@ var (
 func (q TrustedQuery) Fields() []string {
 	var out []string
 	for _, arg := range q.Args {
-		if m := queryField.FindStringSubmatch(arg); len(m) == 2 && !slices.Contains(out, m[1]) {
-			out = append(out, m[1])
+		for _, m := range packField.FindAllStringSubmatch(arg, -1) {
+			if !slices.Contains(out, m[1]) {
+				out = append(out, m[1])
+			}
 		}
 	}
 	return out
 }
 
+func (q TrustedQuery) OptionalFields() []string {
+	var out []string
+	for key, p := range q.Params {
+		if p.Flag != "" {
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (q TrustedQuery) Validate() error {
-	if !ValidSkillPattern(q.Skill) || strings.Contains(q.Skill, "*") || !queryScript.MatchString(q.Script) || !filepath.IsLocal(filepath.FromSlash(q.Script)) {
+	if !ValidSkillPattern(q.Skill) || strings.Contains(q.Skill, "*") || !(queryScript.MatchString(q.Script) || q.CodeSHA256 != "" && adapterScript.MatchString(q.Script)) || !filepath.IsLocal(filepath.FromSlash(q.Script)) {
 		return errors.New("config: trusted_queries requires an exact skill and a relative scripts/*.py entry point")
 	}
 	if len(q.Args) > 32 || strings.TrimSpace(q.Description) == "" || len(q.Description) > 512 {
 		return errors.New("config: missing trusted_queries description or too many arguments")
+	}
+	if q.CodeSHA256 != "" {
+		return q.validatePackAction()
+	}
+	if len(q.Params) != 0 || q.OutputJSON {
+		return errors.New("config: typed parameters and output_json require code_sha256")
 	}
 	for _, arg := range q.Args {
 		if arg == "" || len(arg) > 256 || strings.ContainsAny(arg, "\r\n\x00") || (strings.ContainsAny(arg, "{}") && !queryField.MatchString(arg)) {
@@ -52,6 +76,9 @@ func (q TrustedQuery) Validate() error {
 func (q TrustedQuery) Arguments(values map[string]string) ([]string, error) {
 	if err := q.Validate(); err != nil {
 		return nil, err
+	}
+	if q.CodeSHA256 != "" {
+		return q.packArguments(values)
 	}
 	if len(q.Fields()) != len(values) {
 		return nil, errors.New("unrecognized query fields")
@@ -78,7 +105,7 @@ func (c *Config) validateTrustedQueries() error {
 		return errors.New("config: trusted_lark_docs_as must be empty, user or bot")
 	}
 	for name, q := range c.TrustedQueries {
-		if !queryName.MatchString(name) || strings.HasSuffix(name, "execute_sql") || strings.HasSuffix(name, "get_query_plan") {
+		if !queryName.MatchString(name) || UnsafeMCPTool("query_"+name) || strings.HasSuffix(name, "execute_sql") || strings.HasSuffix(name, "get_query_plan") {
 			return errors.New("config: invalid trusted_queries name")
 		}
 		if err := q.Validate(); err != nil {
