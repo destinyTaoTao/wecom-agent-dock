@@ -306,3 +306,37 @@ func queryWarnings(cfg *config.Config, checkScopes bool) []string {
 	slices.Sort(warns)
 	return slices.Compact(warns)
 }
+
+// PreviewMemberTools constructs the same local skill tool list as a trusted
+// group turn without grants. No handler is invoked and no CLI home is created.
+func PreviewMemberTools(cfg *config.Config, env string) ([]string, error) {
+	env = strings.TrimSpace(env)
+	selected := cfg.SelectReadOnlyMCP("", env)
+	match := false
+	for _, server := range selected {
+		if slices.ContainsFunc(server.Scopes, func(v string) bool {
+			return strings.EqualFold(strings.TrimSpace(v), env)
+		}) {
+			match = true
+		}
+	}
+	if !match || len(queryScopes(selected)) != 1 {
+		return nil, fmt.Errorf("环境不存在或不唯一，请使用 scopes 首项")
+	}
+	if !cfg.IsTrustedGroupMode() {
+		return nil, nil
+	}
+	// The journal binding needs a group-shaped path for its ID. It neither
+	// opens this path nor reads a real group's settings.
+	req := TurnRequest{
+		SessionKey: "preview:member", GroupDir: filepath.Join(os.TempDir(), "groups", "preview"),
+		TrustedGroup: true, PromptInput: PromptInput{IsGroup: true, TrustedGroup: true},
+		TrustedQueries: cfg.TrustedQueries, ReadOnlyMCP: selected,
+		TrustedLarkDocsAs: cfg.TrustedLarkDocsAs, TrustedLarkTables: cfg.TrustedLarkTables,
+		SkillExcludePrefixes: cfg.TrustedSkillExcludePrefixes, PrivilegedSkills: cfg.PrivilegedSkills,
+		DelegableSkills: cfg.DelegableSkills,
+	}
+	tools := localTools{}
+	req.addTrustedQueries(tools, cfg.Agents.Codex.CodexHome, &turnResources{})
+	return tools.names(), nil
+}

@@ -19,12 +19,20 @@ func cmdSkills(args []string, w io.Writer) int {
 	flags.SetOutput(w)
 	path := flags.String("config", "", "configuration file (optional with -inspect or -pack)")
 	inspect := flags.String("inspect", "", "show the installed skill code digest")
-	pack := flags.String("pack", "", "preview a local skill pack without editing configuration")
+	env := flags.String("env", "", "preview trusted group member skill tools for one configured environment")
+	var packs []string
+	flags.Func("pack", "preview one local YAML pack, repeat in dependency order", func(v string) error {
+		if strings.TrimSpace(v) == "" || len(packs) >= 16 {
+			return fmt.Errorf("expected 1 to 16 local skill packs")
+		}
+		packs = append(packs, v)
+		return nil
+	})
 	if flags.Parse(args) != nil || flags.NArg() != 0 {
 		return 2
 	}
 	cfg := config.DefaultConfig()
-	if *path == "" && *inspect == "" && *pack == "" {
+	if *path == "" && (*env != "" || *inspect == "" && len(packs) == 0) {
 		*path = defaultConfigPath()
 	}
 	if *path != "" {
@@ -44,17 +52,23 @@ func cmdSkills(args []string, w io.Writer) int {
 			return 1
 		}
 		fmt.Fprintln(w, "code_sha256:", hash)
-		if *pack == "" {
+		if len(packs) == 0 && *env == "" {
 			return 0
 		}
 	}
-	if *pack != "" {
-		if err := cfg.ImportSkillPack(*pack); err != nil {
-			fmt.Fprintln(w, "技能包检查失败", err)
+	for i, pack := range packs {
+		if err := cfg.ImportSkillPack(pack); err != nil {
+			fmt.Fprintf(w, "第 %d 个技能包检查失败，%v\n", i+1, err)
 			return 1
 		}
 	}
-	fmt.Fprintf(w, "离线检查  group_mode=%s  查询=%d  MCP=%d  飞书文档=%t  表格=%q\n", cfg.GroupMode, len(cfg.TrustedQueries), len(cfg.ReadOnlyMCP), cfg.TrustedLarkDocsAs != "", cfg.TrustedLarkTables)
+	sources := 0
+	for _, q := range cfg.TrustedQueries {
+		if q.MCPSource != "" {
+			sources++
+		}
+	}
+	fmt.Fprintf(w, "离线检查  group_mode=%s  脚本查询=%d  MCP 笔记来源=%d  MCP=%d  飞书文档=%t  表格=%q\n", cfg.GroupMode, len(cfg.TrustedQueries)-sources, sources, len(cfg.ReadOnlyMCP), cfg.TrustedLarkDocsAs != "", cfg.TrustedLarkTables)
 	issues := 0
 	for _, name := range slices.Sorted(maps.Keys(cfg.ReadOnlyMCP)) {
 		server := cfg.ReadOnlyMCP[name]
@@ -67,6 +81,9 @@ func cmdSkills(args []string, w io.Writer) int {
 	}
 	bySkill := map[string][]string{}
 	for name, q := range cfg.TrustedQueries {
+		if q.MCPSource != "" {
+			name = "笔记(" + q.MCPSource + ")"
+		}
 		if q.AdminOnly {
 			name += "(管理员)"
 		}
@@ -75,6 +92,15 @@ func cmdSkills(args []string, w io.Writer) int {
 	for _, name := range slices.Sorted(maps.Keys(bySkill)) {
 		slices.Sort(bySkill[name])
 		fmt.Fprintf(w, "  %s  %s\n", name, strings.Join(bySkill[name], "、"))
+	}
+	if *env != "" {
+		tools, err := agent.PreviewMemberTools(cfg, *env)
+		if err != nil {
+			issues++
+			fmt.Fprintln(w, "[!] 无法预览", err)
+		} else {
+			fmt.Fprintf(w, "普通群员的技能工具（不含临时授权，%d 个）  %s\n", len(tools), strings.Join(tools, "、"))
+		}
 	}
 	warnings := agent.QueryWarnings
 	if *path == "" {

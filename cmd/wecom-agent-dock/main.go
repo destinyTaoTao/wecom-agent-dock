@@ -55,7 +55,7 @@ func printUsage() {
 Usage:
   wecom-agent-dock [run] [-config config.yaml]      Start the WeCom WebSocket bot
   wecom-agent-dock check [-config config.yaml]      Verify config, SQLite, git, and agent CLIs
-  wecom-agent-dock skills [-config config.yaml] [-pack actions.yaml] [-inspect name]
+  wecom-agent-dock skills [-config config.yaml] [-pack actions.yaml]... [-inspect name] [-env name]
                                                    Check local skill policy without running tools
   wecom-agent-dock stats [-config config.yaml]      Show recent usage, latency, tokens, and feedback
   wecom-agent-dock init-config [-out config.yaml]   Create a starter config.yaml

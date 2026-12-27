@@ -48,3 +48,64 @@ func TestSkillsOffline(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillsPreviewCombinedPacksByEnvironment(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".agents", "skills", "demo")
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	put := func(file, body string) string {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	put(filepath.Join(dir, "SKILL.md"), "sample guide")
+	for _, script := range []string{"read", "knowledge_store"} {
+		put(filepath.Join(dir, "scripts", script+".py"), "raise AssertionError()")
+	}
+	var w bytes.Buffer
+	if cmdSkills([]string{"-inspect", "demo"}, &w) != 0 {
+		t.Fatal(w.String())
+	}
+	header := "version: 1\nskills:\n  demo:\n    " + w.String() + "    journal: state/notes.md\n    actions:\n"
+	a := put(filepath.Join(home, "a.yaml"), header+`      hosts:
+        description: List hosts
+        script: scripts/read.py
+        args: ["{env}"]
+        params:
+          env: {type: environment, values: [blue, green]}
+      source: {mcp_source: data}
+`)
+	b := put(filepath.Join(home, "b.yaml"), header+`      detail:
+        description: Read a host
+        script: scripts/read.py
+        args: ["{env}", "{host}"]
+        params:
+          env: {type: environment, values: [blue]}
+          host: {type: name, from_result: hosts.name}
+      sensitive: {script: scripts/read.py, description: Admin only, admin_only: true}
+`)
+	cfg := put(filepath.Join(home, "config.yaml"), `group_mode: trusted
+read_only_mcp:
+  data: {url: 'http://127.0.0.1:8801', tools: [lookup], scopes: [blue, seabreeze]}
+  alternate: {url: 'http://127.0.0.1:8802', tools: [lookup], scopes: [green]}
+`)
+	for _, env := range []string{"blue", "seabreeze", "green", "missing"} {
+		w.Reset()
+		status := cmdSkills([]string{"-config", cfg, "-pack", a, "-pack", b, "-env", env}, &w)
+		if env == "missing" {
+			if status != 1 || strings.Contains(w.String(), "query_hosts") {
+				t.Fatal(w.String())
+			}
+			continue
+		}
+		if status != 0 || !strings.Contains(w.String(), "脚本查询=3  MCP 笔记来源=1") || !strings.Contains(w.String(), "query_hosts") || !strings.Contains(w.String(), "read_skill_notes") || strings.Contains(w.String(), "query_sensitive") || strings.Contains(w.String(), "query_detail") != (env != "green") {
+			t.Fatal(env, w.String())
+		}
+	}
+}
