@@ -1,8 +1,6 @@
 package agent
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -450,7 +448,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 		}
 		return nil, err
 	}
-	var stderrBuf bytes.Buffer
+	var stderrBuf diagnosticBuffer
 	cmd.Stderr = &stderrBuf
 
 	guard, err := startWithGuard(cmd)
@@ -472,7 +470,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 		fingerprint:  fingerprint,
 		stopMCP:      stopMCP,
 		defaultModel: a.effectiveModel(req),
-		lines:        make(chan []byte, 64),
+		lines:        make(chan []byte, 4),
 		eofCh:        make(chan struct{}),
 		stopCh:       make(chan struct{}),
 	}
@@ -492,7 +490,8 @@ type claudePersistentSession struct {
 	cmd          *exec.Cmd
 	guard        *processGuard
 	stdin        io.WriteCloser
-	stderrBuf    *bytes.Buffer
+	stderrBuf    *diagnosticBuffer
+	readErr      error // published by closing eofCh
 	promptFile   string
 	fingerprint  string
 	defaultModel string
@@ -526,24 +525,16 @@ func (s *claudePersistentSession) readStdout(stdout io.ReadCloser) {
 			_ = os.Remove(s.promptFile)
 		}
 	}()
-	br := bufio.NewReaderSize(stdout, 64*1024)
-	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 && trimmed[0] == '{' {
-				cp := make([]byte, len(trimmed))
-				copy(cp, trimmed)
-				select {
-				case s.lines <- cp:
-				case <-s.stopCh:
-					return
-				}
-			}
+	s.readErr = ReadJSONLines(stdout, func(line []byte) bool {
+		select {
+		case s.lines <- slices.Clone(line):
+			return false
+		case <-s.stopCh:
+			return true
 		}
-		if err != nil {
-			return
-		}
+	})
+	if s.readErr != nil {
+		s.guard.Kill()
 	}
 }
 
@@ -638,6 +629,9 @@ func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest,
 					}
 				default:
 					dec.finalize()
+					if s.readErr != nil {
+						return dec.res, s.readErr
+					}
 					stderrMsg := strings.TrimSpace(s.stderrBuf.String())
 					if isStaleClaudeError(stderrMsg, "") && s.ThreadID() != "" {
 						return nil, fmt.Errorf("%w: %s", ErrStaleSession, sanitizeDiagnosticText(stderrMsg, 400))

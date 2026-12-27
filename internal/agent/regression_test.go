@@ -2,7 +2,6 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -2042,7 +2041,7 @@ func TestClaudeSubagentSessionIDAndChildResultIsolation(t *testing.T) {
 	sess := &claudePersistentSession{
 		guard:     &processGuard{},
 		stdin:     pw,
-		stderrBuf: &bytes.Buffer{},
+		stderrBuf: &diagnosticBuffer{},
 		lines:     make(chan []byte, 16),
 		eofCh:     make(chan struct{}),
 		stopCh:    make(chan struct{}),
@@ -2463,7 +2462,7 @@ func TestClaudeSeparateReplayAfterStreamedToolAndVariants(t *testing.T) {
 		sess := &claudePersistentSession{
 			guard:     &processGuard{},
 			stdin:     pw,
-			stderrBuf: &bytes.Buffer{},
+			stderrBuf: &diagnosticBuffer{},
 			lines:     make(chan []byte, 32),
 			eofCh:     make(chan struct{}),
 			stopCh:    make(chan struct{}),
@@ -2977,7 +2976,7 @@ func TestClaudeStreamReplayDriftDuplicateAndAfterToolResult(t *testing.T) {
 		sess := &claudePersistentSession{
 			guard:     &processGuard{},
 			stdin:     pw,
-			stderrBuf: &bytes.Buffer{},
+			stderrBuf: &diagnosticBuffer{},
 			lines:     make(chan []byte, 32),
 			eofCh:     make(chan struct{}),
 			stopCh:    make(chan struct{}),

@@ -9,11 +9,49 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
+
+const (
+	maxDiagnosticBytes = 128 << 10
+	maxCLIEventBytes   = 32 << 20
+)
+
+var errOversizedEvent = errors.New("agent: CLI event exceeds 32 MiB, please narrow the query")
+
+// Never keep an unbounded stderr history for long-running CLI processes.
+// Drop the complete diagnostic on overflow, as a cut can split a secret.
+type diagnosticBuffer struct {
+	mu       sync.Mutex
+	data     []byte
+	overflow bool
+}
+
+func (w *diagnosticBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.overflow {
+		if len(p) > maxDiagnosticBytes-len(w.data) {
+			w.overflow = true
+			w.data = nil
+		} else {
+			w.data = append(w.data, p...)
+		}
+	}
+	return len(p), nil
+}
+func (w *diagnosticBuffer) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.overflow {
+		return "[oversized CLI diagnostic omitted]"
+	}
+	return string(w.data)
+}
 
 // ProcessSpec describes a single one-shot CLI invocation managed by RunProcessStream.
 type ProcessSpec struct {
@@ -46,7 +84,7 @@ func CheckBinaryVersion(ctx context.Context, name, binary string) CheckStatus {
 	cmd := exec.Command(exe, args...)
 	cmd.Env = processEnv(false, nil, nil)
 	prepareCmd(cmd)
-	var buf bytes.Buffer
+	var buf diagnosticBuffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	cmd.WaitDelay = 2 * time.Second
 	guard, err := startWithGuard(cmd)
@@ -58,16 +96,16 @@ func CheckBinaryVersion(ctx context.Context, name, binary string) CheckStatus {
 	stop := context.AfterFunc(cctx, guard.Kill)
 	err = cmd.Wait()
 	stop()
-	out := buf.Bytes()
+	out := sanitizeDiagnosticText(buf.String(), 512)
 	if err != nil {
-		st.Error = strings.TrimSpace(string(out))
+		st.Error = out
 		if st.Error == "" {
 			st.Error = err.Error()
 		}
 		return st
 	}
 	st.Available = true
-	st.Version = strings.TrimSpace(string(out))
+	st.Version = out
 	return st
 }
 
@@ -103,7 +141,7 @@ func RunProcessStream(
 	if err != nil {
 		return nil, err
 	}
-	var stderrBuf bytes.Buffer
+	var stderrBuf diagnosticBuffer
 	cmd.Stderr = &stderrBuf
 
 	guard, err := startWithGuard(cmd)
@@ -116,6 +154,9 @@ func RunProcessStream(
 	defer stop()
 
 	res, parseErr := parseFn(stdout)
+	if errors.Is(parseErr, errOversizedEvent) {
+		guard.Kill()
+	}
 	// Drain trailing diagnostics even when the parser stops at a result event.
 	_, _ = io.Copy(io.Discard, stdout)
 	// A CLI may emit its result and then hang during shutdown.
@@ -125,6 +166,9 @@ func RunProcessStream(
 		return res, ctx.Err()
 	}
 
+	if errors.Is(parseErr, errOversizedEvent) {
+		return res, parseErr
+	}
 	stderrStr := strings.TrimSpace(stderrBuf.String())
 	isStale := func(msg string) bool {
 		return isResume && spec.StaleErrorCheck != nil && spec.StaleErrorCheck(msg, stderrStr)
@@ -209,19 +253,32 @@ func sanitizeDiagnosticText(raw string, maxBytes int) string {
 	return strings.TrimSpace(cleaned[start:])
 }
 
-// ReadJSONLines reads arbitrarily long lines from r (never failing on bufio.Scanner's
-// 64KB token limit) and invokes onLine for every non-empty trimmed JSON object line.
-func ReadJSONLines(r io.Reader, onLine func(line []byte) (stop bool)) error {
+// ReadJSONLines accepts large JSONL tool events, but caps a single frame to
+// bound allocations if the CLI forgets newlines. Callbacks must copy retained
+// bytes because the reader may reuse its buffer for the next event.
+func ReadJSONLines(r io.Reader, onLine func([]byte) bool) error {
+	return readJSONLines(r, maxCLIEventBytes, onLine)
+}
+
+func readJSONLines(r io.Reader, limit int, onLine func([]byte) bool) error {
 	br := bufio.NewReaderSize(r, 64*1024)
+	var partial []byte
 	for {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 && trimmed[0] == '{' {
-				if onLine(trimmed) {
-					return nil
-				}
-			}
+		part, err := br.ReadSlice('\n')
+		if len(part) > limit-len(partial) {
+			return errOversizedEvent
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			partial = append(partial, part...)
+			continue
+		}
+		if len(partial) > 0 {
+			part = append(partial, part...)
+			partial = nil
+		}
+		line := bytes.TrimSpace(part)
+		if len(line) > 0 && line[0] == '{' && onLine(line) {
+			return nil
 		}
 		if errors.Is(err, io.EOF) {
 			return nil
