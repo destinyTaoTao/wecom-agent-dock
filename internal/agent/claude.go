@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/subprocess"
 )
 
 type ClaudeAdapter struct {
@@ -448,10 +449,10 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 		}
 		return nil, err
 	}
-	var stderrBuf diagnosticBuffer
+	var stderrBuf subprocess.Output
 	cmd.Stderr = &stderrBuf
 
-	guard, err := startWithGuard(cmd)
+	guard, err := subprocess.Start(cmd)
 	if err != nil {
 		_ = stdin.Close()
 		if promptFile != "" {
@@ -488,9 +489,9 @@ type claudePersistentSession struct {
 	resources    *turnResources
 	stopMCP      func()
 	cmd          *exec.Cmd
-	guard        *processGuard
+	guard        *subprocess.Guard
 	stdin        io.WriteCloser
-	stderrBuf    *diagnosticBuffer
+	stderrBuf    *subprocess.Output
 	readErr      error // published by closing eofCh
 	promptFile   string
 	fingerprint  string

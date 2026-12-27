@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/subprocess"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -2039,9 +2040,9 @@ func TestClaudeSubagentSessionIDAndChildResultIsolation(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pr.Close()
 	sess := &claudePersistentSession{
-		guard:     &processGuard{},
+		guard:     &subprocess.Guard{},
 		stdin:     pw,
-		stderrBuf: &diagnosticBuffer{},
+		stderrBuf: &subprocess.Output{},
 		lines:     make(chan []byte, 16),
 		eofCh:     make(chan struct{}),
 		stopCh:    make(chan struct{}),
@@ -2460,9 +2461,9 @@ func TestClaudeSeparateReplayAfterStreamedToolAndVariants(t *testing.T) {
 		pr, pw := io.Pipe()
 		defer pr.Close()
 		sess := &claudePersistentSession{
-			guard:     &processGuard{},
+			guard:     &subprocess.Guard{},
 			stdin:     pw,
-			stderrBuf: &diagnosticBuffer{},
+			stderrBuf: &subprocess.Output{},
 			lines:     make(chan []byte, 32),
 			eofCh:     make(chan struct{}),
 			stopCh:    make(chan struct{}),
@@ -2974,9 +2975,9 @@ func TestClaudeStreamReplayDriftDuplicateAndAfterToolResult(t *testing.T) {
 		pr, pw := io.Pipe()
 		defer pr.Close()
 		sess := &claudePersistentSession{
-			guard:     &processGuard{},
+			guard:     &subprocess.Guard{},
 			stdin:     pw,
-			stderrBuf: &diagnosticBuffer{},
+			stderrBuf: &subprocess.Output{},
 			lines:     make(chan []byte, 32),
 			eofCh:     make(chan struct{}),
 			stopCh:    make(chan struct{}),

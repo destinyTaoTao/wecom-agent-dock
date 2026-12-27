@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/subprocess"
 )
 
 func TestParseCodexJSONL(t *testing.T) {
@@ -233,9 +234,9 @@ func TestProcessGuardKillsTree(t *testing.T) {
 	} else {
 		cmd = exec.Command("sleep", "30")
 	}
-	guard, err := startWithGuard(cmd)
+	guard, err := subprocess.Start(cmd)
 	if err != nil {
-		t.Fatalf("startWithGuard: %v", err)
+		t.Fatalf("subprocess.Start: %v", err)
 	}
 	defer guard.Close()
 

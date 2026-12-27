@@ -9,49 +9,16 @@ import (
 	"io"
 	"os/exec"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/subprocess"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
-const (
-	maxDiagnosticBytes = 128 << 10
-	maxCLIEventBytes   = 32 << 20
-)
+const maxCLIEventBytes = 32 << 20
 
 var errOversizedEvent = errors.New("agent: CLI event exceeds 32 MiB, please narrow the query")
-
-// Never keep an unbounded stderr history for long-running CLI processes.
-// Drop the complete diagnostic on overflow, as a cut can split a secret.
-type diagnosticBuffer struct {
-	mu       sync.Mutex
-	data     []byte
-	overflow bool
-}
-
-func (w *diagnosticBuffer) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if !w.overflow {
-		if len(p) > maxDiagnosticBytes-len(w.data) {
-			w.overflow = true
-			w.data = nil
-		} else {
-			w.data = append(w.data, p...)
-		}
-	}
-	return len(p), nil
-}
-func (w *diagnosticBuffer) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.overflow {
-		return "[oversized CLI diagnostic omitted]"
-	}
-	return string(w.data)
-}
 
 // ProcessSpec describes a single one-shot CLI invocation managed by RunProcessStream.
 type ProcessSpec struct {
@@ -83,19 +50,10 @@ func CheckBinaryVersion(ctx context.Context, name, binary string) CheckStatus {
 	args := append(append([]string{}, prefix...), "--version")
 	cmd := exec.Command(exe, args...)
 	cmd.Env = processEnv(false, nil, nil)
-	prepareCmd(cmd)
-	var buf diagnosticBuffer
+	var buf subprocess.Output
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	cmd.WaitDelay = 2 * time.Second
-	guard, err := startWithGuard(cmd)
-	if err != nil {
-		st.Error = err.Error()
-		return st
-	}
-	defer guard.Close()
-	stop := context.AfterFunc(cctx, guard.Kill)
-	err = cmd.Wait()
-	stop()
+	err = subprocess.Run(cctx, cmd)
 	out := sanitizeDiagnosticText(buf.String(), 512)
 	if err != nil {
 		st.Error = out
@@ -141,10 +99,10 @@ func RunProcessStream(
 	if err != nil {
 		return nil, err
 	}
-	var stderrBuf diagnosticBuffer
+	var stderrBuf subprocess.Output
 	cmd.Stderr = &stderrBuf
 
-	guard, err := startWithGuard(cmd)
+	guard, err := subprocess.Start(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("start %s: %w", agentName, err)
 	}

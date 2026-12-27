@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,17 +8,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/manageddir"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
@@ -982,7 +978,7 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 	for _, name := range strings.Fields(remotes) {
 		if name == "origin" {
 			target := "refs/remotes/origin/" + branch
-			if _, err = m.execGit(ctx, repo, "fetch", "--no-tags", "origin", "+"+ref+":"+target); err != nil {
+			if _, err = m.execGit(ctx, repo, "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=", "origin", "+"+ref+":"+target); err != nil {
 				if ctx.Err() != nil {
 					return empty, fmt.Errorf("远端分支拉取失败: %w", ctx.Err())
 				}
@@ -1033,10 +1029,15 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 		return empty, errors.New("工作树提交不可读")
 	}
 	res.Synced = true
-	if freshMeta, ferr := m.readWorktreeMeta(ctx, repo, dir); ferr == nil && freshMeta.headSHA == hash {
-		m.storeShortCommit(freshMeta.repoCommonDir, hash, res.Commit)
-		m.storeWorktreeCache(repo, dir, branch, freshMeta, res.Commit)
+	freshMeta, err := m.validateWorktreeFull(ctx, repo, dir)
+	if err != nil {
+		return empty, err
 	}
+	if freshMeta.headSHA != hash {
+		return empty, errors.New("工作树提交已变化，请重新同步")
+	}
+	m.storeShortCommit(freshMeta.repoCommonDir, hash, res.Commit)
+	m.storeWorktreeCache(repo, dir, branch, freshMeta, res.Commit)
 	return res, nil
 }
 
@@ -1064,39 +1065,6 @@ func (m *Manager) currentCommitInfoFull(ctx context.Context, gitDir, ref string)
 func currentCommitInfo(ctx context.Context, gitDir, ref string) SyncResult {
 	_, res := (&Manager{}).currentCommitInfoFull(ctx, gitDir, ref)
 	return res
-}
-
-func runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
-	cmd.WaitDelay = 300 * time.Millisecond
-	if runtime.GOOS == "windows" {
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return nil
-			}
-			// Terminate the whole git child tree (e.g. git-remote-https.exe)
-			// so cancelled fetches never leave orphaned helpers holding repo handles.
-			tk := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
-			if err := tk.Run(); err != nil {
-				return cmd.Process.Kill()
-			}
-			return nil
-		}
-	}
-	// Never hang waiting for interactive credential prompts.
-	cmd.Env = append(config.FilterBotEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
-	}
-	return stdout.String(), nil
 }
 
 // StageAttachments writes downloaded WeCom images/files into groups/<chat>/tmp/<msgid>/.

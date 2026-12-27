@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/subprocess"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -185,14 +186,7 @@ func runBoundedLookup(ctx context.Context, binary, dir string, args, drop []stri
 	cmd.WaitDelay = 2 * time.Second
 	var out lookupOutput
 	cmd.Stdout = &out
-	guard, err := startWithGuard(cmd)
-	if err != nil {
-		return "", errQueryUnavailable
-	}
-	defer guard.Close()
-	stop := context.AfterFunc(ctx, guard.Kill)
-	err = cmd.Wait()
-	stop()
+	err = subprocess.Run(ctx, cmd)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
