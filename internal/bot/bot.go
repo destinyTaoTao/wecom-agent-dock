@@ -650,6 +650,12 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}()
 	isAdmin := b.IsAdmin(msg.UserID)
 	isGroup := msg.ChatType == "group"
+	// Capture before admission. A queued question must never inherit a different
+	// native execution mode if the local configuration is reloaded while it waits.
+	var nativeMode config.NativeMode
+	if isGroup {
+		nativeMode = b.config().NativeGroupMode()
+	}
 
 	if !isAdmin && !b.allowBotUser(msg.BotName, msg.UserID) {
 		b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前机器人未向你的账号开放使用权限。")
@@ -697,7 +703,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		// redaction independent of business visibility, including mock transports.
 		if cmd.name != "/whoami" && cmd.name != "/pair" {
 			cfg := b.config()
-			original := isAdmin && cfg.Access.ShowOriginal("admin", isGroup, cfg.IsTrustedGroupMode())
+			original := isAdmin && cfg.Access.ShowOriginal("admin", isGroup, cfg.GroupAllowsOriginal())
 			if cmd.name == "/faq" || cmd.name == "/context" || cmd.name == "/status" {
 				original = b.member(ctx, cfg, msg, isAdmin).raw
 			}
@@ -845,6 +851,10 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	cfg := b.config()
 	queueTimeout := time.Duration(cfg.Concurrency.TurnTimeoutSeconds) * time.Second
 	handled = true
+	if adminElevated {
+		nativeMode = ""
+	}
+	audit.Details.NativeMode = string(nativeMode)
 	audit.Details.StreamID = stream.StreamID()
 	schedErr := b.sched.SubmitWithQueueTimeout(ctx, msg.ChatID, msg.UserID, isAdmin, queueTimeout,
 		func(pos int) {
@@ -872,7 +882,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 				_, _ = stream.Finish(context.Background(), "审计暂不可用，未调用模型，请稍后重试。")
 				return
 			}
-			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode, authorizationID)
+			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode, authorizationID, nativeMode)
 		},
 	)
 

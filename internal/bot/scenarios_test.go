@@ -21,10 +21,10 @@ import (
 // scenarioAdapter supports controllable latency, custom answers, timeouts, and
 // thread tracking for realistic end-to-end scenario and stress verification.
 type scenarioAdapter struct {
-	name string
-	mu   sync.Mutex
+	name  string
+	mu    sync.Mutex
 	calls []agent.TurnRequest
-	fn   func(ctx context.Context, req agent.TurnRequest, emit agent.EventFunc) (*agent.TurnResult, error)
+	fn    func(ctx context.Context, req agent.TurnRequest, emit agent.EventFunc) (*agent.TurnResult, error)
 }
 
 func (a *scenarioAdapter) Name() string        { return a.name }
@@ -34,6 +34,7 @@ func (a *scenarioAdapter) Capabilities() agent.Capabilities {
 		NativeSystemPrompt:   a.name == "claude",
 		SupportsScopedMCP:    a.name == "claude" || a.name == "codex",
 		SupportsTrustedGroup: a.name == "claude" || a.name == "codex",
+		SupportsNativeGroup:  a.name == "claude" || a.name == "codex",
 	}
 }
 func (a *scenarioAdapter) Check(_ context.Context) agent.CheckStatus {

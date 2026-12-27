@@ -114,7 +114,7 @@ func environmentText(cfg *config.Config, text string) string {
 	if cfg == nil || !strings.Contains(text, "套") {
 		return text
 	}
-	numbered := false
+	numbered := cfg.NativeGroupMode() != ""
 	aliases := map[string]bool{}
 	for _, server := range cfg.ReadOnlyMCP {
 		if len(server.Scopes) > 0 && numberedEnvironment(strings.TrimSpace(server.Scopes[0])) != "" {

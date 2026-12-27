@@ -37,6 +37,7 @@ func (b *Bot) executeTurn(
 	forceFresh bool,
 	adminElevated bool,
 	elevatedMode, authorizationID string,
+	admittedMode config.NativeMode,
 ) {
 	cfg, historicalDropEnvVars := b.configAndDroppedEnvVars()
 	room := b.room(msg.ChatID)
@@ -63,7 +64,11 @@ func (b *Bot) executeTurn(
 	caps := b.engine.Capabilities(effAgent)
 	profile := agent.ResolveProfile(cfg.Agents, effAgent, g.Model, g.Effort)
 	audit.Details.Effort = profile.Effort
-	scopedTurn := (msg.ChatType == "group" && !adminElevated) || !isAdmin
+	var nativeMode config.NativeMode
+	if msg.ChatType == "group" && !adminElevated {
+		nativeMode = cfg.NativeGroupMode()
+	}
+	scopedTurn := nativeMode == "" && ((msg.ChatType == "group" && !adminElevated) || !isAdmin)
 	trustedGroup := !adminElevated && cfg.IsTrustedGroupMode() && msg.ChatType == "group" && caps.SupportsTrustedGroup
 
 	// Limit invalidation to changes in the actual access policy. A model-only
@@ -92,6 +97,14 @@ func (b *Bot) executeTurn(
 		audit.DurationMS = time.Since(startedAt).Milliseconds()
 		b.recordAudit(audit)
 		_, _ = stream.Finish(context.Background(), text)
+	}
+	if admittedMode != nativeMode {
+		finish("cancelled", "排队期间群执行权限已变更，未调用模型。请重新提问。")
+		return
+	}
+	if nativeMode != "" && !caps.SupportsNativeGroup {
+		finish("rejected", "当前引擎不支持本机原生群模式，请管理员用 /agent 切换引擎。")
+		return
 	}
 	valid := func() (*store.Group, bool) {
 		latest, err := b.store.GetGroup(msg.ChatID)
@@ -543,7 +556,13 @@ func (b *Bot) executeTurn(
 	var turnMCP map[string]config.ReadOnlyServer
 	var dropEnvVars []string
 	var skillDirs []string
-	if scopedTurn {
+	if nativeMode != "" {
+		// Keep the user's text and the CLI's own tool catalog intact. A default
+		// environment is a hint, not a restriction or evidence of a connection.
+		if g.DefaultEnv != "" {
+			activeEnvNote = fmt.Sprintf("群默认环境为 %s。优先按本轮明确指定的环境查询，续问沿用该问题的目标环境。未明确时再参考群默认值。", strings.ToUpper(g.DefaultEnv))
+		}
+	} else if scopedTurn {
 		dropEnvVars = mergeDropEnvVars(historicalDropEnvVars, cfg.TrustedDropEnvVars)
 		groupFallback := groupEnvironmentHint(cfg, contextMD, g.Branch)
 		var names []string
@@ -604,6 +623,7 @@ func (b *Bot) executeTurn(
 		}
 	}
 	req := agent.TurnRequest{
+		NativeMode:           nativeMode,
 		ReadOnlyMCP:          turnMCP,
 		DropEnvVars:          dropEnvVars,
 		TrustedGroup:         trustedGroup,
@@ -746,6 +766,10 @@ func (b *Bot) executeTurn(
 		}
 		var reply string
 		switch {
+		case errors.Is(runErr, agent.ErrStaleSession) && nativeMode != "":
+			audit.Status = "error"
+			audit.ErrorMsg = "native session expired"
+			reply = "原生会话已失效，本轮没有自动重试。请先核实上次执行结果，再发「新问题 + 问题内容」。"
 		case errors.Is(turnCtx.Err(), context.DeadlineExceeded):
 			audit.Status = "timeout"
 			audit.ErrorMsg = "turn timeout"

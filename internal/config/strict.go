@@ -81,7 +81,7 @@ func (c *Config) checkModes() error {
 		options     []string
 	}{
 		{"dm_policy", c.DMPolicy, []string{"open", "allowlist", "admin_only"}},
-		{"group_mode", c.GroupMode, []string{"trusted", "restricted"}},
+		{"group_mode", c.GroupMode, []string{"trusted", "restricted", string(Native), string(NativeFull)}},
 		{"mention_mode", c.MentionMode, []string{"always", "detached", "never"}},
 		{"agents.codex.sandbox_mode", c.Agents.Codex.SandboxMode, []string{"read-only", "workspace-write", "danger-full-access", "yolo"}},
 	} {

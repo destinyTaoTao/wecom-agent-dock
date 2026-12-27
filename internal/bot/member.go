@@ -187,7 +187,7 @@ func (b *Bot) member(ctx context.Context, cfg *config.Config, msg *wecom.Incomin
 			role, source = "member", "默认"
 		}
 	}
-	return memberAccess{role, source, cfg.Access.ShowOriginal(role, msg.ChatType == "group", cfg.IsTrustedGroupMode())}
+	return memberAccess{role, source, cfg.Access.ShowOriginal(role, msg.ChatType == "group", cfg.GroupAllowsOriginal())}
 }
 
 func memberKey(id string) string { return "member_role:" + id }

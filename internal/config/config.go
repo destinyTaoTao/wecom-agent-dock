@@ -70,7 +70,7 @@ type Config struct {
 	Admins                      []string                  `yaml:"admins"`
 	AdminDisplayName            string                    `yaml:"admin_display_name"`
 	DMPolicy                    string                    `yaml:"dm_policy"`  // admin_only | allowlist | open
-	GroupMode                   string                    `yaml:"group_mode"` // restricted (default) | trusted
+	GroupMode                   string                    `yaml:"group_mode"` // restricted (default) | trusted | native | native-full
 	AllowedDMUsers              []string                  `yaml:"allowed_dm_users"`
 	DefaultAgent                string                    `yaml:"default_agent"` // codex | claude | opencode
 	DefaultRole                 string                    `yaml:"default_role"`  // dev | pm | qa
@@ -279,6 +279,11 @@ func LoadPolicy(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Native discovery has no dependency on a previously installed skill pack.
+	// Explicit read_only_mcp settings are still validated for other callers.
+	if cfg.NativeGroupMode() != "" {
+		return cfg, nil
+	}
 	if err := cfg.loadSkillPacks(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
@@ -346,7 +351,7 @@ func (c *Config) ApplyDefaults() {
 	}
 	c.DMPolicy = normalizeDMPolicy(c.DMPolicy)
 	switch strings.ToLower(strings.TrimSpace(c.GroupMode)) {
-	case "trusted", "restricted":
+	case "trusted", "restricted", string(Native), string(NativeFull):
 		c.GroupMode = strings.ToLower(strings.TrimSpace(c.GroupMode))
 	default:
 		c.GroupMode = DefaultGroupMode

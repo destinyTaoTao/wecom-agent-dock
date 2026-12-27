@@ -61,6 +61,7 @@ type Session struct {
 // AuditDetails stores bounded operational evidence, never tool arguments,
 // credentials, raw tool results or CLI session identifiers.
 type AuditDetails struct {
+	NativeMode   string   `json:"native_mode,omitempty"`
 	StreamID     string   `json:"stream_id,omitempty"`
 	Effort       string   `json:"effort,omitempty"`
 	QueueMS      int64    `json:"queue_ms,omitempty"`
