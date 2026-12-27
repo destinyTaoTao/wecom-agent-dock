@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 )
@@ -80,5 +81,50 @@ func TestMCPJournalObservesSuccessfulBoundCallsOnly(t *testing.T) {
 			t.Fatalf("unexpected proof for %d bytes, want %v", len(got), tc.ok)
 		}
 		active.set(req)
+	}
+}
+
+func TestOverlappingMCPJournalRefresh(t *testing.T) {
+	active := &turnResources{}
+	active.set(TurnRequest{TrustedGroup: true, PromptInput: PromptInput{IsGroup: true}})
+	journal := mcpJournal{active: active, key: "mcp_logs"}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"first"}]}}`)
+		} else {
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":2,"result":{"isError":true}}`)
+		}
+	}))
+	defer srv.Close()
+	svc := config.ReadOnlyServer{URL: srv.URL, Tools: []string{"read_logs"}}
+	call := func(id int) {
+		payload := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"read_logs","arguments":{}}}`, id)
+		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+		w := httptest.NewRecorder()
+		serveMCPRoute(w, r, svc, nil, journal)
+		if w.Code != 200 {
+			t.Errorf("call %d status %d", id, w.Code)
+		}
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); call(1) }()
+	select {
+	case <-started:
+		call(2)
+	case <-done:
+		t.Error("first call did not reach upstream")
+	case <-time.After(5 * time.Second):
+		t.Error("first call timed out")
+	}
+	close(release)
+	<-done
+	if active.active.Load().journal.take(journal.key) != "" {
+		t.Error("a late response replaced a newer failed check")
 	}
 }

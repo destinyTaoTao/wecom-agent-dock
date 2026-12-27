@@ -31,49 +31,64 @@ const journalLimit = 128 << 10
 // interpretation is correct. Notes are private candidates for revalidation.
 type journalProofs struct {
 	mu    sync.Mutex
-	proof map[string]string
+	proof map[string]*journalProof
 	count int
 }
 
-func (p *journalProofs) observe(tool, text string) {
-	p.set(tool, "")
+type journalProof struct{ digest string }
+type journalRecorder func([]byte)
+
+// A newer lookup revokes the old result at dispatch. Parallel replies keep
+// their original bytes, but only the most recent request can enable a note.
+func (p *journalProofs) begin(tool string) journalRecorder {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.proof == nil {
+		p.proof = map[string]*journalProof{}
+	}
+	entry := &journalProof{}
+	p.proof[tool] = entry
+	return func(body []byte) {
+		digest := sha256.Sum256(body)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.proof[tool] == entry {
+			entry.digest = fmt.Sprintf("%x", digest[:8])
+		}
+	}
+}
+
+func (record journalRecorder) observe(text string) {
 	if strings.TrimSpace(text) == "" || len(text) > maxListingBytes {
 		return
 	}
 	var v struct {
 		Status       string
 		OK, Executed *bool
+		IsError      bool
+		Error        json.RawMessage
 	}
-	if json.Unmarshal([]byte(text), &v) == nil {
-		if v.OK != nil && !*v.OK || v.Executed != nil && !*v.Executed || v.Status != "" && !slices.Contains([]string{"success", "resolved", "ok", "complete"}, v.Status) {
+	body := []byte(text)
+	if json.Unmarshal(body, &v) == nil {
+		if v.OK != nil && !*v.OK || v.Executed != nil && !*v.Executed || v.IsError ||
+			len(v.Error) > 0 && string(v.Error) != "null" && string(v.Error) != `""` ||
+			v.Status != "" && !slices.Contains([]string{"success", "resolved", "ok", "complete"}, v.Status) {
 			return
 		}
 	}
-	digest := sha256.Sum256([]byte(text))
-	p.set(tool, fmt.Sprintf("%x", digest[:8]))
+	record(body)
 }
-func (p *journalProofs) set(tool, digest string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if digest == "" {
-		delete(p.proof, tool)
-		return
-	}
-	if p.proof == nil {
-		p.proof = map[string]string{}
-	}
-	p.proof[tool] = digest
-}
+
 func (p *journalProofs) take(tool string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.count >= 3 || p.proof[tool] == "" {
+	entry := p.proof[tool]
+	if p.count >= 3 || entry == nil || entry.digest == "" {
 		return ""
 	}
-	digest := p.proof[tool]
 	delete(p.proof, tool)
 	p.count++
-	return digest
+	return entry.digest
 }
 
 type journalBinding struct {

@@ -82,15 +82,16 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 				if producers[name] {
 					record = turn.receipts.begin(receiptKey(name, q, values))
 				}
+				var learn journalRecorder
 				if canLearn {
-					turn.journal.observe(tool, "")
+					learn = turn.journal.begin(tool)
 				}
 				text, err := runSkillQuery(ctx, id, tool, dir, q, values, drop)
 				if turn != active.active.Load() {
 					return "", fs.ErrPermission
 				}
-				if err == nil && canLearn {
-					turn.journal.observe(tool, text)
+				if err == nil && learn != nil {
+					learn.observe(text)
 				}
 				if err == nil && record != nil {
 					record(text)
@@ -141,7 +142,11 @@ func runLookup(ctx context.Context, id [32]byte, tool, binary, dir string, args,
 func auditLookup(id [32]byte, tool string, err *error) func() {
 	start := time.Now()
 	return func() {
-		slog.Info("read-only skill query", "session", fmt.Sprintf("%x", id[:8]), "tool", tool, "ok", *err == nil, "duration_ms", time.Since(start).Milliseconds())
+		kind := "read-only skill query"
+		if tool == "record_skill_note" {
+			kind = "private skill note"
+		}
+		slog.Info(kind, "session", fmt.Sprintf("%x", id[:8]), "tool", tool, "ok", *err == nil, "duration_ms", time.Since(start).Milliseconds())
 	}
 }
 

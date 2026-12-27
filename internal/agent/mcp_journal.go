@@ -2,9 +2,7 @@ package agent
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 )
 
 // Observe only configured sources. Never change bytes, block SSE forwarding
@@ -12,6 +10,7 @@ import (
 type mcpJournal struct {
 	active *turnResources
 	key    string
+	record journalRecorder
 }
 
 func (j mcpJournal) turn() *turnFiles {
@@ -26,7 +25,7 @@ func (j mcpJournal) turn() *turnFiles {
 }
 
 func (j mcpJournal) finish(turn *turnFiles, id string, sse bool, out *lookupOutput) {
-	if out == nil || out.over || j.turn() != turn {
+	if out == nil || out.over || j.record == nil || j.turn() != turn {
 		return
 	}
 	valid := func(raw []byte) bool {
@@ -71,6 +70,5 @@ func (j mcpJournal) finish(turn *turnFiles, id string, sse bool, out *lookupOutp
 	} else if !valid(body) {
 		return
 	}
-	digest := sha256.Sum256(body)
-	turn.journal.set(j.key, fmt.Sprintf("%x", digest[:8]))
+	j.record(body)
 }

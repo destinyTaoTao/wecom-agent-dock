@@ -123,16 +123,33 @@ func TestSkillJournalUsesOnlyCurrentEvidence(t *testing.T) {
 
 func TestJournalProofIsBounded(t *testing.T) {
 	var proof journalProofs
-	for _, raw := range []string{"", `{"status":"failed"}`, `{"ok":false}`, `{"executed":false}`, strings.Repeat("x", maxListingBytes+1)} {
-		proof.observe("action", raw)
+	for _, raw := range []string{"", `{"status":"failed"}`, `{"ok":false}`, `{"executed":false}`, `{"isError":true}`, `{"error":"no data source"}`, strings.Repeat("x", maxListingBytes+1)} {
+		proof.begin("action").observe(raw)
 		if proof.take("action") != "" {
 			t.Error("unusable evidence")
 		}
 	}
 	for i := 0; i < 4; i++ {
-		proof.observe("action", "evidence")
+		proof.begin("action").observe("evidence")
 		if got := proof.take("action"); (got != "") != (i < 3) {
 			t.Fatal("unexpected quota", i)
 		}
+	}
+}
+
+func TestLateScriptJournalCannotReplaceNewerEvidence(t *testing.T) {
+	var proofs journalProofs
+	older := proofs.begin("query_log")
+	now := proofs.begin("query_log")
+	now.observe("current")
+	older.observe("outdated")
+	var expected journalProofs
+	expected.begin("query_log").observe("current")
+	if got := proofs.take("query_log"); got == "" || got != expected.take("query_log") {
+		t.Error("older result used")
+	}
+	older.observe("outdated")
+	if proofs.take("query_log") != "" {
+		t.Error("reused consumed evidence")
 	}
 }

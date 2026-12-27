@@ -376,7 +376,7 @@ func serveMCPRoute(w http.ResponseWriter, r *http.Request, svc config.ReadOnlySe
 			return
 		}
 		if method == "tools/call" && turn != nil {
-			turn.journal.observe(journal.key, "")
+			journal.record = turn.journal.begin(journal.key)
 		}
 		rpcReqID = reqID
 		rpcReqIDKey = canonicalRPCIDKey(reqID)
