@@ -50,6 +50,7 @@ func (a *turnResources) permits(path string, imageOnly bool) bool {
 
 type readScope struct {
 	work      string
+	docs      string
 	trees     []string
 	projects  []string
 	worktrees string
@@ -75,7 +76,8 @@ func (r TurnRequest) readScope(source string) readScope {
 			scope.files = append(scope.files, filepath.Join(r.GroupDir, n))
 		}
 		scope.worktrees = filepath.Join(r.GroupDir, "worktrees")
-		scope.trees = append(scope.trees, filepath.Join(r.GroupDir, "docs"))
+		scope.docs = filepath.Join(r.GroupDir, "docs")
+		scope.trees = append(scope.trees, scope.docs)
 	}
 	for _, dir := range append([]string{r.WorkDir}, r.ExtraDirs...) {
 		if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir || normalizePathForCompare(dir) == normalizePathForCompare(user) || normalizePathForCompare(dir) == normalizePathForCompare(data) || normalizePathForCompare(dir) == normalizePathForCompare(r.GroupDir) {
@@ -222,7 +224,8 @@ func textFile(root *os.Root, rel string) ([]byte, error) {
 }
 
 func (s readScope) attachmentImage(raw string) ([]byte, string, error) {
-	if !s.resources.permits(raw, true) {
+	archived := s.docs != "" && filepath.IsAbs(raw) && normalizePathForCompare(filepath.Dir(raw)) == normalizePathForCompare(s.docs)
+	if !archived && !s.resources.permits(raw, true) {
 		return nil, "", fs.ErrPermission
 	}
 	root, rel, err := s.open(raw)
@@ -230,12 +233,15 @@ func (s readScope) attachmentImage(raw string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	defer root.Close()
+	const maxImage = 5 << 20
+	if st, err := root.Lstat(rel); err != nil || !st.Mode().IsRegular() || st.Size() > maxImage {
+		return nil, "", fs.ErrInvalid
+	}
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, "", err
 	}
 	defer f.Close()
-	const maxImage = 5 << 20
 	data, err := io.ReadAll(io.LimitReader(f, maxImage+1))
 	if err != nil || len(data) > maxImage {
 		return nil, "", fs.ErrInvalid
@@ -254,7 +260,12 @@ func (s readScope) read(ctx context.Context, args map[string]string) (string, er
 		return "", err
 	}
 	defer root.Close()
-	raw, err := textFile(root, rel)
+	var raw []byte
+	if strings.EqualFold(filepath.Ext(rel), ".docx") && (root.Name() == s.docs || s.resources.permits(args["path"], false)) {
+		raw, err = readWordText(ctx, root, rel)
+	} else {
+		raw, err = textFile(root, rel)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -396,7 +407,7 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 
 func (s readScope) tools() localTools {
 	return localTools{
-		"read_text":   {description: "Read up to 400 numbered lines of a UTF-8 source, document or SKILL.md. Use an absolute authorized path or one relative to the given project. Optional start_line is a string.", required: []string{"path"}, optional: []string{"start_line"}, run: s.read},
+		"read_text":   {description: "Read up to 400 numbered lines of UTF-8 text, a group/attached DOCX body, or SKILL.md. Use an absolute authorized path or one relative to the given project. Optional start_line is a string.", required: []string{"path"}, optional: []string{"start_line"}, run: s.read},
 		"git_history": {description: "Read the latest 20 local commit subjects and dates at HEAD. Optional path must be an authorized project root. Optional file is a single existing visible file relative to that root.", optional: []string{"path", "file"}, run: s.gitHistory},
 		"list_files":  {description: "List visible project files under path. Optional glob matches the filename, e.g. *.go. Paths in the result are relative to the authorized root.", optional: []string{"path", "glob"}, run: s.scan},
 		"search_text": {description: "Search UTF-8 source or documents with a Go regular expression. Optional path (directory or file) and filename glob. Results include line numbers.", required: []string{"pattern"}, optional: []string{"path", "glob"}, run: s.scan},
@@ -415,8 +426,8 @@ func (r *TurnRequest) guardSessionTools(source string, active *turnResources) (f
 		scope.resources = active
 	}
 	tools := scope.tools()
-	if active != nil || len(r.ImagePaths) > 0 {
-		tools["read_image"] = localTool{description: "Open one of this message's image attachments by its exact absolute path.", required: []string{"path"}, image: scope.attachmentImage}
+	if active != nil || len(r.ImagePaths) > 0 || len(r.DocNames) > 0 {
+		tools["read_image"] = localTool{description: "Open one current image attachment or an archived image in this group's docs/ by its exact absolute path.", required: []string{"path"}, image: scope.attachmentImage}
 	}
 	if r.trustedOperator() {
 		r.addTrustedQueries(tools, source, scope.resources)

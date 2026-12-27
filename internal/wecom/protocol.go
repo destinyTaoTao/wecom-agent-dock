@@ -58,7 +58,7 @@ type MixedBlock struct {
 type QuoteBlock struct {
 	MsgType string        `json:"msgtype"`
 	Text    *TextPayload  `json:"text,omitempty"`
-	Voice   *TextPayload  `json:"voice,omitempty"`
+	Voice   *VoicePayload `json:"voice,omitempty"`
 	Image   *MediaPayload `json:"image,omitempty"`
 	File    *MediaPayload `json:"file,omitempty"`
 	Mixed   *MixedBlock   `json:"mixed,omitempty"`

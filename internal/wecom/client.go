@@ -541,7 +541,7 @@ func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) 
 			}
 		case "voice":
 			if q.Voice != nil {
-				addText(&quoteTexts, q.Voice.Content)
+				addText(&quoteTexts, q.Voice.EffectiveText())
 			}
 		case "image":
 			addMedia(q.Image, "image", true)

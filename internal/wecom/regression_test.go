@@ -266,3 +266,17 @@ func TestProgressAckTimeoutPreservesSharedConnection(t *testing.T) {
 		t.Fatalf("expected proactive final delivery after progress timeout: inline=%v err=%v sent=%+v", inline, err, tr.sentMsgs)
 	}
 }
+
+func TestQuotedVoiceRecognizesEitherTranscriptionField(t *testing.T) {
+	for _, field := range []string{"text", "content"} {
+		var body MsgCallbackBody
+		raw := fmt.Sprintf(`{"msgtype":"text","text":{"content":"核对规则"},"quote":{"msgtype":"voice","voice":{"%s":"引用的语音"}}}`, field)
+		if err := json.Unmarshal([]byte(raw), &body); err != nil {
+			t.Fatal(err)
+		}
+		msg := NewClient(ClientOptions{}).buildIncomingMessage(&body, ReplyContext{})
+		if msg == nil || msg.QuoteText != "引用的语音" || msg.FromVoice {
+			t.Fatal("voice quote missing or interpreted as command")
+		}
+	}
+}

@@ -386,7 +386,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	var out strings.Builder
 	if isGroup {
 		out.WriteString("**WeCom Agent Dock · 群聊使用指南**\n")
-		out.WriteString("直接 `@我 + 问题` 即可（支持图文、语音、文件与引用消息），每人每群独立会话、互不干扰。\n\n")
+		out.WriteString("直接 `@我 + 问题` 即可（支持图文混排和引用消息），每人每群独立会话、互不干扰。\n\n")
 	} else {
 		out.WriteString("**WeCom Agent Dock · 私聊使用指南**\n直接发送文字、截图或文件即可开始协作与排查。\n\n")
 	}
@@ -1051,8 +1051,10 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		}
 	}
 
-	// 1. Archive uploaded or quoted attachment(s) into groups/<chat>/docs/
-	if msg.HasMedia() {
+	// Archive text only on an explicit save command. Listing with a quote is read-only.
+	save := subLow == "save" || subLow == "add" || sub == "存" || sub == "保存"
+	quote := save && msg.HasQuote && !msg.HasMedia() && strings.TrimSpace(msg.QuoteText) != ""
+	if msg.HasMedia() || quote {
 		if !isAdmin {
 			return "🔒 仅管理员可归档群文档；普通成员发 `/doc` 可查看已归档文档列表。"
 		}
@@ -1063,22 +1065,40 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 			return "❌ " + err.Error()
 		}
 		customName := arg
-		if subLow == "save" || subLow == "add" || subLow == "存" || subLow == "保存" {
+		if save {
 			customName = rest
+		}
+		files := msg.Files
+		if quote {
+			if customName == "" {
+				customName = "群消息"
+			}
+			if !strings.EqualFold(filepath.Ext(customName), ".md") {
+				customName += ".md"
+			}
+			if strings.HasPrefix(customName, ".") || strings.ContainsAny(customName, "/\\\r\n~") {
+				return "文档名称请使用简短的标题。"
+			}
+			files = []wecom.MediaAttachment{{Kind: "file", FileName: customName, Data: []byte(b.replyText(msg.QuoteText, false) + "\n")}}
 		}
 		room := b.room(msg.ChatID)
 		room.mu.Lock()
 		defer room.mu.Unlock()
+		if ctx.Err() != nil || !b.IsAdmin(msg.UserID) {
+			return "🔒 已停止归档，请检查管理员权限。"
+		}
 		g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 		if err != nil {
-			return "操作失败：" + err.Error()
+			return "操作失败，无法读取群配置。"
 		}
-		saved, err := b.ws.SaveDocs(msg.ChatID, customName, msg.Images, msg.Files)
+		saved, err := b.ws.SaveDocs(msg.ChatID, customName, msg.Images, files)
 		if err != nil {
 			return "❌ 归档失败：" + err.Error()
 		}
 		g.ContextHash = b.ws.ContextHash(msg.ChatID)
-		_ = b.store.UpsertGroup(g)
+		if err := b.store.UpsertGroup(g); err != nil {
+			return "⚠️ 文件已归档，群配置更新失败，请用 /doc 核对。"
+		}
 		return fmt.Sprintf("✅ 已归档至本群文档库（`docs/`）：%s\n全群后续提问将按需自动参考。", strings.Join(saved, "、"))
 	}
 
@@ -1096,12 +1116,17 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		room := b.room(msg.ChatID)
 		room.mu.Lock()
 		defer room.mu.Unlock()
+		if ctx.Err() != nil || !b.IsAdmin(msg.UserID) {
+			return "🔒 已停止删除，请检查管理员权限。"
+		}
 		if err := b.ws.DeleteDoc(msg.ChatID, rest); err != nil {
 			return "❌ 删除失败：" + err.Error()
 		}
 		if g, _ := b.store.GetGroup(msg.ChatID); g != nil {
 			g.ContextHash = b.ws.ContextHash(msg.ChatID)
-			_ = b.store.UpsertGroup(g)
+			if err := b.store.UpsertGroup(g); err != nil {
+				return "⚠️ 文件已删除，群配置更新失败，请用 /doc 核对。"
+			}
 		}
 		return fmt.Sprintf("✅ 已删除群文档 `%s`。", filepath.Base(rest))
 	}
@@ -1114,7 +1139,7 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		}
 		if len(docs) == 0 {
 			if isAdmin {
-				return "当前群文档库（`docs/`）为空。发送文件或**引用群里发过的文件**并回复 `存文档`（或 `/doc`）即可长期归档。"
+				return "文档库为空。引用需求消息后发 `/doc 保存 验收规则` 即可归档，附件需企微回调提供原文件。"
 			}
 			return "当前群尚未归档需求或接口文档。"
 		}
@@ -1124,13 +1149,13 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 			fmt.Fprintf(&out, "- `%s`（%s · %s）\n", d.Name, formatByteSize(d.Size), d.ModTime.Format("01-02 15:04"))
 		}
 		if isAdmin {
-			out.WriteString("\n管理员可引用文件回复 `存文档` 新增，或发 `/doc 删除 <文件名>` 清理。")
+			out.WriteString("\n管理员可引用文字或文件发 `/doc 保存 名称` 归档，或发 `/doc 删除 <文件名>` 清理。")
 		}
 		return strings.TrimSpace(out.String())
 	}
 
 	if isAdmin {
-		return "未检测到文件附件。请带文件发送 `/doc`，或**引用群内文件消息**回复 `存文档`；查看列表发 `/doc`，删除发 `/doc 删除 <文件名>`。"
+		return "未收到可归档的内容。请引用文字发 `/doc 保存 名称`，或在企微能提供原文件时引用附件。查看列表发 `/doc`。"
 	}
 	return "发送 `/doc` 可查看本群已归档文档列表。"
 }
