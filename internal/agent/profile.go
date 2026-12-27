@@ -89,6 +89,27 @@ func (p Profile) Label() string {
 	return label
 }
 
+// ExecutionPolicy returns the CLI settings that may change the effective data
+// access of a turn. Use only for in-memory comparisons or hashing, never log it.
+func ExecutionPolicy(cfg config.AgentsConfig, name string) any {
+	switch name {
+	case "codex":
+		c := cfg.Codex
+		c.Model, c.Effort = "", ""
+		return c
+	case "claude":
+		c := cfg.Claude
+		c.Model, c.Effort = "", ""
+		return c
+	case "opencode":
+		c := cfg.OpenCode
+		c.Model = ""
+		return c
+	default:
+		return nil
+	}
+}
+
 // ProviderSecrets is used only to construct a reply redactor, never logged.
 func ProviderSecrets(cfg config.AgentsConfig) []string {
 	envs := []map[string]string{cfg.Codex.Env, cfg.Claude.Env, cfg.OpenCode.Env}

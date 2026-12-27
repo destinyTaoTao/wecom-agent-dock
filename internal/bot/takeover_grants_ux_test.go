@@ -650,7 +650,9 @@ func TestSkillGrantsIsolationExpiryRevokeAndPersistence(t *testing.T) {
 	b.cfgMu.Lock()
 	b.cfg.DelegableSkills = []string{"ops-*"}
 	b.cfgMu.Unlock()
-	expSoon := time.Now().Add(1 * time.Second).Unix()
+	// Expiry is stored in whole seconds. Leave at least one full second to
+	// start the second bot and assert the warm session before the timer fires.
+	expSoon := time.Now().Unix() + 2
 	rawSoon, _ := json.Marshal([]skillGrant{
 		{Skill: "ops-api-test", UserID: "alice", ExpiresAt: expSoon, GrantedBy: "admin1", GrantedAt: time.Now().Unix()},
 		{Skill: "ops-deploy", UserID: "bob", ExpiresAt: time.Now().Add(-10 * time.Second).Unix(), GrantedBy: "admin1", GrantedAt: time.Now().Add(-time.Minute).Unix()},

@@ -69,15 +69,16 @@ func (b *Bot) executeTurn(
 
 	// Limit invalidation to changes in the actual access policy. A model-only
 	// reload must not discard an answer that has already been computed.
+	policy := dataPolicy(cfg, effAgent)
 	sameAccess := func() bool {
 		current := b.config()
 		if current == cfg {
 			return true
 		}
-		if current.GroupMode != cfg.GroupMode || !reflect.DeepEqual(current.Access, cfg.Access) {
+		if !reflect.DeepEqual(current.Access, cfg.Access) {
 			return false
 		}
-		if scopedTurn && !sameScopedPolicy(current, cfg) {
+		if !reflect.DeepEqual(dataPolicy(current, effAgent), policy) {
 			return false
 		}
 		if adminElevated && !current.AdminGroupTakeover {
@@ -195,17 +196,29 @@ func (b *Bot) executeTurn(
 	replyText := func(text string) string {
 		return b.replyText(text, access.raw && sameAccess() && b.IsAdmin(msg.UserID) == isAdmin && slotCtx.Err() == nil)
 	}
+	// A delivery retry may survive a model-only reload but must not cross a
+	// grant, group binding, administrator or tool-policy boundary.
+	scopeBytes, err := json.Marshal([]any{
+		policy, msg.ChatType, isAdmin, adminElevated, authorizationID, trustedGroup,
+		caps.SupportsScopedMCP, caps.SupportsTrustedGroup, sortedStringsCopy(grantedSkills),
+		g.DefaultEnv, g.RepoOriginPath, g.WorktreePath, g.Branch, g.Projects, g.RelatedDirs,
+	})
+	if err != nil {
+		finish("error", "无法核验当前会话的权限范围。")
+		return
+	}
+	answerScope := fmt.Sprintf("%x", sha256.Sum256(scopeBytes))
 	// A recovery command participates in the same FIFO and authorization checks.
 	recoverCmd := strings.TrimSpace(msg.Text)
 	resumeOnly := false
 	if elevatedMode != "exec" && !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && (recoverCmd == "/last" || recoverCmd == "/continue" || recoverCmd == "继续") {
-		text, pending, err := b.store.Recovery(msg.ChatID, msg.UserID, recoveryKey)
+		cached, err := b.store.Recovery(msg.ChatID, msg.UserID, recoveryKey)
 		if err != nil {
 			finish("error", "读取历史答案失败。")
 			return
 		}
-		if text != "" && (pending || recoverCmd == "/last") {
-			_, err = stream.Finish(slotCtx, "（重发最近一次完整答案，部分内容可能已送达）\n"+replyText(text))
+		if cached.Scope == answerScope && cached.Answer != "" && (cached.Pending || recoverCmd == "/last") {
+			_, err = stream.Finish(slotCtx, "（重发最近一次完整答案，部分内容可能已送达）\n"+replyText(cached.Answer))
 			if err == nil {
 				room.mu.Lock()
 				if _, ok := valid(); ok {
@@ -464,30 +477,11 @@ func (b *Bot) executeTurn(
 	var previous turnRoute
 	sortedRelated := slices.Clone(extraDirs)
 	sort.Strings(sortedRelated)
-	policy, _ := json.Marshal([]any{
-		cfg.ReadOnlyMCP,
-		cfg.TrustedQueries,
-		cfg.TrustedLarkDocsAs,
-		cfg.ReadOnlySkills,
-		cfg.ReadOnlySkillTriggers,
-		sortedStringsCopy(cfg.TrustedSkillExcludePrefixes),
-		sortedStringsCopy(cfg.PrivilegedSkills),
-		sortedStringsCopy(cfg.DelegableSkills),
-		grantedSkills,
-		sortedStringsCopy(cfg.TrustedStateDirs),
-		sortedStringsCopy(cfg.TrustedDropEnvVars),
-		profile.InjectReadOnlyMCP, profile.Model, profile.Effort, profile.Variant,
-		access.role,
-		access.raw,
-		trustedGroup,
-		adminElevated,
-		authorizationID,
-		caps.SupportsScopedMCP,
-		caps.SupportsTrustedGroup,
-		g.DefaultEnv,
-		sortedRelated,
+	sessionPolicy, _ := json.Marshal([]any{
+		answerScope, workDir, sortedRelated, g.Model,
+		profile.Model, profile.Effort, profile.Variant, access.role, access.raw,
 	})
-	boundary := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("v7:%v:%v:%v:%s:%s:%s:%s:%s", isAdmin, msg.ChatType == "group", adminElevated, cfg.ProjectRoot, workDir, g.RepoOriginPath, g.Model, policy))))
+	boundary := fmt.Sprintf("%x", sha256.Sum256(sessionPolicy))
 	role := g.Role
 	if access.role == "dev" || access.role == "qa" || access.role == "pm" {
 		role = access.role
@@ -802,7 +796,7 @@ func (b *Bot) executeTurn(
 	}
 	cleanAnswer = replyText(cleanAnswer)
 	if elevatedMode != "exec" {
-		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, recoveryKey, cleanAnswer, true); err != nil {
+		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, recoveryKey, store.Recovery{Answer: cleanAnswer, Pending: true, Scope: answerScope}); err != nil {
 			log.Warn("cannot cache answer for recovery")
 		}
 	}

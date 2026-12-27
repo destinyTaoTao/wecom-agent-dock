@@ -183,6 +183,7 @@ CREATE TABLE IF NOT EXISTS turn_recovery (
  user_id TEXT NOT NULL,
  answer TEXT NOT NULL,
  pending INTEGER NOT NULL,
+ scope_hash TEXT NOT NULL DEFAULT '',
  updated_at INTEGER NOT NULL
 );
 
@@ -304,6 +305,10 @@ func Open(dbPath string) (*Store, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("migrate sessions.%s: %w", col, err)
 		}
+	}
+	if err := ensureColumn(db, "turn_recovery", "scope_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate turn_recovery.scope_hash: %w", err)
 	}
 	if err := ensureColumn(db, "audit_logs", "details", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
 		_ = db.Close()
@@ -606,23 +611,31 @@ func (s *Store) SaveSession(sess *Session) error {
 	return err
 }
 
-// Recovery data is scoped to one chat, user and engine. Never feed it into public Q&A.
-func (s *Store) SaveRecovery(chat, user, engine, answer string, pending bool) error {
-	_, err := s.db.Exec("INSERT OR REPLACE INTO turn_recovery VALUES(?,?,?,?,?,?)", SessionKey(chat, user, engine), chat, user, answer, pending, time.Now().Unix())
+// Recovery is private to the initiating user and authority. Never use it as group context.
+type Recovery struct {
+	Answer, Scope string
+	Pending       bool
+}
+
+func (s *Store) SaveRecovery(chat, user, engine string, r Recovery) error {
+	if r.Scope == "" {
+		return errors.New("missing recovery scope")
+	}
+	_, err := s.db.Exec("INSERT OR REPLACE INTO turn_recovery(session_key,chat_id,user_id,answer,pending,scope_hash,updated_at) VALUES(?,?,?,?,?,?,?)", SessionKey(chat, user, engine), chat, user, r.Answer, r.Pending, r.Scope, time.Now().Unix())
 	return err
 }
+
 func (s *Store) ConfirmRecovery(chat, user, engine string) error {
 	_, err := s.db.Exec("UPDATE turn_recovery SET pending=0 WHERE session_key=? AND chat_id=? AND user_id=?", SessionKey(chat, user, engine), chat, user)
 	return err
 }
-func (s *Store) Recovery(chat, user, engine string) (string, bool, error) {
-	var text string
-	var pending bool
-	err := s.db.QueryRow("SELECT answer,pending FROM turn_recovery WHERE session_key=? AND chat_id=? AND user_id=? AND updated_at>=?", SessionKey(chat, user, engine), chat, user, time.Now().Add(-30*time.Minute).Unix()).Scan(&text, &pending)
+func (s *Store) Recovery(chat, user, engine string) (Recovery, error) {
+	var r Recovery
+	err := s.db.QueryRow("SELECT answer,pending,scope_hash FROM turn_recovery WHERE session_key=? AND chat_id=? AND user_id=? AND updated_at>=?", SessionKey(chat, user, engine), chat, user, time.Now().Add(-30*time.Minute).Unix()).Scan(&r.Answer, &r.Pending, &r.Scope)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", false, nil
+		return Recovery{}, nil
 	}
-	return text, pending, err
+	return r, err
 }
 
 func (s *Store) DeleteUserSessions(chatID, userID string) (int64, error) {

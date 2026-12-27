@@ -24,6 +24,7 @@ import (
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -105,11 +106,11 @@ func TestRoutingReset(t *testing.T) {
 	b, a, tr := fixture(t)
 	dispatch(b, tr, "1", "owner", "/init")
 	dispatch(b, tr, "2", "member", "查询")
-	if err := b.store.SaveRecovery("g", "member", "codex", "old", true); err != nil {
+	if err := b.store.SaveRecovery("g", "member", "codex", store.Recovery{Answer: "old", Pending: true, Scope: "access"}); err != nil {
 		t.Fatal(err)
 	}
 	dispatch(b, tr, "3", "member", "新问题 继续")
-	if text, _, err := b.store.Recovery("g", "member", "codex"); err != nil || text == "old" {
+	if rec, err := b.store.Recovery("g", "member", "codex"); err != nil || rec.Answer == "old" {
 		t.Fatal("stale recovery survived reset")
 	}
 	if len(a.calls) != 2 || a.calls[1].ThreadID != "" || a.calls[1].NoReplay {
@@ -1031,9 +1032,9 @@ func TestBotCrossToolSplitPEMReplayAuditLogAndAdminDM(t *testing.T) {
 	if !strings.Contains(tr.latest(), "normal suffix") {
 		t.Fatalf("missing safe suffix in reply: %q", tr.latest())
 	}
-	rec, _, err := b.store.Recovery("g-pem", "u1", "claude")
-	if err != nil || strings.Contains(rec, secret) || !strings.Contains(rec, "normal suffix") {
-		t.Fatalf("bad Recovery record: %q err=%v", rec, err)
+	rec, err := b.store.Recovery("g-pem", "u1", "claude")
+	if err != nil || strings.Contains(rec.Answer, secret) || !strings.Contains(rec.Answer, "normal suffix") {
+		t.Fatalf("bad Recovery record: %q err=%v", rec.Answer, err)
 	}
 	recent, err := b.store.LatestReplyInChat("g-pem")
 	if err != nil || recent == nil || strings.Contains(recent.Answer, secret) || !strings.Contains(recent.Answer, "normal suffix") {
@@ -1079,8 +1080,8 @@ func TestBotCrossToolSplitPEMReplayAuditLogAndAdminDM(t *testing.T) {
 	})
 	sendMsg(b3, tr3, "g-empty", "group", "admin1", "e-init", "/init", "")
 	sendMsg(b3, tr3, "g-empty", "group", "u1", "e-q1", "check", "")
-	if rec, _, err := b3.store.Recovery("g-empty", "u1", "claude"); err != nil || rec != "" {
-		t.Fatalf("empty answer unexpectedly persisted Recovery: %q err=%v", rec, err)
+	if rec, err := b3.store.Recovery("g-empty", "u1", "claude"); err != nil || rec.Answer != "" {
+		t.Fatalf("empty answer unexpectedly persisted Recovery: %q err=%v", rec.Answer, err)
 	}
 	if recent, err := b3.store.LatestReplyInChat("g-empty"); err != nil || recent != nil {
 		t.Fatalf("empty answer unexpectedly persisted LatestReplyInChat: %+v err=%v", recent, err)
@@ -1290,7 +1291,7 @@ func TestBotFullChainRealClaudeSubprocessAndStderrAudit(t *testing.T) {
 	sendMsg(b1, tr1, "g-cut", "group", "admin1", "cut-init", "/init", "")
 	sendMsg(b1, tr1, "g-cut", "group", "u1", "cut-actual", "check", "")
 	actualReply := tr1.latest()
-	rec, _, err := b1.store.Recovery("g-cut", "u1", "claude")
+	rec, err := b1.store.Recovery("g-cut", "u1", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1321,7 +1322,7 @@ func TestBotFullChainRealClaudeSubprocessAndStderrAudit(t *testing.T) {
 	for name, val := range map[string]string{
 		"actual":       actualReply,
 		"recent":       recent.Answer,
-		"recovery":     rec,
+		"recovery":     rec.Answer,
 		"last":         lastReply,
 		"replyPreview": replyPreview,
 		"adminDM":      adminErrReply,
@@ -1463,7 +1464,7 @@ func TestBotRepeatedResultAfterSecondToolFullChain(t *testing.T) {
 	sendMsg(b, tr, "g", "group", "admin1", "init", "/init", "")
 	sendMsg(b, tr, "g", "group", "u", "actual", "check", "")
 	received := tr.latest()
-	rec, _, err := b.store.Recovery("g", "u", "claude")
+	rec, err := b.store.Recovery("g", "u", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1498,7 +1499,7 @@ func TestBotRepeatedResultAfterSecondToolFullChain(t *testing.T) {
 		"preview":  preview,
 		"actual":   received,
 		"recent":   recent.Answer,
-		"recovery": rec,
+		"recovery": rec.Answer,
 		"last":     last,
 		"adminDM":  adminDM,
 		"audit":    errMsg,
@@ -1683,7 +1684,7 @@ func runFullReplayCase(t *testing.T, trim bool) {
 	sendMsg(b, tr, "g", "group", "admin1", "init", "/init", "")
 	sendMsg(b, tr, "g", "group", "u", "actual", "check", "")
 	received := tr.latest()
-	rec, _, err := b.store.Recovery("g", "u", "claude")
+	rec, err := b.store.Recovery("g", "u", "claude")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1718,7 +1719,7 @@ func runFullReplayCase(t *testing.T, trim bool) {
 		"preview":  preview,
 		"actual":   received,
 		"recent":   recent.Answer,
-		"recovery": rec,
+		"recovery": rec.Answer,
 		"last":     last,
 		"adminDM":  adminDM,
 		"audit":    errMsg,

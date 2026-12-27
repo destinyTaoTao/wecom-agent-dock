@@ -12,7 +12,7 @@ func TestOpaqueSessionAndRecoveryIDs(t *testing.T) {
 		if err := s.SaveSession(&Session{ChatID: p[0], UserID: p[1], ThreadID: p[0], Agent: "codex"}); err != nil {
 			t.Fatal(err)
 		}
-		if err := s.SaveRecovery(p[0], p[1], "codex", p[0], true); err != nil {
+		if err := s.SaveRecovery(p[0], p[1], "codex", Recovery{Answer: p[0], Pending: true, Scope: "access"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -21,8 +21,8 @@ func TestOpaqueSessionAndRecoveryIDs(t *testing.T) {
 		if err != nil || got == nil || got.ThreadID != p[0] {
 			t.Fatal("thread crossed a boundary")
 		}
-		answer, _, err := s.Recovery(p[0], p[1], "codex")
-		if err != nil || answer != p[0] {
+		answer, err := s.Recovery(p[0], p[1], "codex")
+		if err != nil || answer.Answer != p[0] || !answer.Pending || answer.Scope != "access" {
 			t.Fatal("recovery crossed a boundary")
 		}
 	}

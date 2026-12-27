@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
@@ -376,18 +376,19 @@ func (b *Bot) watchAccess(parent context.Context, valid func() bool) (context.Co
 	}
 }
 
-func sameScopedPolicy(a, b *config.Config) bool {
-	return a.GroupMode == b.GroupMode && a.ProjectRoot == b.ProjectRoot &&
-		a.WorkOnlyEnabled() == b.WorkOnlyEnabled() &&
-		slices.Equal(a.RepoPatterns, b.RepoPatterns) &&
-		slices.Equal(a.DelegableSkills, b.DelegableSkills) &&
-		slices.Equal(a.PrivilegedSkills, b.PrivilegedSkills) &&
-		slices.Equal(a.TrustedSkillExcludePrefixes, b.TrustedSkillExcludePrefixes) &&
-		slices.Equal(a.TrustedDropEnvVars, b.TrustedDropEnvVars) &&
-		slices.Equal(a.TrustedStateDirs, b.TrustedStateDirs) &&
-		a.TrustedLarkDocsAs == b.TrustedLarkDocsAs &&
-		reflect.DeepEqual(a.TrustedQueries, b.TrustedQueries) &&
-		reflect.DeepEqual(a.ReadOnlyMCP, b.ReadOnlyMCP) &&
-		reflect.DeepEqual(a.ReadOnlySkills, b.ReadOnlySkills) &&
-		reflect.DeepEqual(a.Repos, b.Repos)
+// Keep active-turn cancellation, answer recovery and CLI session reuse on
+// the same data policy. Display permissions are checked anew on each reply.
+func dataPolicy(cfg *config.Config, engine string) []any {
+	return []any{
+		agent.ExecutionPolicy(cfg.Agents, engine),
+		cfg.ProjectRoot, cfg.Repos, cfg.RepoPatterns,
+		cfg.GroupMode, cfg.WorkOnlyEnabled(),
+		cfg.ReadOnlyMCP, cfg.TrustedQueries, cfg.TrustedLarkDocsAs,
+		cfg.ReadOnlySkills, cfg.ReadOnlySkillTriggers,
+		sortedStringsCopy(cfg.TrustedSkillExcludePrefixes),
+		sortedStringsCopy(cfg.PrivilegedSkills),
+		sortedStringsCopy(cfg.DelegableSkills),
+		sortedStringsCopy(cfg.TrustedStateDirs),
+		sortedStringsCopy(cfg.TrustedDropEnvVars),
+	}
 }
