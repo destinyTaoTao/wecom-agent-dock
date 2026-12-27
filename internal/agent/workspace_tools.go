@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
@@ -61,17 +63,18 @@ func (a *turnResources) permits(path string, imageOnly bool) bool {
 }
 
 type readScope struct {
-	work       string
-	docs       string
-	trees      []string
-	projects   []string
-	worktrees  string
-	files      []string
-	resources  *turnResources
-	aliases    map[string]string
-	skills     map[string]string
-	skillRoots map[string]bool
-	private    []string
+	work         string
+	docs         string
+	trees        []string
+	projects     []string
+	worktrees    string
+	files        []string
+	resources    *turnResources
+	aliases      map[string]string
+	skills       map[string]string
+	skillRoots   map[string]bool
+	hostJournals map[string]bool
+	private      []string
 }
 
 func (r TurnRequest) readScope(source string) readScope {
@@ -124,8 +127,20 @@ func (r TurnRequest) readScope(source string) readScope {
 			}
 		}
 	}
+	// A configured journal belongs to the host user. The per-member copy is
+	// accessible only via read_skill_notes, never via file aliases or search.
+	scope.hostJournals = make(map[string]bool)
+	for _, q := range r.TrustedQueries {
+		if dir := scope.skills[q.Skill]; dir != "" && q.Journal != "" {
+			scope.hostJournals[journalPathKey(filepath.Join(dir, filepath.FromSlash(q.Journal)))] = true
+		}
+	}
 	slices.SortFunc(scope.trees, func(a, b string) int { return len(b) - len(a) })
 	return scope
+}
+
+func journalPathKey(path string) string {
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(path)))
 }
 
 func blockedFile(name string) bool {
@@ -164,6 +179,9 @@ func (s readScope) location(raw string) (string, string, error) {
 			target = filepath.Join(dir, rel)
 			break
 		}
+	}
+	if s.hostJournals[journalPathKey(target)] {
+		return "", "", fs.ErrPermission
 	}
 	if s.resources.permits(target, false) {
 		return filepath.Dir(target), filepath.Base(target), nil
@@ -293,12 +311,65 @@ func (s readScope) openArgument(args map[string]string) (*os.Root, string, error
 	p := args["path"]
 	if name, supplied := args["skill"]; supplied {
 		dir, ok := s.skills[name]
-		if !ok || p != "" && !filepath.IsLocal(p) {
+		if !ok {
+			return nil, "", fs.ErrPermission
+		}
+		// Resolve Markdown links to another already-authorized skill by name.
+		// Never traverse the source directory's actual parent on disk.
+		p, _, _ = strings.Cut(filepath.ToSlash(p), "#")
+		if sibling, found := strings.CutPrefix(p, "../"); found {
+			next, rel, valid := strings.Cut(sibling, "/")
+			dir, ok = s.skills[next]
+			if !ok || !valid || !skillDoc(rel) {
+				return nil, "", fs.ErrPermission
+			}
+			p = rel
+		}
+		p = filepath.FromSlash(p)
+		if p != "" && !filepath.IsLocal(p) {
 			return nil, "", fs.ErrPermission
 		}
 		p = filepath.Join(dir, p)
 	}
 	return s.open(p)
+}
+
+// Honor simple heading anchors in skill guides. A renamed heading falls back
+// to the file's beginning so a stale link never hides the entire document.
+func skillHeadingLine(raw []byte, path string) int {
+	_, anchor, found := strings.Cut(path, "#")
+	if !found || anchor == "" {
+		return 1
+	}
+	anchor, err := url.PathUnescape(anchor)
+	if err != nil {
+		return 1
+	}
+	anchor = strings.ToLower(anchor)
+	n := 0
+	for line := range bytes.Lines(raw) {
+		n++
+		if !bytes.HasPrefix(line, []byte("#")) {
+			continue
+		}
+		s := strings.TrimLeft(string(line), "#")
+		if len(s) == 0 || s[0] != ' ' && s[0] != '\t' {
+			continue
+		}
+		slug := strings.Map(func(r rune) rune {
+			switch {
+			case unicode.IsSpace(r):
+				return '-'
+			case unicode.IsLetter(r) || unicode.IsNumber(r) || r == '-' || r == '_':
+				return unicode.ToLower(r)
+			}
+			return -1
+		}, strings.TrimSpace(s))
+		if slug == anchor {
+			return n
+		}
+	}
+	return 1
 }
 
 func (s readScope) read(ctx context.Context, args map[string]string) (string, error) {
@@ -321,6 +392,9 @@ func (s readScope) read(ctx context.Context, args map[string]string) (string, er
 	}
 	raw = []byte(wecom.RedactSecrets(string(raw)))
 	start := 1
+	if args["skill"] != "" && args["start_line"] == "" {
+		start = skillHeadingLine(raw, args["path"])
+	}
 	if v := args["start_line"]; v != "" {
 		start, err = strconv.Atoi(v)
 		if err != nil || start < 1 {
@@ -401,6 +475,9 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 			return nil
 		}
 		abs := filepath.Join(root.Name(), filepath.FromSlash(path))
+		if len(s.hostJournals) != 0 && s.hostJournals[journalPathKey(abs)] {
+			return nil
+		}
 		for _, blocked := range s.private {
 			if normalizePathForCompare(abs) == normalizePathForCompare(blocked) {
 				return fs.SkipDir
@@ -464,7 +541,7 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 
 func (s readScope) tools() localTools {
 	return localTools{
-		"read_text":   {description: "Read up to 400 numbered lines of UTF-8 text, a group/attached DOCX body, or SKILL.md. Use an absolute authorized path or one relative to the given project. For a skill guide, set skill to its installed name and path to SKILL.md or references/topic.md. Optional start_line is a string.", required: []string{"path"}, optional: []string{"start_line", "skill"}, run: s.read},
+		"read_text":   {description: "Read up to 400 numbered lines of UTF-8 text, a group/attached DOCX body, or SKILL.md. Use an absolute authorized path or one relative to the given project. For a skill guide, set skill to its installed name and path to SKILL.md, references/topic.md#heading or ../another-visible-skill/SKILL.md. Optional start_line is a string.", required: []string{"path"}, optional: []string{"start_line", "skill"}, run: s.read},
 		"git_history": {description: "Read the latest 20 local commit subjects and dates at HEAD. Optional path must be an authorized project root. Optional file is a single existing visible file relative to that root.", optional: []string{"path", "file"}, run: s.gitHistory},
 		"list_files":  {description: "List visible project files under path. Optional glob matches the filename, e.g. *.go. Paths are relative to the root. Set skill to an installed skill name to list its documentation.", optional: []string{"path", "glob", "skill"}, run: s.scan},
 		"search_text": {description: "Search UTF-8 source or documents with a Go regular expression. Optional path (directory or file) and filename glob. Results include line numbers. Set skill to an installed name to search its documentation.", required: []string{"pattern"}, optional: []string{"path", "glob", "skill"}, run: s.scan},

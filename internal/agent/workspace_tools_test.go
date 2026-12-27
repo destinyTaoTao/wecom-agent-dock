@@ -266,3 +266,58 @@ func TestSkillDocumentationDoesNotGrantLocalConfiguration(t *testing.T) {
 		t.Fatal("hidden skill exposed through alias")
 	}
 }
+
+func TestNativeSkillLinksAndPersonalJournalBoundaries(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := filepath.Join(home, ".agents", "skills")
+	dir := filepath.Join(root, "demo")
+	putFixture(t, filepath.Join(dir, "SKILL.md"), "See references/steps.md#检查-abc")
+	putFixture(t, filepath.Join(dir, "references", "steps.md"), "Preamble\n## 检查 `ABC`\nVerify results\n")
+	shared := filepath.Join(root, "shared")
+	putFixture(t, filepath.Join(shared, "SKILL.md"), "Shared conventions")
+	putFixture(t, filepath.Join(shared, "settings.json"), "PRIVATE_CONTENT")
+	putFixture(t, filepath.Join(root, "hidden", "SKILL.md"), "PRIVATE_CONTENT")
+	journal := putFixture(t, filepath.Join(shared, "references", "personal.md"), "PRIVATE_CONTENT")
+	req := TurnRequest{
+		WorkDir: t.TempDir(), GroupDir: filepath.Join(t.TempDir(), "groups", "demo"), SessionKey: "g:user:cli",
+		TrustedGroup: true, PromptInput: PromptInput{IsGroup: true}, PrivilegedSkills: []string{"hidden"},
+		TrustedQueries: map[string]config.TrustedQuery{"read": {Skill: "shared", Journal: "references/personal.md"}},
+	}
+	scope := req.readScope("")
+	for path, want := range map[string]string{
+		"references/steps.md#检查-abc":                 "2: ## 检查",
+		"references/steps.md#%E6%A3%80%E6%9F%A5-abc": "2: ## 检查",
+		"../shared/SKILL.md":                         "1: Shared conventions",
+	} {
+		got, err := scope.read(t.Context(), map[string]string{"skill": "demo", "path": path})
+		if err != nil || !strings.HasPrefix(got, want) {
+			t.Errorf("reference %q: %q %v", path, got, err)
+		}
+	}
+	got, err := scope.read(t.Context(), map[string]string{"skill": "demo", "path": "references/steps.md#检查-abc", "start_line": "3"})
+	if err != nil || !strings.HasPrefix(got, "3: Verify") {
+		t.Errorf("lost pagination: %q %v", got, err)
+	}
+	for _, args := range []map[string]string{
+		{"path": journal}, {"skill": "shared", "path": "references/personal.md"},
+		{"skill": "demo", "path": "../shared/references/personal.md#header"},
+		{"skill": "demo", "path": "../shared/settings.json#foo.md"},
+		{"skill": "demo", "path": "../hidden/SKILL.md"},
+		{"skill": "demo", "path": "../shared/../hidden/SKILL.md"},
+		{"skill": "absent", "path": "../shared/SKILL.md"},
+		{"skill": "demo", "path": "../../other/SKILL.md"},
+	} {
+		if _, e := scope.read(t.Context(), args); e == nil {
+			t.Errorf("unexpected access %v", args)
+		}
+	}
+	for _, args := range []map[string]string{
+		{"skill": "shared"}, {"skill": "shared", "pattern": "PRIVATE_CONTENT"}, {"path": journal, "pattern": "PRIVATE_CONTENT"},
+	} {
+		if body, _ := scope.scan(t.Context(), args); strings.Contains(body, "personal.md") || strings.Contains(body, "PRIVATE_CONTENT") {
+			t.Error("host journal visible via scan")
+		}
+	}
+}

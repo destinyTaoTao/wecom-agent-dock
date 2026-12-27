@@ -313,7 +313,7 @@ trusted_lark_docs_as: "bot"
 
 ### 需要运行脚本的技能
 
-只读文档或调用已有 MCP 的技能直接使用原有流程。排查步骤需要 Python 时，可以一次接入一组查询。主配置只引用本机管理员维护的技能包，路径相对主配置文件。不要从群消息、代码仓库或技能说明里自动加载权限。
+只读文档或调用已有 MCP 的技能直接使用原有流程。技能可以从 `SKILL.md` 跳到 `references/topic.md#heading`，也可以打开已授权的同级技能指南。排查步骤需要 Python 时，可以一次接入一组查询。主配置只引用本机管理员维护的技能包，路径相对主配置文件。不要从群消息、代码仓库或技能说明里自动加载权限。
 
 ```yaml
 group_mode: trusted
@@ -370,7 +370,7 @@ trusted_queries:
 
 #### 个人排查笔记
 
-技能包可以在 `code_sha256` 同级设置 `journal: state/learning/notes.md`。默认关闭。只适用于自带独立 `scripts/knowledge_store.py` 的技能。该脚本须仅依赖 Python 标准库，并接受 `目标文件 草稿文件 --expected-sha 原摘要或missing`。确认目标文件在原脚本支持的路径内。已安装技能的脚本和共享知识文件保持原样。
+技能包可以在 `code_sha256` 同级设置 `journal: state/learning/notes.md`。默认关闭。只适用于自带独立 `scripts/knowledge_store.py` 的技能。该脚本须仅依赖 Python 标准库，并接受 `目标文件 草稿文件 --expected-sha 原摘要或missing`。确认目标文件在原脚本支持的路径内。已安装技能的脚本和共享知识文件保持原样。配置为 `journal` 的宿主笔记不会通过 `read_text`、`list_files` 或 `search_text` 开放。其他可见的 Markdown 指南仍会供群内排查使用，安装前请核对内容。
 
 - `read_skill_notes` 只读本群、本成员、本引擎和对应查询的笔记。跨环境对比时不开放需要唯一环境的笔记。每次调用只取最近的内容，笔记只作为线索。
 - 只用 MCP 的技能也能绑定笔记来源。在技能包的 `actions` 下写 `metadata: {mcp_source: test-db}`，其中 `test-db` 必须是已授权的 `read_only_mcp` 名称。这个动作不新增工具权限，也不执行 Python 查询。仅当前轮允许的服务实际返回匹配请求编号的成功结果，才可用 `action=mcp_test-db` 记笔记。工具报错、连接中断及超过 1 MiB 的响应不作为依据。MCP 内容原样转发，笔记中只有摘要和模型提炼的线索。
