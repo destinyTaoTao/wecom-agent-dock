@@ -1,8 +1,8 @@
 # WeCom Agent Dock 配置模板
-# 复制本文件为 config.yaml（已被 .gitignore 忽略），填入新申请的企业微信智能机器人凭证即可启动。
-# 凭证支持直接填写，或用 ${ENV_VAR} 引用环境变量。
+# 先运行 init-config，只编辑生成的 config.yaml。保存后运行 check，再运行 run。
+# 在 bots 中配置企业微信长连接凭据。默认读取环境变量，也可改用仓库外的凭据文件。
 
-# 数据与状态目录（存放 bot.db、各群 CONTEXT.md / FAQ.md / docs / worktree / tmp）
+# 数据与状态目录（存放 bot.db、各群 CONTEXT.md / FAQ.md / docs / worktrees / tmp）
 data_dir: "~/.wecom-agent-dock"
 
 # 这里是扫描起点，例如 "~/projects"。留空会从常见开发目录发现 Git 仓库。
@@ -23,7 +23,7 @@ admins: []
 # 升级单中提醒介入的展示名（用于 CONTEXT.md 模板中的 @提醒）
 admin_display_name: "项目负责人"
 
-# 管理员群内显式接管最高权限开关（默认关闭；开启后仅管理员文字直发 `/exec` 或 `/takeover` 可在群内临时提权，绝不向群员扩散）
+# 只在需要管理员从群里调用原生 CLI 权限时开启。请先阅读接入指南，执行结果全群可见。
 admin_group_takeover: false
 # 群内 `/takeover` 限时接管单次最长时间（分钟，有效范围 1~60；纯内存态，进程重启自动失效）
 admin_takeover_max_minutes: 15
@@ -61,21 +61,11 @@ trusted_state_dirs: []
 # 展示权限独立于管理员、群开关、白名单和私聊准入。原文会被同群所有人看到。
 access:
   wecom_cli: ""     # 留空关闭通讯录和私聊 /auth。启用时填 wecom-cli 或绝对路径。
-  positions:                 # 仅匹配完整职务，不根据群昵称或问句授权
-    研发: dev
-    开发: dev
-    软件工程师: dev
-    研发工程师: dev
-    开发工程师: dev
-    后端开发工程师: dev
-    前端开发工程师: dev
-    Java开发工程师: dev
-    高级开发工程师: dev
-    高级研发工程师: dev
-    测试: qa
-    测试工程师: qa
-    高级测试工程师: qa
-    产品经理: pm
+  positions: {}              # 启用通讯录后可按完整职务映射角色，群昵称和消息内容不参与授权
+  # positions:
+  #   研发工程师: dev
+  #   测试工程师: qa
+  #   产品经理: pm
   lookup_keywords: {}        # 可按成员账号提供搜索词，仍须唯一且账号完全一致
   users: {}                  # 通讯录未识别时的本地角色，可以在管理员私聊用 /member 维护
   raw_roles: []    # 默认全部业务脱敏。填 [admin, dev, qa] 允许管理员、研发和测试展示业务原文。
@@ -91,7 +81,7 @@ privileged_skills: []
 delegable_skills: []
 # delegable_skills: ["incident-lookup-*", "ticket-read"]
 
-# 可选：在 trusted 受限群会话中额外剥离的本机敏感环境变量名（按需配置，避免一刀切破坏合法技能）
+# 可选。额外剥离的敏感环境变量名。请勿把写库、发布或推送凭证交给机器人账号。
 trusted_drop_env_vars: []
 # trusted_drop_env_vars: ["INTERNAL_ADMIN_SECRET", "CLOUD_ACCESS_KEY"]
 
@@ -101,7 +91,7 @@ default_agent: "codex"
 # 群默认回复角色（dev 研发视角 | pm 产品业务视角 | qa 测试视角），每群可通过 `/role` 切换
 default_role: "dev"
 
-# 非工作内容拦截：true 时群内普通成员问明显与工作无关的闲聊/娱乐问题将不调工具直接一句话礼貌拒绝（管理员不受限）
+# 群内普通成员的明确闲聊会直接拒绝，模糊问题由模型结合上下文判断。
 work_only: true
 
 # 群回复主动 @提问者 策略：always（默认，每条群最终回复带 <@userid>）| detached（仅转后台后 @）| never
@@ -133,14 +123,14 @@ repos: {}
 # 并发、队列、超时与流式进度设置
 concurrency:
   merge_window_ms: 2500       # 同一人单独发附件后等待下一条纯文字的毫秒数（推荐 2000~2500），0 关闭，上限 3000
-  max_global: 5               # 全局同时执行的 Agent 进程上限（跨群跨人并发）
+  max_global: 5               # 同时执行的问答数，已空闲的常驻进程另计
   max_per_group: 5            # 单群并发上限，多群共用时可调低
   max_queue_per_user: 3       # 单人同时允许 1 个运行中 + 2 个排队中（严格同人串行 FIFO）
   turn_timeout_seconds: 600   # 排队与执行分别计时（秒，默认各 10 分钟）。排队过期不执行，执行超时回收进程树
   rate_limit_per_min: 6       # 普通成员每分钟最多提问次数（管理员不受限）
   progress_interval_seconds: 12 # 流式进度刷新周期（秒）
   background_after_seconds: 300 # 多久转到后台继续排查，完成后另发通知。范围 1~540 秒，0 恢复默认值。
-  max_warm_sessions: 5        # LRU 热会话池上限（Claude Code 活跃用户复用常驻进程，续聊省 1~2s；0 为关闭）
+  max_warm_sessions: 5        # Claude Code 常驻会话上限，0 关闭
   warm_idle_minutes: 10       # 热会话空闲自动回收时间（分钟）
 
 # Git worktree 自动同步、会话新鲜度与定期清理
@@ -166,6 +156,7 @@ read_only_mcp: {}
 #     scopes: ["stage", "预发布"]  # 首项为环境名，其余为别名，供 /env 与提问匹配
 #     tools: ["orders-list-tables", "redis-get"]
 
+# 普通成员不能执行通用 Shell。先为技能接入只读工具，需要脚本时在 trusted_queries 单独登记。
 # 只读参考技能放在 <data_dir>/skills/<技能名>/SKILL.md。trusted 模式另外镜像本机原生技能。
 read_only_skills: {}
 # read_only_skills:

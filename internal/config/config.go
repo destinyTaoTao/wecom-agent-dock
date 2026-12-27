@@ -222,7 +222,7 @@ func DefaultConfig() *Config {
 		ShowFooter:              boolPtr(true),
 		Repos:                   map[string]string{},
 		Concurrency: ConcurrencyConfig{
-			MergeWindowMS:           800,
+			MergeWindowMS:           2500,
 			MaxGlobal:               DefaultMaxGlobal,
 			MaxPerGroup:             DefaultMaxPerGroup,
 			MaxQueuePerUser:         DefaultMaxQueuePerUser,

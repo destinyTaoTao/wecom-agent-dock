@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -192,16 +193,28 @@ func checkPublicTemplate(path string) error {
 	if err != nil {
 		return err
 	}
-	var c config.Config
-	if yaml.Unmarshal(raw, &c) != nil || len(c.Bots) != 1 ||
-		c.GroupMode != "restricted" || c.DMPolicy != "admin_only" || c.Access.WeComCLI != "" ||
-		c.AdminGroupTakeover || c.Agents.Claude.AdminInjectReadOnlyMCP ||
-		len(c.Admins)+len(c.AllowedDMUsers)+len(c.Access.RawRoles)+len(c.Access.Users)+len(c.Access.LookupKeywords)+len(c.Repos)+len(c.ReadOnlyMCP)+len(c.TrustedStateDirs)+len(c.PrivilegedSkills)+len(c.DelegableSkills)+len(c.TrustedDropEnvVars)+len(c.Agents.Claude.Env)+len(c.Agents.Codex.Env)+len(c.Agents.OpenCode.Env) != 0 {
-		return fmt.Errorf("config.example.yaml must contain only public defaults")
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	var got config.Config
+	if dec.Decode(&got) != nil || dec.Decode(&yaml.Node{}) != io.EOF {
+		return fmt.Errorf("config.example.yaml must contain one valid configuration with known fields")
 	}
-	b := c.Bots[0]
-	if b.BotID != "${WECOM_BOT_ID}" || b.BotSecret != "${WECOM_BOT_SECRET}" || b.CredentialsFile != "" || len(b.AllowFrom) > 0 || (b.WSURL != "" && b.WSURL != config.DefaultWSURL) {
-		return fmt.Errorf("config.example.yaml must use public WebSocket settings and credential placeholders")
+	// Compare every field. New private options cannot silently bypass a list
+	// of checks written for a previous release. YAML normalizes nil vs empty maps.
+	want := config.DefaultConfig()
+	want.DataDir = "~/.wecom-agent-dock"
+	want.AdminDisplayName = "项目负责人"
+	want.Bots = []config.BotConfig{{Name: "dev-assistant", BotID: "${WECOM_BOT_ID}", BotSecret: "${WECOM_BOT_SECRET}", WSURL: config.DefaultWSURL}}
+	a, err := yaml.Marshal(got)
+	if err != nil {
+		return err
+	}
+	b, err := yaml.Marshal(want)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(a, b) {
+		return fmt.Errorf("config.example.yaml must contain only public defaults and credential placeholders")
 	}
 	return nil
 }

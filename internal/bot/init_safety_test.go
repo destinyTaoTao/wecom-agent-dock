@@ -155,3 +155,25 @@ func TestInFlightProjectChangeCannotOverrideLaterAdminAction(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyableInitAndChatSpecificHelp(t *testing.T) {
+	txt := formatInitTemplateCard()
+	_, code, ok := strings.Cut(txt, "```\n")
+	body, _, closed := strings.Cut(code, "\n```")
+	cmd, parsed := parseCommand(body)
+	spec, structured := parseStructuredInit(cmd.arg)
+	if !ok || !closed || !parsed || cmd.name != "/init" || !structured || spec.invalid != "" || len(spec.projects) != 2 || spec.envRaw != "SIT3" || spec.agentRaw != "codex gpt-6.2-sol high" {
+		t.Fatalf("template cannot be pasted into chat %q", txt)
+	}
+	b := new(Bot)
+	group := b.formatHelp(true, true)
+	for _, hint := range []string{"/agent default", "/review show", "/doc 保存", "/project scan", "全群可见"} {
+		if !strings.Contains(group, hint) {
+			t.Errorf("missing %s", hint)
+		}
+	}
+	dm := b.formatHelp(true, false)
+	if strings.Contains(dm, "/grant") || strings.Contains(dm, "/takeover") || !strings.Contains(dm, "/auth contact") {
+		t.Fatal("private help does not match available commands")
+	}
+}

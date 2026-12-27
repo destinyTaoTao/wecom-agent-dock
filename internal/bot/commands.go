@@ -385,46 +385,41 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	var out strings.Builder
 	if isGroup {
-		out.WriteString("**WeCom Agent Dock · 群聊使用指南**\n")
-		out.WriteString("直接 `@我 + 问题` 即可（支持图文混排和引用消息），每人每群独立会话、互不干扰。\n\n")
+		out.WriteString("**群里怎么问**\n@我 说清问题，或引用一条消息再 @我。发截图时，把问题和图片放在同一条消息里。\n同群每人一段对话。连续提问会按顺序处理，答案全群可见。\n")
 	} else {
-		out.WriteString("**WeCom Agent Dock · 私聊使用指南**\n直接发送文字、截图或文件即可开始协作与排查。\n\n")
+		out.WriteString("**私聊怎么问**\n直接发问题、截图或文件。可以接着上次的话题问。\n")
 	}
-
-	out.WriteString("**日常排查**\n")
-	out.WriteString("- `新问题 <问题>`（或 `换话题` / `重来` / `/reset`）：开启全新上下文\n")
-	out.WriteString("- `取消`（`停` / `/stop`）：中止本人当前任务 | `/last` 重发上次答案 | `继续`（`/continue`）续接\n")
+	out.WriteString("\n**追问和进度**\n")
+	out.WriteString("- `新问题 <问题>` 换话题，`/reset` 清空自己的会话\n")
+	out.WriteString("- `/stop` 停止自己的任务，`/last` 重发最近答案，`/continue` 续接未完成的排查\n")
+	out.WriteString("- `/status` 看当前项目和引擎，`/whoami` 查权限，`/faq` 看结论，`/doc` 看文档\n")
 	if isGroup {
-		out.WriteString("- `/反馈 有用`、`/反馈 有误` 或 `/反馈 取消` 评价自己最近的答案\n")
+		out.WriteString("- `/反馈 有用`、`/反馈 有误` 或 `/反馈 取消` 评价自己最近 30 分钟内的答案\n")
 	}
-	out.WriteString("- `状态`（`背景` / `/status`）| `看faq`（`/faq`）| `/doc` 查看归档文档 | `/whoami` 查看身份\n")
-
-	if isAdmin {
-		out.WriteString("\n**管理员 · 群初始化与代码**\n")
-		out.WriteString("- `/init 模板`：获取可复制的多行结构化初始化卡片\n")
-		out.WriteString("- `/init [仓库] [分支] [环境说明]`：快捷初始化并开启群（带分支自动建独立 worktree）\n")
-		out.WriteString("- `/project scan` · `/project search 关键词` · `/项目 添加 <仓库> <分支>` · `列表` · `同步` | `同步代码`（`/sync`）| `/dir <仓库|reset>`\n")
-
-		out.WriteString("\n**管理员 · 上下文、引擎与管控**\n")
-		if isGroup {
-			out.WriteString("- `/复盘` 查看本群待核实和可沉淀的回复，`/review pin <编号>` 确认收录\n")
-		}
-		out.WriteString("- `/context [set|append|clear] <内容>` | `/pin [结论]` 沉淀 FAQ | `存文档`（`/doc`）归档文档\n")
-		out.WriteString("- `切claude` / `切codex` / `/agent <引擎> [模型] [推理强度]` | `研发/产品/测试视角`（`/role`）| `/env <环境|clear>`\n")
-		out.WriteString("- `开启` / `关闭`（`/on` / `/off`）| `/allow <userid|all>` / `/deny <userid>` | `/reload` 热重载 | `/stats [天数]`\n")
-		out.WriteString("- `/reset [@人|all]` / `/stop [all]`：按人或全群清理会话与任务\n")
-
-		out.WriteString("\n**管理员 · 高权接管与技能委派（仅文字直发）**\n")
-		out.WriteString("- `/exec <指令>`（`/执行`）：单次群内原生高权执行（需配置开启 `admin_group_takeover`）\n")
-		out.WriteString("- `/takeover [分钟|status|off]`（`/接管`）：限时群内接管，到期自动回收\n")
-		out.WriteString("- `/grant <技能> [30m|2h|1d|on] [@user]`（`/授权技能`）| `/revoke <技能|all> [@user]`（`/撤销技能`）| `/grants`（`/技能授权`）\n")
-		if !isGroup {
-			out.WriteString("\n**私聊专属运维**\n")
-			out.WriteString("- `/member <userid> dev|qa|pm|member|clear`：设置成员后备角色\n")
-			out.WriteString("- `/auth` / `/auth contact`：在本机弹出企微 CLI 授权二维码\n")
-		}
+	if !isAdmin {
+		return strings.TrimSpace(out.String())
 	}
-	return strings.TrimSpace(out.String())
+	out.WriteString("\n**项目和引擎**\n")
+	if isGroup {
+		out.WriteString("- `/init 模板` 填写项目、分支、环境和迭代，或发 `/init orders main` 快速绑定并开群\n")
+	}
+	out.WriteString("- `/project scan` 刷新索引，`/project search 关键词` 查仓库，`/dir <仓库|reset>` 绑定或重置目录\n")
+	out.WriteString("- `/项目 添加 <仓库> <分支>` 加项目，`/sync` 同步代码，`/env <环境|clear>` 设环境\n")
+	out.WriteString("- `/agent <引擎> [模型] [推理强度]` 切换引擎，`/agent default` 恢复默认，`/role dev|pm|qa` 切换回答视角\n")
+	if isGroup {
+		out.WriteString("\n**群管理**\n")
+		out.WriteString("- `/context append <内容>` 补背景，引用消息发 `/doc 保存 名称` 归档，`/pin` 收录到 FAQ\n")
+		out.WriteString("- `/复盘` 看反馈，`/review show <编号>` 看问答，`/review pin <编号>` 收录核实过的结论\n")
+		out.WriteString("- `/on` 开群，`/off` 关群，`/allow <userid|all>` 或 `/deny <userid>` 调整名单\n")
+		out.WriteString("- `/reset [@人|all]` 重置会话，`/stop all` 停止本群任务\n")
+		out.WriteString("\n**授权与接管**（仅限文字直发）\n")
+		out.WriteString("- `/grant <技能> [30m|2h|1d|on] [@user]` 授权，`/revoke <技能|all> [@user]` 撤销，`/grants` 查看\n")
+		out.WriteString("- 开启 admin_group_takeover 后，`/exec <指令>` 执行一次，`/takeover [分钟|status|off]` 限时接管。结果全群可见。\n")
+	} else {
+		out.WriteString("\n**私聊管理**\n- `/member <userid> dev|qa|pm|member|clear` 设置成员角色，`/auth contact` 在本机授权通讯录\n")
+	}
+	out.WriteString("\n`/reload` 重载配置，`/stats [天数]` 查看统计。")
+	return out.String()
 }
 
 func (b *Bot) handlePairCommand(userID, code string) string {

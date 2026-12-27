@@ -19,6 +19,10 @@ func TestExampleAndAccessBoundaries(t *testing.T) {
 	if len(c.Bots) != 1 || c.Bots[0].BotID != "synthetic-id" || c.Bots[0].BotSecret != "synthetic-secret" {
 		t.Fatal("template must resolve environment credentials")
 	}
+	defaults := DefaultConfig()
+	if c.Concurrency != defaults.Concurrency || c.Sync != defaults.Sync || c.DefaultAgent != defaults.DefaultAgent || c.Agents.Codex.Model != defaults.Agents.Codex.Model || c.Agents.Codex.Effort != defaults.Agents.Codex.Effort {
+		t.Fatal("documented scheduling, sync and agent defaults must match a minimal configuration")
+	}
 	if c.GroupMode != "restricted" || c.Access.WeComCLI != "" || len(c.Access.RawRoles) > 0 || len(c.TrustedStateDirs) > 0 || len(c.Repos) > 0 {
 		t.Fatal("example contains local grants")
 	}

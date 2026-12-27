@@ -33,21 +33,17 @@ type structuredInitSpec struct {
 }
 
 func formatInitTemplateCard() string {
-	return strings.TrimSpace(`📋 **群初始化模板（复制修改后直接发送即可）**
-
-` + "```" + `
-/init
-项目：repoA@release/1.0，repoB@main
-环境：SIT3
-迭代：2026Q1 活动联调
-视角：dev
-引擎：codex gpt-6.2-sol high
-背景：简述本群负责的核心业务、联调入口与注意事项
-` + "```" + `
-
-- **项目**：支持逗号/顿号分隔多个 ` + "`仓库@分支`" + ` 或 ` + "`仓库`" + `（带分支自动建独立 git worktree）
-- **环境** / **迭代** / **视角**（` + "`dev|pm|qa`" + `）/ **引擎**（` + "`codex|claude|opencode [model]`" + `）/ **背景** 均为可选项
-- 也完全兼容单行快捷用法：` + "`/init`" + `、` + "`/init <仓库> <分支> [环境说明]`" + `、` + "`/init <仓库> -- [环境说明]`")
+	return "📋 **初始化本群**\n请复制下面一整段，替换示例，删掉不需要的行再发给我。\n\n" +
+		"```\n/init\n" +
+		"项目：orders@release/1.0，payments@main\n" +
+		"环境：SIT3\n" +
+		"迭代：订单重试和支付回调联调\n" +
+		"视角：dev\n" +
+		"引擎：codex gpt-6.2-sol high\n" +
+		"背景：重点核对重复下单、支付超时和退款规则。\n```\n\n" +
+		"项目可以写 `仓库@分支` 或 `仓库`。环境填已配置的名称或 SIT 编号。\n" +
+		"引擎格式为 `引擎 [模型] [推理强度]`，视角可选 `dev`、`pm`、`qa`。\n" +
+		"只开群发 `/init`，只绑一个分支发 `/init orders main`。重新填模板会替换原有项目和背景。"
 }
 
 func canonicalInitFieldKey(raw string) string {
