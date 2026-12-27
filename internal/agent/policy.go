@@ -26,8 +26,25 @@ import (
 func (r TurnRequest) adminElevated() bool {
 	return r.AdminElevated && r.PromptInput.IsAdmin
 }
+func (r TurnRequest) nativeGroup() bool {
+	return r.NativeMode.Valid() && r.PromptInput.IsGroup && !r.adminElevated()
+}
 func (r TurnRequest) scoped() bool {
-	return (r.PromptInput.IsGroup && !r.adminElevated()) || !r.PromptInput.IsAdmin
+	return !r.nativeGroup() && ((r.PromptInput.IsGroup && !r.adminElevated()) || !r.PromptInput.IsAdmin)
+}
+
+// Native CLI discovery owns the entire tool surface. Neither a stale grant
+// nor an optional admin-only MCP injection should enter this execution path.
+func (r *TurnRequest) useNativeTools() {
+	r.ReadOnlyMCP, r.TrustedQueries = nil, nil
+	r.TrustedLarkDocsAs, r.TrustedLarkTables = "", ""
+	r.DropEnvVars, r.StateDirs, r.SkillDirs = nil, nil, nil
+	r.SkillExcludePrefixes, r.PrivilegedSkills, r.DelegableSkills, r.GrantedSkills = nil, nil, nil, nil
+	r.TrustedGroup = false
+	in := &r.PromptInput
+	in.TrustedGroup = false
+	in.PrivilegedSkills, in.DelegableSkills, in.GrantedSkills = nil, nil, nil
+	in.CurrentSkill, in.SkillIndex = "", ""
 }
 func (r TurnRequest) trustedOperator() bool {
 	return r.scoped() && r.TrustedGroup && r.PromptInput.IsGroup

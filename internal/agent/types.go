@@ -23,6 +23,7 @@ type Capabilities struct {
 	NativeFiles          bool // accepts file paths via CLI flags (--file)
 	PersistentSession    bool // supports long-lived bidirectional session reuse
 	SupportsScopedMCP    bool // mounts controlled read-only MCP via loopback mcp_guard in scoped turns
+	SupportsNativeGroup  bool // loads the CLI’s own skills, MCP and shared state without the controlled tool stack
 	SupportsTrustedGroup bool // supports trusted-group local troubleshooting skills/tools in group chats
 }
 
@@ -60,6 +61,7 @@ type TokenUsage struct {
 
 // TurnRequest is the high-level, CLI-agnostic request passed by bot to Engine.
 type TurnRequest struct {
+	NativeMode           config.NativeMode // explicit local group policy, never sourced from message text
 	ReadOnlyMCP          map[string]config.ReadOnlyServer
 	DropEnvVars          []string // env var names only (never values) stripped from scoped CLI subprocesses
 	TrustedGroup         bool     // true when config group_mode=trusted grants local troubleshooting skills in company-internal chats

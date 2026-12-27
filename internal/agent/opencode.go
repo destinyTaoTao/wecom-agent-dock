@@ -167,6 +167,9 @@ func (a *OpenCodeAdapter) buildEnv(req TurnRequest) (string, map[string]string, 
 }
 
 func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
+	if req.NativeMode != "" {
+		return nil, errors.New("当前引擎不支持本机原生群模式")
+	}
 	cfg := a.getConfig()
 	if req.scoped() {
 		// V1 and V2 have different permission semantics. Never run a scoped

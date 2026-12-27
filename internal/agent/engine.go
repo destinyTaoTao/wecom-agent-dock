@@ -203,6 +203,15 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 	}
 
 	caps := adapter.Capabilities()
+	req.PromptInput.NativeGroup = req.nativeGroup()
+	if req.NativeMode != "" {
+		if !req.nativeGroup() || !caps.SupportsNativeGroup {
+			return nil, errors.New("当前会话或引擎不支持本机原生群模式")
+		}
+		req.useNativeTools()
+		// A hook, skill or MCP may have side effects even before the first event.
+		req.NoReplay = true
+	}
 	if req.scoped() {
 		if !caps.SupportsTrustedGroup || !req.trustedOperator() {
 			req.TrustedGroup = false
@@ -241,7 +250,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 	}
 
 	execOnce := func(r TurnRequest) (*TurnResult, error) {
-		if pa, ok := adapter.(PersistentAdapter); ok && e.pool.Enabled() && r.SessionKey != "" {
+		// Resume by ID in a new CLI so locally installed or updated skills,
+		// settings and MCP services are discovered even on a follow-up.
+		if pa, ok := adapter.(PersistentAdapter); ok && !r.nativeGroup() && e.pool.Enabled() && r.SessionKey != "" {
 			res, perr := e.pool.RunTurn(ctx, pa, r, emit)
 			if perr == nil || ctx.Err() != nil || errors.Is(perr, ErrStaleSession) {
 				return res, perr

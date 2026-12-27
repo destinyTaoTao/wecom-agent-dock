@@ -58,6 +58,7 @@ func (a *ClaudeAdapter) Capabilities() Capabilities {
 		PersistentSession:    true,
 		SupportsScopedMCP:    true,
 		SupportsTrustedGroup: true,
+		SupportsNativeGroup:  true,
 	}
 }
 
@@ -83,8 +84,9 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 		"--output-format", "stream-json",
 		"--include-partial-messages",
 		"--verbose",
-		"--no-chrome",
-		"--exclude-dynamic-system-prompt-sections",
+	}
+	if !req.nativeGroup() {
+		args = append(args, "--no-chrome", "--exclude-dynamic-system-prompt-sections")
 	}
 	if bidirectional {
 		args = append(args, "--input-format", "stream-json")
@@ -92,7 +94,11 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 
 	cfg := a.getConfig()
 	permMode := strings.TrimSpace(cfg.PermissionMode)
-	if req.scoped() {
+	if req.nativeGroup() {
+		if req.NativeMode == config.NativeFull {
+			args = append(args, "--dangerously-skip-permissions")
+		}
+	} else if req.scoped() {
 		args = append(args, "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", strings.Join(req.claudeReadTools(), ","))
 		if req.restricted() {
 			args = append(args, "--restricted", "--disable-slash-commands")
@@ -136,7 +142,9 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 
 	seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
 	addDirs := append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)
-	if req.scoped() {
+	if req.nativeGroup() {
+		addDirs = nil
+	} else if req.scoped() {
 		addDirs = nil
 		if req.trustedOperator() {
 			addDirs = req.trustedSkillAddDirs()
@@ -152,7 +160,7 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 	if promptFile != "" {
 		args = append(args, "--append-system-prompt-file", promptFile)
 	}
-	if !req.scoped() {
+	if !req.scoped() && !req.nativeGroup() {
 		args = append(args, cfg.ExtraArgs...)
 	}
 	return args

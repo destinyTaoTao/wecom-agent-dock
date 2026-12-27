@@ -50,6 +50,7 @@ func (a *CodexAdapter) Capabilities() Capabilities {
 		PersistentSession:    false,
 		SupportsScopedMCP:    true,
 		SupportsTrustedGroup: true,
+		SupportsNativeGroup:  true,
 	}
 }
 
@@ -70,7 +71,11 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 		args = []string{"exec", "--skip-git-repo-check"}
 	}
 
-	if req.scoped() {
+	if req.nativeGroup() {
+		if req.NativeMode == config.NativeFull {
+			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+		}
+	} else if req.scoped() {
 		args = append(args, "--ignore-rules", "--strict-config")
 		if !isResume {
 			args = append(args, "--no-subagents")
@@ -115,7 +120,7 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 	if effort := override(req.Effort, cfg.Effort); effort != "" {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
 	}
-	if !req.scoped() {
+	if !req.scoped() && !req.nativeGroup() {
 		args = append(args, cfg.ExtraArgs...)
 	}
 
@@ -128,7 +133,7 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 		seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
 		for _, d := range append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...) {
 			d = strings.TrimSpace(d)
-			if !req.scoped() && d != "" && !seenDirs[strings.ToLower(d)] {
+			if !req.scoped() && !req.nativeGroup() && d != "" && !seenDirs[strings.ToLower(d)] {
 				args = append(args, "--add-dir", d)
 				seenDirs[strings.ToLower(d)] = true
 			}
