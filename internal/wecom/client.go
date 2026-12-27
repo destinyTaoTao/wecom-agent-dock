@@ -440,7 +440,7 @@ func (c *Client) handleEventCallback(frame Frame) {
 			return
 		}
 		chatID := strings.TrimSpace(body.ChatID)
-		if chatID == "" {
+		if chatID == "" && body.ChatType == "single" {
 			chatID = body.From.UserID
 		}
 		ev := &FeedbackEvent{

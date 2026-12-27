@@ -216,6 +216,8 @@ func (m *Manager) WorktreeDir(chatID string) string {
 func (m *Manager) TmpDir(chatID string) string { return filepath.Join(m.GroupDir(chatID), "tmp") }
 
 // EnsureGroupLayout creates the group's standard directory structure and default FAQ.md.
+const initialFAQ = "# 群高频结论与 FAQ\n\n> 通过回复机器人答案并发送 `/pin` 沉淀确认过的排查结论。\n"
+
 func (m *Manager) EnsureGroupLayout(chatID string) (string, error) {
 	dir := m.GroupDir(chatID)
 	for _, sub := range []string{dir, m.DocsDir(chatID), m.TmpDir(chatID)} {
@@ -225,7 +227,7 @@ func (m *Manager) EnsureGroupLayout(chatID string) (string, error) {
 	}
 	faqPath := m.FAQFile(chatID)
 	if _, err := os.Stat(faqPath); errors.Is(err, os.ErrNotExist) {
-		initial := "# 群高频结论与 FAQ\n\n> 通过回复机器人答案并发送 `/pin` 沉淀确认过的排查结论。\n"
+		initial := initialFAQ
 		if err := os.WriteFile(faqPath, []byte(initial), 0o600); err != nil {
 			return "", err
 		}
@@ -358,26 +360,37 @@ func (m *Manager) WriteContext(chatID, content string) (string, error) {
 // CommitContext compensates a failed database commit while the caller
 // holds its per-chat write lock. Never overwrite an intervening manual edit.
 func (m *Manager) CommitContext(chatID, content string, commit func(hash string) error) error {
-	file := m.ContextFile(chatID)
+	return m.commitNote(chatID, m.ContextFile(chatID), func(string) (string, error) {
+		content = strings.TrimSpace(content)
+		if content != "" {
+			content += "\n"
+		}
+		return content, nil
+	}, commit)
+}
+
+func (m *Manager) commitNote(chatID, file string, edit func(string) (string, error), commit func(string) error) error {
+	if _, err := m.EnsureGroupLayout(chatID); err != nil {
+		return err
+	}
 	before, err := os.ReadFile(file)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return err
 	}
-	hash, err := m.WriteContext(chatID, content)
+	next, err := edit(string(before))
 	if err != nil {
 		return err
 	}
-	if err = commit(hash); err == nil {
+	if err = atomicWriteFile(file, []byte(next)); err != nil {
+		return err
+	}
+	if err = commit(m.ContextHash(chatID)); err == nil {
 		return nil
 	}
 	current, readErr := os.ReadFile(file)
-	expected := strings.TrimSpace(content)
-	if expected != "" {
-		expected += "\n"
-	}
-	if readErr != nil || string(current) != expected {
-		return errors.Join(err, errors.New("群背景文件已变化，无法自动恢复，请核对 CONTEXT.md"))
+	if readErr != nil || string(current) != next {
+		return errors.Join(err, fmt.Errorf("文件已变化，无法自动恢复，请核对 %s", filepath.Base(file)))
 	}
 	var rollback error
 	if missing {
@@ -409,38 +422,52 @@ func (m *Manager) ReadFAQ(chatID string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func (m *Manager) AppendFAQ(chatID, question, conclusion, pinnedBy string) (string, error) {
-	if _, err := m.EnsureGroupLayout(chatID); err != nil {
-		return "", err
-	}
-	cur := m.ReadFAQ(chatID)
-	var entry strings.Builder
-	entry.WriteString(fmt.Sprintf("\n## [%s]", time.Now().Format("2006-01-02 15:04")))
-	if pinnedBy != "" {
-		entry.WriteString(" (pinned by " + pinnedBy + ")")
-	}
-	entry.WriteString("\n")
-	if q := strings.TrimSpace(question); q != "" {
-		entry.WriteString("- 问题：" + truncateRunes(singleLine(q), 200) + "\n")
-	}
-	entry.WriteString(strings.TrimSpace(conclusion) + "\n")
-
-	next := strings.TrimRight(cur, "\n") + "\n" + entry.String()
-	if err := atomicWriteFile(m.FAQFile(chatID), []byte(next)); err != nil {
-		return "", err
-	}
-	return m.ContextHash(chatID), nil
+type FAQEntry struct {
+	Question, Conclusion, PinnedBy, ReviewCode string
 }
 
+var ErrAlreadyPinned = errors.New("此结论已在本群 FAQ 中")
+
+// CommitFAQ applies one approved entry, or restores the initial FAQ when
+// entry is nil. The caller serializes group note changes with the room lock.
+func (m *Manager) CommitFAQ(chatID string, entry *FAQEntry, commit func(string) error) error {
+	return m.commitNote(chatID, m.FAQFile(chatID), func(before string) (string, error) {
+		if entry == nil {
+			return initialFAQ, nil
+		}
+		if strings.TrimSpace(entry.Conclusion) == "" {
+			return "", errors.New("结论不可为空")
+		}
+		var note strings.Builder
+		fmt.Fprintf(&note, "\n## [%s]", time.Now().Format("2006-01-02 15:04"))
+		if entry.PinnedBy != "" {
+			note.WriteString(" (pinned by " + singleLine(entry.PinnedBy) + ")")
+		}
+		note.WriteString("\n")
+		if entry.ReviewCode != "" {
+			marker := "- 复盘编号：" + entry.ReviewCode + "\n"
+			if strings.Contains(before, "\n"+marker) {
+				return "", ErrAlreadyPinned
+			}
+			note.WriteString(marker)
+		}
+		if q := strings.TrimSpace(entry.Question); q != "" {
+			note.WriteString("- 问题：" + truncateRunes(singleLine(q), 200) + "\n")
+		}
+		note.WriteString(strings.TrimSpace(entry.Conclusion) + "\n")
+		return strings.TrimRight(before, "\r\n") + "\n" + note.String(), nil
+	}, commit)
+}
+
+func (m *Manager) AppendFAQ(chatID, question, conclusion, pinnedBy string) (string, error) {
+	var hash string
+	err := m.CommitFAQ(chatID, &FAQEntry{Question: question, Conclusion: conclusion, PinnedBy: pinnedBy}, func(h string) error { hash = h; return nil })
+	return hash, err
+}
 func (m *Manager) ClearFAQ(chatID string) (string, error) {
-	if _, err := m.EnsureGroupLayout(chatID); err != nil {
-		return "", err
-	}
-	initial := "# 群高频结论与 FAQ\n\n> 通过回复机器人答案并发送 `/pin` 沉淀确认过的排查结论。\n"
-	if err := atomicWriteFile(m.FAQFile(chatID), []byte(initial)); err != nil {
-		return "", err
-	}
-	return m.ContextHash(chatID), nil
+	var hash string
+	err := m.CommitFAQ(chatID, nil, func(h string) error { hash = h; return nil })
+	return hash, err
 }
 
 // ReadContextBundle reads CONTEXT.md, FAQ.md, and docs/ metadata in a single pass

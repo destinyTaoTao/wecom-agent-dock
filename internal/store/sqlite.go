@@ -232,6 +232,8 @@ CREATE TABLE IF NOT EXISTS feedback_logs (
 	created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_stream ON feedback_logs(stream_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_feedback_voter ON feedback_logs(stream_id,voter,created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS idx_feedback_created ON feedback_logs(created_at);
 
 CREATE TABLE IF NOT EXISTS kv_state (
 	key        TEXT PRIMARY KEY,
@@ -684,7 +686,11 @@ func (s *Store) ListRecentRepliesInChat(chatID string, since time.Time, limit in
 		SELECT stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
 		FROM recent_replies
 		WHERE chat_id = ? AND created_at >= ? AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
- ORDER BY created_at DESC,rowid DESC
+			AND NOT EXISTS (
+				SELECT 1 FROM feedback_logs f WHERE f.stream_id=recent_replies.stream_id
+				AND f.chat_id=recent_replies.chat_id AND f.rating=2 AND `+latestVote+`
+			)
+		ORDER BY created_at DESC,rowid DESC
 		LIMIT ?`, chatID, since.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -853,11 +859,7 @@ func (s *Store) QueryStats(since time.Time) (*StatsSummary, error) {
 			SELECT f.rating
 			FROM feedback_logs f
 			WHERE f.created_at >= ?
-			  AND f.id = (
-				SELECT f2.id FROM feedback_logs f2
-				WHERE f2.stream_id = f.stream_id AND f2.voter = f.voter
-				ORDER BY f2.created_at DESC, f2.id DESC LIMIT 1
-			  )
+			  AND `+latestVote+`
 		)
 		SELECT
 			COALESCE(SUM(CASE WHEN rating = 1 THEN 1 ELSE 0 END), 0),

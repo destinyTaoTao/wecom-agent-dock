@@ -45,6 +45,10 @@ var knownCommands = map[string]string{
 	"/context":  "/context",
 	"/背景":       "/context",
 	"/pin":      "/pin",
+	"/review":   "/review",
+	"/复盘":       "/review",
+	"/feedback": "/feedback",
+	"/反馈":       "/feedback",
 	"/沉淀":       "/pin",
 	"/doc":      "/doc",
 	"/文档":       "/doc",
@@ -195,7 +199,7 @@ func splitFirstToken(text string) (string, string) {
 
 func isAdminOnlyCommand(name string) bool {
 	switch name {
-	case "/auth", "/member", "/project", "/init", "/on", "/off", "/sync", "/context", "/pin", "/agent", "/role", "/env", "/reload", "/dir", "/allow", "/deny", "/stats", "/exec", "/takeover", "/grant", "/revoke", "/grants":
+	case "/review", "/auth", "/member", "/project", "/init", "/on", "/off", "/sync", "/context", "/pin", "/agent", "/role", "/env", "/reload", "/dir", "/allow", "/deny", "/stats", "/exec", "/takeover", "/grant", "/revoke", "/grants":
 		return true
 	default:
 		return false
@@ -204,7 +208,7 @@ func isAdminOnlyCommand(name string) bool {
 
 func isStateChangingCommand(cmd parsedCmd) bool {
 	switch cmd.name {
-	case "/auth", "/member", "/project", "/on", "/off", "/sync", "/pin", "/reload", "/allow", "/deny", "/reset", "/stop", "/pair", "/exec", "/grant", "/revoke":
+	case "/review", "/feedback", "/auth", "/member", "/project", "/on", "/off", "/sync", "/pin", "/reload", "/allow", "/deny", "/reset", "/stop", "/pair", "/exec", "/grant", "/revoke":
 		return true
 	case "/init":
 		low := strings.ToLower(strings.TrimSpace(cmd.arg))
@@ -355,6 +359,10 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleRevokeCommand(msg, cmd.arg)
 	case "/context":
 		return b.handleContextCommand(msg, cmd.arg)
+	case "/review":
+		return b.handleReview(msg, cmd.arg)
+	case "/feedback":
+		return b.handleFeedbackCommand(msg, cmd.arg, isAdmin)
 	case "/pin":
 		return b.handlePinCommand(msg, cmd.arg)
 	case "/agent":
@@ -386,6 +394,9 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	out.WriteString("**日常排查**\n")
 	out.WriteString("- `新问题 <问题>`（或 `换话题` / `重来` / `/reset`）：开启全新上下文\n")
 	out.WriteString("- `取消`（`停` / `/stop`）：中止本人当前任务 | `/last` 重发上次答案 | `继续`（`/continue`）续接\n")
+	if isGroup {
+		out.WriteString("- `/反馈 有用`、`/反馈 有误` 或 `/反馈 取消` 评价自己最近的答案\n")
+	}
 	out.WriteString("- `状态`（`背景` / `/status`）| `看faq`（`/faq`）| `/doc` 查看归档文档 | `/whoami` 查看身份\n")
 
 	if isAdmin {
@@ -395,6 +406,9 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("- `/project scan` · `/project search 关键词` · `/项目 添加 <仓库> <分支>` · `列表` · `同步` | `同步代码`（`/sync`）| `/dir <仓库|reset>`\n")
 
 		out.WriteString("\n**管理员 · 上下文、引擎与管控**\n")
+		if isGroup {
+			out.WriteString("- `/复盘` 查看本群待核实和可沉淀的回复，`/review pin <编号>` 确认收录\n")
+		}
 		out.WriteString("- `/context [set|append|clear] <内容>` | `/pin [结论]` 沉淀 FAQ | `存文档`（`/doc`）归档文档\n")
 		out.WriteString("- `切claude` / `切codex` / `/agent <引擎> [模型] [推理强度]` | `研发/产品/测试视角`（`/role`）| `/env <环境|clear>`\n")
 		out.WriteString("- `开启` / `关闭`（`/on` / `/off`）| `/allow <userid|all>` / `/deny <userid>` | `/reload` 热重载 | `/stats [天数]`\n")
@@ -564,13 +578,8 @@ func (b *Bot) handlePinCommand(msg *wecom.IncomingMessage, arg string) string {
 		conclusion = latest.Answer
 	}
 
-	hash, err := b.ws.AppendFAQ(msg.ChatID, question, conclusion, msg.UserID)
-	if err != nil {
-		return "写入 FAQ.md 失败：" + err.Error()
-	}
-	g.ContextHash = hash
-	if err := b.store.UpsertGroup(g); err != nil {
-		return "保存群配置失败：" + err.Error()
+	if err := b.commitFAQ(msg, g, question, conclusion, ""); err != nil {
+		return "保存 FAQ.md 失败：" + err.Error()
 	}
 	return "✅ 已将该排查结论沉淀至本群 `FAQ.md`，全群后续排查将自动复用。"
 }
@@ -580,15 +589,15 @@ func (b *Bot) handleFAQCommand(msg *wecom.IncomingMessage, arg string, isAdmin b
 		if !isAdmin {
 			return "🔒 仅管理员可清空 FAQ。"
 		}
-		hash, err := b.ws.ClearFAQ(msg.ChatID)
+		g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 		if err != nil {
-			return "清空 FAQ 失败：" + err.Error()
+			return "无法读取群配置。"
 		}
-		if g, _ := b.store.GetGroup(msg.ChatID); g != nil {
+		if err = b.ws.CommitFAQ(msg.ChatID, nil, func(hash string) error {
 			g.ContextHash = hash
-			if err := b.store.UpsertGroup(g); err != nil {
-				return "保存群配置失败：" + err.Error()
-			}
+			return b.store.UpsertGroup(g)
+		}); err != nil {
+			return "清空 FAQ 失败：" + err.Error()
 		}
 		return "✅ 本群 `FAQ.md` 已清空。"
 	}

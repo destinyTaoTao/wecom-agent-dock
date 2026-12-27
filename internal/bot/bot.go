@@ -564,33 +564,38 @@ func (b *Bot) runCleanupOnce() {
 }
 
 func (b *Bot) HandleFeedback(ev *wecom.FeedbackEvent) {
-	if ev == nil || ev.StreamID == "" {
+	if ev == nil || ev.StreamID == "" || ev.Voter == "" || ev.Rating < 1 || ev.Rating > 3 {
 		return
 	}
 	reply, err := b.store.GetReplyByStreamID(ev.StreamID)
-	if err != nil || reply == nil {
+	if err != nil || reply == nil || (ev.ChatID != "" && ev.ChatID != reply.ChatID) {
 		return
 	}
 	eventKey := ev.MsgID
 	if eventKey == "" {
 		eventKey = fmt.Sprintf("%s:%s:%d:%d", ev.StreamID, ev.Voter, ev.Rating, ev.CreateTime)
 	}
+	created := time.Now().Unix()
+	// WeCom timestamps are seconds. Prefer event order over arrival order.
+	if ev.CreateTime > 0 && ev.CreateTime <= created {
+		created = ev.CreateTime
+	}
 	inserted, err := b.store.RecordFeedback(&store.FeedbackLog{
 		EventKey:  eventKey,
 		StreamID:  ev.StreamID,
-		ChatID:    ev.ChatID,
+		ChatID:    reply.ChatID,
 		Voter:     ev.Voter,
 		Rating:    ev.Rating,
 		Reasons:   ev.Reasons,
-		Comment:   ev.Comment,
-		CreatedAt: time.Now().Unix(),
+		Comment:   truncateForLog(b.replyText(ev.Comment, false), 300),
+		CreatedAt: created,
 	})
 	if err != nil {
 		slog.Warn("record feedback failed", "err", err)
 		return
 	}
 	if inserted {
-		slog.Info("recorded feedback", "stream_id", ev.StreamID, "voter", ev.Voter, "rating", ev.Rating)
+		slog.Info("recorded feedback", "stream_id", ev.StreamID, "rating", ev.Rating)
 	}
 }
 
@@ -654,7 +659,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		adminElevated = true
 		elevatedMode = "exec"
 		msg.Text = instr
-	} else if ok && (!msg.HasMedia() || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth" || cmd.name == "/takeover" || cmd.name == "/grant" || cmd.name == "/revoke") {
+	} else if ok && (!msg.HasMedia() || cmd.name == "/review" || cmd.name == "/feedback" || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth" || cmd.name == "/takeover" || cmd.name == "/grant" || cmd.name == "/revoke") {
 		if !isGroup && !b.allowDM(msg.UserID, isAdmin) && cmd.name != "/pair" && cmd.name != "/whoami" && cmd.name != "/help" {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。")
 			return
