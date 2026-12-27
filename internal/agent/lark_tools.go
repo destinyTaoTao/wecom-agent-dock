@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,24 +20,45 @@ var (
 // links, access tokens, account identifiers and local configuration paths.
 func larkFailure(outputs ...[]byte) error {
 	for _, raw := range outputs {
-		var response struct {
-			Error struct{ Type, Subtype string }
-		}
-		if json.Unmarshal(raw, &response) != nil {
+		if json.Valid(raw) {
+			if kind := larkFailureKind(raw); kind != nil {
+				return kind
+			}
 			continue
 		}
-		for _, v := range []string{response.Error.Subtype, response.Error.Type} {
-			switch v {
-			case "config", "not_configured", "authentication", "auth", "token_expired", "not_logged_in":
-				return errLarkLogin
-			case "permission", "forbidden", "not_found", "permission_denied", "insufficient_scope":
-				return errLarkAccess
-			case "rate_limit", "rate_limited":
-				return errLarkBusy
+		// Wrappers may also emit unrelated warnings on stderr. Accept only a
+		// complete JSON line, never infer a code from free-form error text.
+		for line := range bytes.Lines(raw) {
+			line = bytes.TrimSpace(line)
+			if len(line) > 0 && line[0] == '{' {
+				if kind := larkFailureKind(line); kind != nil {
+					return kind
+				}
 			}
 		}
 	}
 	return errQueryUnavailable
+}
+
+func larkFailureKind(raw []byte) error {
+	var response struct {
+		OK    bool `json:"ok"`
+		Error struct{ Type, Subtype string }
+	}
+	if json.Unmarshal(raw, &response) != nil || response.OK {
+		return nil
+	}
+	for _, v := range []string{response.Error.Subtype, response.Error.Type} {
+		switch v {
+		case "config", "not_configured", "authentication", "auth", "token_expired", "not_logged_in":
+			return errLarkLogin
+		case "permission", "forbidden", "not_found", "permission_denied", "insufficient_scope":
+			return errLarkAccess
+		case "rate_limit", "rate_limited":
+			return errLarkBusy
+		}
+	}
+	return nil
 }
 
 // Shortcuts use ok=true. Some raw OpenAPI calls use code=0 instead.

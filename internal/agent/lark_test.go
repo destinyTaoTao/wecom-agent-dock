@@ -68,3 +68,19 @@ func TestLarkNativeScopes(t *testing.T) {
 		}
 	}
 }
+
+func TestLarkFailureWithCLIWarnings(t *testing.T) {
+	for raw, want := range map[string]error{
+		"warning from wrapper\n" + `{"ok":false,"error":{"type":"permission","message":"do not echo"}}` + "\n": errLarkAccess,
+		`{"error":{"type":"authentication","subtype":"token_expired"}}` + "\r\nextra diagnostics":              errLarkLogin,
+		"{\n  \"error\": {\"type\":\"rate_limit\"}\n}":                                                         errLarkBusy,
+		`{"ok":true,"error":{"type":"permission"}}`:                                                            errQueryUnavailable,
+		`{"ok":false,"error":{"message":"token_expired do not echo"}}`:                                         errQueryUnavailable,
+		`warning: {"error":{"type":"permission"}}`:                                                             errQueryUnavailable,
+		`{"ok":false,"error":{"type":"other"}}`:                                                                errQueryUnavailable,
+	} {
+		if got := larkFailure(nil, []byte(raw)); got != want {
+			t.Errorf("got %v, want %v", got, want)
+		}
+	}
+}
