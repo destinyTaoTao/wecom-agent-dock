@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
@@ -326,12 +327,16 @@ func codexCommentaryStage(txt string) string {
 			break
 		}
 	}
-	if firstLine == "" {
-		return "💭 正在汇总排查线索并组织结论"
+	// Truncating a bare credential here would prevent an exact match by the
+	// gateway's reply filter. Keep a complete short sentence or a fixed stage.
+	if utf8.RuneCountInString(firstLine) > 78 {
+		if end := strings.IndexAny(firstLine, "。！？"); end >= 0 {
+			_, size := utf8.DecodeRuneInString(firstLine[end:])
+			firstLine = firstLine[:end+size]
+		}
 	}
-	runes := []rune(firstLine)
-	if len(runes) > 78 {
-		firstLine = string(runes[:77]) + "…"
+	if firstLine == "" || utf8.RuneCountInString(firstLine) > 78 {
+		return "💭 正在汇总排查线索并组织结论"
 	}
 	return "💭 " + firstLine
 }

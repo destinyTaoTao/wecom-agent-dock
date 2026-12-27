@@ -204,6 +204,28 @@ func TestKnownBareCredentialsRemainPrivateForQA(t *testing.T) {
 	}
 }
 
+func TestNativeBareCredentialsWithoutGatewayMCP(t *testing.T) {
+	t.Setenv("GARDEN_MCP_TOKEN", "fixture-lilac-session")
+	t.Setenv("SAMPLE_PASSWORD", "fixture-orchid-pass")
+	t.Setenv("SAMPLE_API_KEY", "fixture-sage-provider")
+	t.Setenv("SAMPLE_TOKEN_URL", "visible-token-endpoint")
+	cfg := config.DefaultConfig()
+	cfg.GroupMode = "native-full"
+	cfg.ReadOnlyMCP = nil
+	cfg.Agents.Codex.Env = map[string]string{"test_access_key": "fixture-iris-access"}
+	cfg.Agents.Claude.Env = map[string]string{"TEST_CLIENT_SECRET": "fixture-rose-client", "TEST_GROUP": "visible-garden"}
+	b := &Bot{credentialFilter: credentialFilter(cfg, nil)}
+	for _, raw := range []bool{true, false} {
+		got := b.replyText("fixture-lilac-session fixture-orchid-pass fixture-sage-provider fixture-iris-access fixture-rose-client visible-token-endpoint visible-garden", raw)
+		if strings.Contains(got, "fixture-") || strings.Count(got, "[REDACTED]") != 5 || !strings.HasSuffix(got, "visible-token-endpoint visible-garden") {
+			t.Error("standalone secrets should be hidden without removing ordinary configuration values")
+		}
+	}
+	if os.Getenv("GARDEN_MCP_TOKEN") != "fixture-lilac-session" || cfg.Agents.Codex.Env["test_access_key"] != "fixture-iris-access" {
+		t.Error("redaction modified a tool's environment")
+	}
+}
+
 type warmTestSession struct {
 	key       string
 	threadID  string

@@ -111,6 +111,8 @@ func ExecutionPolicy(cfg config.AgentsConfig, name string) any {
 }
 
 // ProviderSecrets is used only to construct a reply redactor, never logged.
+// Native tools can inherit credentials unknown to the gateway MCP catalog.
+// Do not remove or rewrite these variables in the CLI's environment.
 func ProviderSecrets(cfg config.AgentsConfig) []string {
 	envs := []map[string]string{cfg.Codex.Env, cfg.Claude.Env, cfg.OpenCode.Env}
 	if cfg.Claude.UseModelSettings {
@@ -121,10 +123,23 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 		}
 	}
 	var values []string
-	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_API_KEY"} {
-		values = append(values, os.Getenv(key))
-		for _, env := range envs {
-			values = append(values, env[key])
+	add := func(key, value string) {
+		name := "_" + strings.ToUpper(key)
+		for _, suffix := range []string{"_TOKEN", "_API_KEY", "_APIKEY", "_SECRET", "_PASSWORD", "_PASSWD", "_PRIVATE_KEY", "_ACCESS_KEY", "_COOKIE", "_BEARER"} {
+			if strings.HasSuffix(name, suffix) {
+				values = append(values, value)
+				return
+			}
+		}
+	}
+	for _, entry := range os.Environ() {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			add(key, value)
+		}
+	}
+	for _, env := range envs {
+		for key, value := range env {
+			add(key, value)
 		}
 	}
 	return values
