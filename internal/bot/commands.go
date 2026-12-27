@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
@@ -395,7 +396,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 
 		out.WriteString("\n**管理员 · 上下文、引擎与管控**\n")
 		out.WriteString("- `/context [set|append|clear] <内容>` | `/pin [结论]` 沉淀 FAQ | `存文档`（`/doc`）归档文档\n")
-		out.WriteString("- `切claude` / `切codex` / `/agent <引擎> [模型]` | `研发/产品/测试视角`（`/role`）| `/env <环境|clear>`\n")
+		out.WriteString("- `切claude` / `切codex` / `/agent <引擎> [模型] [推理强度]` | `研发/产品/测试视角`（`/role`）| `/env <环境|clear>`\n")
 		out.WriteString("- `开启` / `关闭`（`/on` / `/off`）| `/allow <userid|all>` / `/deny <userid>` | `/reload` 热重载 | `/stats [天数]`\n")
 		out.WriteString("- `/reset [@人|all]` / `/stop [all]`：按人或全群清理会话与任务\n")
 
@@ -603,43 +604,28 @@ func (b *Bot) handleAgentCommand(msg *wecom.IncomingMessage, arg string) string 
 	if err != nil {
 		return "读取群配置失败：" + err.Error()
 	}
-	arg = strings.TrimSpace(arg)
-	if arg == "" {
-		eff := b.effectiveAgent(g, msg.BotName)
-		model := g.Model
-		if model == "" {
-			model = "（引擎默认）"
-		}
-		return fmt.Sprintf("🤖 当前 AI 引擎：`%s` | 模型：%s\n切换方式：`/agent <codex|claude|opencode> [model]`", eff, model)
+	describe := func() string {
+		name := b.effectiveAgent(g, msg.BotName)
+		profile := agent.ResolveProfile(b.config().Agents, name, g.Model, g.Effort)
+		return fmt.Sprintf("`%s`（%s）", name, profile.Label())
 	}
-	fields := strings.Fields(arg)
-	target := config.NormalizeAgent(fields[0])
-	if target == "" {
-		return "不支持的引擎。可选：`codex`、`claude`、`opencode`。"
+	if strings.TrimSpace(arg) == "" {
+		return fmt.Sprintf("🤖 当前 AI 引擎 %s\n可选 %s\n`/agent <引擎> [模型] [推理强度]`，`/agent default` 跟随配置。", describe(), strings.Join(b.engine.Names(), " / "))
 	}
-	if _, err := b.engine.Get(target); err != nil {
-		return err.Error()
+	next, err := b.engine.ParseSelection(arg)
+	if err != nil {
+		return "❌ " + err.Error()
 	}
-	g.Agent = target
-	if len(fields) >= 2 {
-		if strings.EqualFold(fields[1], "default") || fields[1] == "默认" {
-			g.Model = ""
-		} else {
-			g.Model = fields[1]
-		}
-	} else {
-		g.Model = ""
+	if next.Agent == g.Agent && next.Model == g.Model && next.Effort == g.Effort {
+		return "当前已使用 " + describe() + "，会话未变。"
 	}
+	g.Agent, g.Model, g.Effort = next.Agent, next.Model, next.Effort
 	g.Epoch++
 	if err := b.store.UpsertGroup(g); err != nil {
 		return "保存引擎设置失败：" + err.Error()
 	}
 	b.cancelRoom(g.ChatID)
-	modelLabel := g.Model
-	if modelLabel == "" {
-		modelLabel = "默认模型"
-	}
-	return fmt.Sprintf("✅ 本群已切换为 `%s`（%s），下一轮提问生效（各引擎会话独立保存）。", g.Agent, modelLabel)
+	return "✅ 本群已切换为 " + describe() + "。各引擎独立保存会话，修改模型或强度后重新开始。"
 }
 
 func (b *Bot) handleRoleCommand(msg *wecom.IncomingMessage, arg string) string {
@@ -878,40 +864,15 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 
 	effAgent := b.effectiveAgent(g, msg.BotName)
 	role := cfg.DefaultRole
-	model := "默认"
+	var model, effort string
 	if g != nil {
 		if g.Role != "" {
 			role = g.Role
 		}
-		if g.Model != "" {
-			model = g.Model
-		}
+		model, effort = g.Model, g.Effort
 	}
-	if model == "默认" {
-		switch effAgent {
-		case "claude":
-			if cfg.Agents.Claude.Model != "" {
-				model = cfg.Agents.Claude.Model
-			}
-			if cfg.Agents.Claude.Effort != "" {
-				model += " · " + cfg.Agents.Claude.Effort
-			}
-		case "codex":
-			if cfg.Agents.Codex.Model != "" {
-				model = cfg.Agents.Codex.Model
-			}
-			if cfg.Agents.Codex.Effort != "" {
-				model += " · " + cfg.Agents.Codex.Effort
-			}
-		case "opencode":
-			if cfg.Agents.OpenCode.Model != "" {
-				model = cfg.Agents.OpenCode.Model
-			}
-			if cfg.Agents.OpenCode.AgentName != "" {
-				model += " · " + cfg.Agents.OpenCode.AgentName
-			}
-		}
-	}
+	profile := agent.ResolveProfile(cfg.Agents, effAgent, model, effort)
+	model = profile.Label()
 	out.WriteString(fmt.Sprintf("- AI 引擎：`%s`（模型：%s）| 视角：`%s`\n", effAgent, model, role))
 	if g != nil && g.DefaultEnv != "" {
 		out.WriteString(fmt.Sprintf("- 默认环境：`%s`\n", strings.ToUpper(g.DefaultEnv)))
@@ -927,7 +888,7 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 		out.WriteString(fmt.Sprintf("- 绑定项目：`%s`\n", g.RepoAlias))
 	}
 	if isAdmin && msg.ChatType != "group" {
-		out.WriteString(fmt.Sprintf("- 私聊权限模式：%s\n", formatAdminDMPermissionMode(cfg, effAgent)))
+		out.WriteString(fmt.Sprintf("- 私聊权限模式：%s\n", profile.AdminMode))
 	}
 	if isAdmin && msg.ChatType == "group" {
 		if rem, exp, active := b.takeoverRemaining(msg.ChatID, msg.UserID); active {
@@ -994,37 +955,6 @@ func countFAQEntries(faqMD string) int {
 		}
 	}
 	return count
-}
-
-func formatAdminDMPermissionMode(cfg *config.Config, effAgent string) string {
-	switch effAgent {
-	case "claude":
-		pm := strings.TrimSpace(cfg.Agents.Claude.PermissionMode)
-		if pm == "" {
-			pm = "dontAsk"
-		}
-		mcpMode := "本机原生 MCP"
-		if cfg.Agents.Claude.AdminInjectReadOnlyMCP {
-			mcpMode = "本机原生 + 附加 read_only_mcp"
-		}
-		if strings.EqualFold(pm, "dontAsk") || strings.EqualFold(pm, "plan") {
-			return fmt.Sprintf("`%s`（保守模式；如需私聊直接写文件/执行命令可配 `bypassPermissions` 或 `auto`）· %s", pm, mcpMode)
-		}
-		return fmt.Sprintf("`%s`（原生全权）· %s", pm, mcpMode)
-	case "codex":
-		sb := strings.TrimSpace(cfg.Agents.Codex.SandboxMode)
-		if sb == "" {
-			sb = "read-only"
-		}
-		if strings.EqualFold(sb, "read-only") {
-			return fmt.Sprintf("`%s`（保守只读；如需私聊修改代码可配 `workspace-write` / `yolo` / `danger-full-access`）· 本机原生 MCP", sb)
-		}
-		return fmt.Sprintf("`%s`（可写）· 本机原生 MCP", sb)
-	case "opencode":
-		return "本机原生配置"
-	default:
-		return "原生默认"
-	}
 }
 
 func (b *Bot) handleStatsCommand(arg string) string {

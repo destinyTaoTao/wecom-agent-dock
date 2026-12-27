@@ -23,6 +23,7 @@ type Project struct{ Alias, Repo, Branch, Dir string }
 type Group struct {
 	Allowlist      bool
 	DefaultEnv     string
+	Effort         string
 	Projects       []Project // additional detached projects, in display order
 	ChatID         string
 	Name           string
@@ -152,7 +153,8 @@ CREATE TABLE IF NOT EXISTS group_options (
  chat_id TEXT PRIMARY KEY,
  allowlist INTEGER NOT NULL,
  projects TEXT NOT NULL,
- default_env TEXT NOT NULL DEFAULT ''
+ default_env TEXT NOT NULL DEFAULT '',
+ effort TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS archived_reply_ids (
  stream_id TEXT PRIMARY KEY REFERENCES recent_replies(stream_id) ON DELETE CASCADE
@@ -268,9 +270,11 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	if err := ensureColumn(db, "group_options", "default_env", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate group_options.default_env: %w", err)
+	for _, col := range []string{"default_env", "effort"} {
+		if err := ensureColumn(db, "group_options", col, "TEXT NOT NULL DEFAULT ''"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate group_options.%s: %w", col, err)
+		}
 	}
 	return &Store{db: db}, nil
 }
@@ -345,7 +349,8 @@ func (s *Store) GetGroup(chatID string) (*Group, error) {
 		       context_hash, epoch, last_sync_at, created_at, updated_at,
                COALESCE((SELECT allowlist FROM group_options WHERE chat_id=groups.chat_id),0),
                COALESCE((SELECT projects FROM group_options WHERE chat_id=groups.chat_id),'[]'),
-               COALESCE((SELECT default_env FROM group_options WHERE chat_id=groups.chat_id),'')
+               COALESCE((SELECT default_env FROM group_options WHERE chat_id=groups.chat_id),''),
+               COALESCE((SELECT effort FROM group_options WHERE chat_id=groups.chat_id),'')
         FROM groups WHERE chat_id = ?`, chatID)
 	g, err := scanGroup(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -361,7 +366,8 @@ func (s *Store) ListGroups() ([]*Group, error) {
 		       context_hash, epoch, last_sync_at, created_at, updated_at,
                COALESCE((SELECT allowlist FROM group_options WHERE chat_id=groups.chat_id),0),
                COALESCE((SELECT projects FROM group_options WHERE chat_id=groups.chat_id),'[]'),
-               COALESCE((SELECT default_env FROM group_options WHERE chat_id=groups.chat_id),'')
+               COALESCE((SELECT default_env FROM group_options WHERE chat_id=groups.chat_id),''),
+               COALESCE((SELECT effort FROM group_options WHERE chat_id=groups.chat_id),'')
         FROM groups ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
@@ -440,7 +446,7 @@ func (s *Store) SaveGroup(g *Group, clear bool) error {
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT OR REPLACE INTO group_options(chat_id,allowlist,projects,default_env) VALUES(?,?,?,?)", g.ChatID, g.Allowlist || len(g.AllowedUsers) > 0, string(raw), strings.TrimSpace(g.DefaultEnv)); err != nil {
+	if _, err = tx.Exec("INSERT OR REPLACE INTO group_options(chat_id,allowlist,projects,default_env,effort) VALUES(?,?,?,?,?)", g.ChatID, g.Allowlist || len(g.AllowedUsers) > 0, string(raw), strings.TrimSpace(g.DefaultEnv), g.Effort); err != nil {
 		return err
 	}
 	if clear {
@@ -472,7 +478,7 @@ func scanGroup(row scannable) (*Group, error) {
 	err := row.Scan(
 		&g.ChatID, &g.Name, &enabledInt, &g.Agent, &g.Model, &g.Role, &g.RepoAlias, &g.RepoOriginPath,
 		&g.Branch, &g.WorktreePath, &relatedJSON, &allowedJSON, &blockedJSON,
-		&g.ContextHash, &g.Epoch, &g.LastSyncAt, &g.CreatedAt, &g.UpdatedAt, &g.Allowlist, &projects, &g.DefaultEnv,
+		&g.ContextHash, &g.Epoch, &g.LastSyncAt, &g.CreatedAt, &g.UpdatedAt, &g.Allowlist, &projects, &g.DefaultEnv, &g.Effort,
 	)
 	if err != nil {
 		return nil, err

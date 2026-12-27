@@ -1,0 +1,110 @@
+package agent
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+)
+
+// Selection contains only explicit group overrides. Empty fields follow the
+// current bot/adapter configuration, including after a reload.
+type Selection struct {
+	Agent, Model, Effort string
+}
+
+func (e *Engine) ParseSelection(text string) (Selection, error) {
+	fields := strings.Fields(text)
+	reset := func(s string) bool { return strings.EqualFold(s, "default") || s == "默认" }
+	if len(fields) == 1 && reset(fields[0]) {
+		return Selection{}, nil
+	}
+	if len(fields) < 1 || len(fields) > 3 || reset(fields[0]) {
+		return Selection{}, errors.New("用法 /agent <引擎> [模型] [推理强度]，恢复默认请用 /agent default")
+	}
+	adapter, err := e.Get(strings.ToLower(fields[0]))
+	if err != nil {
+		return Selection{}, err
+	}
+	s := Selection{Agent: adapter.Name()}
+	if len(fields) >= 2 && !reset(fields[1]) {
+		s.Model = fields[1]
+	}
+	if len(fields) == 3 && !reset(fields[2]) {
+		s.Effort = strings.ToLower(fields[2])
+	}
+	if err := config.ValidateModel(s.Agent, s.Model, s.Effort); err != nil {
+		return Selection{}, err
+	}
+	return s, nil
+}
+
+type Profile struct {
+	Model, Effort, Variant string
+	AdminMode              string
+	InjectReadOnlyMCP      bool
+}
+
+func override(value, fallback string) string {
+	if s := strings.TrimSpace(value); s != "" {
+		return s
+	}
+	return strings.TrimSpace(fallback)
+}
+
+// ResolveProfile is shared by status, session invalidation and dispatch.
+func ResolveProfile(cfg config.AgentsConfig, name, model, effort string) Profile {
+	p := Profile{Model: model, Effort: effort, AdminMode: "本机原生配置"}
+	switch name {
+	case "codex":
+		p.Model = override(model, cfg.Codex.Model)
+		p.Effort = override(effort, cfg.Codex.Effort)
+		mode := override(cfg.Codex.SandboxMode, "read-only")
+		p.AdminMode = fmt.Sprintf("`%s` · 本机原生 MCP", mode)
+	case "claude":
+		p.Model = override(model, cfg.Claude.Model)
+		p.Effort = override(effort, cfg.Claude.Effort)
+		p.InjectReadOnlyMCP = cfg.Claude.AdminInjectReadOnlyMCP
+		mode := override(cfg.Claude.PermissionMode, "dontAsk")
+		p.AdminMode = fmt.Sprintf("`%s` · 本机原生 MCP", mode)
+		if p.InjectReadOnlyMCP {
+			p.AdminMode += " + 附加 read_only_mcp"
+		}
+	case "opencode":
+		p.Model = override(model, cfg.OpenCode.Model)
+		p.Variant = cfg.OpenCode.AgentName
+	}
+	return p
+}
+
+func (p Profile) Label() string {
+	label := override(p.Model, "默认")
+	for _, value := range []string{p.Effort, p.Variant} {
+		if value != "" {
+			label += " · " + value
+		}
+	}
+	return label
+}
+
+// ProviderSecrets is used only to construct a reply redactor, never logged.
+func ProviderSecrets(cfg config.AgentsConfig) []string {
+	envs := []map[string]string{cfg.Codex.Env, cfg.Claude.Env, cfg.OpenCode.Env}
+	if cfg.Claude.UseModelSettings {
+		if user, err := os.UserHomeDir(); err == nil {
+			if env, err := readSafeClaudeModelEnv(user, false); err == nil {
+				envs = append(envs, env)
+			}
+		}
+	}
+	var values []string
+	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_API_KEY"} {
+		values = append(values, os.Getenv(key))
+		for _, env := range envs {
+			values = append(values, env[key])
+		}
+	}
+	return values
+}

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
@@ -40,7 +41,7 @@ func formatInitTemplateCard() string {
 环境：SIT3
 迭代：2026Q1 活动联调
 视角：dev
-引擎：claude
+引擎：codex gpt-6.2-sol high
 背景：简述本群负责的核心业务、联调入口与注意事项
 ` + "```" + `
 
@@ -254,21 +255,13 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		}
 	}
 
-	var targetAgent, targetModel string
-	var setAgent bool
+	var selection agent.Selection
 	if spec.agentRaw != "" {
-		fields := strings.Fields(spec.agentRaw)
-		targetAgent = config.NormalizeAgent(fields[0])
-		if targetAgent == "" {
-			return fmt.Sprintf("❌ 不支持的引擎 `%s`（可选：`codex`、`claude`、`opencode`）。", fields[0])
+		var err error
+		selection, err = b.engine.ParseSelection(spec.agentRaw)
+		if err != nil {
+			return "❌ " + err.Error() + "，未修改群配置。"
 		}
-		if _, err := b.engine.Get(targetAgent); err != nil {
-			return "❌ " + err.Error()
-		}
-		if len(fields) >= 2 && !strings.EqualFold(fields[1], "default") && fields[1] != "默认" {
-			targetModel = fields[1]
-		}
-		setAgent = true
 	}
 
 	resolvedProjects := make([]initProjectEntry, 0, len(spec.projects))
@@ -398,9 +391,8 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	if op != nil {
 		g.LastSyncAt = time.Now().Unix()
 	}
-	if setAgent {
-		g.Agent = targetAgent
-		g.Model = targetModel
+	if spec.agentRaw != "" {
+		g.Agent, g.Model, g.Effort = selection.Agent, selection.Model, selection.Effort
 	}
 	if targetRole != "" {
 		g.Role = targetRole
@@ -431,17 +423,14 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		return "保存群配置失败：" + err.Error()
 	}
 	effAgent := b.effectiveAgent(g, msg.BotName)
-	effModel := g.Model
+	effModel := agent.ResolveProfile(cfg.Agents, effAgent, g.Model, g.Effort).Label()
 	role := g.Role
 	defaultEnv := g.DefaultEnv
 	room.mu.Unlock()
 
 	var summary strings.Builder
 	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
-	agentLabel := fmt.Sprintf("`%s`", effAgent)
-	if effModel != "" {
-		agentLabel = fmt.Sprintf("`%s`（%s）", effAgent, effModel)
-	}
+	agentLabel := fmt.Sprintf("`%s`（%s）", effAgent, effModel)
 	fmt.Fprintf(&summary, "- 引擎：%s | 视角：`%s`\n", agentLabel, role)
 	if len(bound) == 0 {
 		snapshot, _ := b.catalog(cfg, false)

@@ -124,19 +124,10 @@ func (e *Engine) EvictUserAllChats(userID string) int {
 // idle warm sessions, and marks active in-use warm sessions stale so subsequent
 // turns immediately use the new config.
 func (e *Engine) UpdateConfig(cfg config.AgentsConfig) {
-	e.mu.RLock()
-	codexA, _ := e.adapters["codex"].(*CodexAdapter)
-	claudeA, _ := e.adapters["claude"].(*ClaudeAdapter)
-	ocA, _ := e.adapters["opencode"].(*OpenCodeAdapter)
-	e.mu.RUnlock()
-	if codexA != nil {
-		codexA.UpdateConfig(cfg.Codex)
-	}
-	if claudeA != nil {
-		claudeA.UpdateConfig(cfg.Claude)
-	}
-	if ocA != nil {
-		ocA.UpdateConfig(cfg.OpenCode)
+	for _, a := range e.snapshot() {
+		if reloadable, ok := a.(interface{ ApplyConfig(config.AgentsConfig) }); ok {
+			reloadable.ApplyConfig(cfg)
+		}
 	}
 	InvalidateLiveSkillCache()
 	e.pool.EvictAll()
@@ -146,7 +137,7 @@ func (e *Engine) Close() {
 	e.pool.Close()
 }
 
-func (e *Engine) CheckAll(ctx context.Context) []CheckStatus {
+func (e *Engine) snapshot() []Adapter {
 	e.mu.RLock()
 	list := make([]Adapter, 0, len(e.order))
 	for _, name := range e.order {
@@ -156,6 +147,11 @@ func (e *Engine) CheckAll(ctx context.Context) []CheckStatus {
 	}
 	e.mu.RUnlock()
 
+	return list
+}
+
+func (e *Engine) CheckAll(ctx context.Context) []CheckStatus {
+	list := e.snapshot()
 	out := make([]CheckStatus, 0, len(list))
 	for _, a := range list {
 		out = append(out, a.Check(ctx))
@@ -279,7 +275,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 
 func DefaultPoolOptions() PoolOptions {
 	return PoolOptions{
-		MaxSessions: 4,
+		MaxSessions: config.DefaultMaxWarmSessions,
 		IdleTTL:     10 * time.Minute,
 	}
 }

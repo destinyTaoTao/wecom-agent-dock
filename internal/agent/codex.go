@@ -31,6 +31,8 @@ func (a *CodexAdapter) getConfig() config.CodexConfig {
 	return a.cfg
 }
 
+func (a *CodexAdapter) ApplyConfig(cfg config.AgentsConfig) { a.UpdateConfig(cfg.Codex) }
+
 func (a *CodexAdapter) UpdateConfig(cfg config.CodexConfig) {
 	a.mu.Lock()
 	a.cfg = cfg
@@ -107,7 +109,7 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 	if model != "" {
 		args = append(args, "--model", model)
 	}
-	if effort := strings.TrimSpace(cfg.Effort); effort != "" {
+	if effort := override(req.Effort, cfg.Effort); effort != "" {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
 	}
 	if !req.scoped() {

@@ -62,6 +62,7 @@ func (b *Bot) executeTurn(
 		recoveryKey += ":" + authorizationID
 	}
 	caps := b.engine.Capabilities(effAgent)
+	profile := agent.ResolveProfile(cfg.Agents, effAgent, g.Model, g.Effort)
 	scopedTurn := (msg.ChatType == "group" && !adminElevated) || !isAdmin
 	trustedGroup := !adminElevated && cfg.IsTrustedGroupMode() && msg.ChatType == "group" && caps.SupportsTrustedGroup
 
@@ -409,9 +410,9 @@ func (b *Bot) executeTurn(
 		if cfg.ProjectRoot == "" {
 			// Implicit roots are search locations, never file grants. Only
 			// discovered Git projects may be opened by the structured tools.
-			if (scopedTurn && caps.SupportsScopedMCP) || !scopedTurn {
+			if scopedTurn && caps.SupportsScopedMCP {
 				extraDirs = append(extraDirs, snapshot.Paths...)
-			} else {
+			} else if scopedTurn {
 				projectNames = nil
 			}
 		} else if scopedTurn && caps.UseGroupDirWhenUnbound {
@@ -456,7 +457,7 @@ func (b *Bot) executeTurn(
 		grantedSkills,
 		sortedStringsCopy(cfg.TrustedStateDirs),
 		sortedStringsCopy(cfg.TrustedDropEnvVars),
-		cfg.Agents.Claude.AdminInjectReadOnlyMCP,
+		profile.InjectReadOnlyMCP, profile.Model, profile.Effort, profile.Variant,
 		access.role,
 		access.raw,
 		trustedGroup,
@@ -561,8 +562,8 @@ func (b *Bot) executeTurn(
 		}
 	} else {
 		// Unscoped admin DM / elevated group takeover: preserve native host MCP
-		// by default; only inject read_only_mcp for Claude when explicitly opted in.
-		if effAgent == "claude" && cfg.Agents.Claude.AdminInjectReadOnlyMCP && len(cfg.ReadOnlyMCP) > 0 {
+		// by default; only inject read_only_mcp for adapters that explicitly opt in.
+		if profile.InjectReadOnlyMCP && len(cfg.ReadOnlyMCP) > 0 {
 			turnMCP = cfg.ReadOnlyMCP
 		}
 		if adminElevated {
@@ -595,11 +596,11 @@ func (b *Bot) executeTurn(
 				stream.UpdatePreview(replyText(s))
 			}
 		},
-		NoReplay:      resumeOnly,
-		Agent:         effAgent,
-		SessionKey:    sessionKey,
-		ThreadID:      threadID,
-		Model:         g.Model,
+		NoReplay:   resumeOnly,
+		Agent:      effAgent,
+		SessionKey: sessionKey,
+		ThreadID:   threadID,
+		Model:      profile.Model, Effort: profile.Effort,
 		WorkDir:       workDir,
 		GroupDir:      groupDir,
 		ExtraDirs:     extraDirs,

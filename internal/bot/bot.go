@@ -314,34 +314,19 @@ func (b *Bot) ReloadConfig() (string, error) {
 		b.ws.SetAdminDisplayName(fresh.AdminDisplayName)
 	}
 
-	claudeSpec := fresh.Agents.Claude.Model
-	if claudeSpec == "" {
-		claudeSpec = "默认"
-	}
-	if fresh.Agents.Claude.Effort != "" {
-		claudeSpec += " / " + fresh.Agents.Claude.Effort
-	}
-	codexSpec := fresh.Agents.Codex.Model
-	if codexSpec == "" {
-		codexSpec = "默认"
-	}
-	if fresh.Agents.Codex.Effort != "" {
-		codexSpec += " / " + fresh.Agents.Codex.Effort
-	}
-	opencodeSpec := fresh.Agents.OpenCode.Model
-	if opencodeSpec == "" {
-		opencodeSpec = "默认"
-	}
-	if fresh.Agents.OpenCode.AgentName != "" {
-		opencodeSpec += " / " + fresh.Agents.OpenCode.AgentName
+	var models []string
+	if b.engine != nil {
+		for _, name := range b.engine.Names() {
+			profile := agent.ResolveProfile(fresh.Agents, name, "", "")
+			models = append(models, fmt.Sprintf("%s：`%s`", b.engine.DisplayName(name), profile.Label()))
+		}
 	}
 	summary := fmt.Sprintf(
 		"✅ **配置热重载完成**（已清理空闲热会话，下轮提问立即生效）\n"+
 			"- 默认引擎：`%s` | 群模式：`%s`\n"+
-			"- Claude：`%s` | Codex：`%s` | OpenCode：`%s`\n"+
+			"- %s\n"+
 			"- 仓库别名：%d 个 | 只读 MCP：%d 个 | 技能：%d 个",
-		fresh.DefaultAgent, fresh.GroupMode,
-		claudeSpec, codexSpec, opencodeSpec,
+		fresh.DefaultAgent, fresh.GroupMode, strings.Join(models, " | "),
 		len(fresh.Repos), len(fresh.ReadOnlyMCP), len(fresh.ReadOnlySkills),
 	)
 	if len(notes) > 0 {
@@ -806,7 +791,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		UserID:    msg.UserID,
 		MsgID:     msg.MsgID,
 		Agent:     auditAgent,
-		Model:     g.Model,
+		Model:     agent.ResolveProfile(b.config().Agents, effAgent, g.Model, g.Effort).Model,
 		Prompt:    truncateForLog(b.replyText(msg.Text, false), 1000),
 		Status:    "running",
 		CreatedAt: startedAt.Unix(),

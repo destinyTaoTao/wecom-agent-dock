@@ -19,8 +19,8 @@ const (
 	DefaultRole                    = "dev"
 	DefaultDMPolicy                = "admin_only"
 	DefaultGroupMode               = "restricted"
-	DefaultMaxGlobal               = 4
-	DefaultMaxPerGroup             = 3
+	DefaultMaxGlobal               = 5
+	DefaultMaxPerGroup             = 5
 	DefaultMaxQueuePerUser         = 3
 	DefaultTurnTimeoutSec          = 600
 	DefaultRateLimitPerMin         = 6
@@ -31,7 +31,7 @@ const (
 	DefaultSessionIdleMins         = 120
 	DefaultSessionMaxTurns         = 20
 	DefaultMentionMode             = "always"
-	DefaultMaxWarmSessions         = 4
+	DefaultMaxWarmSessions         = 5
 	DefaultWarmIdleMinutes         = 10
 	DefaultHealthAddr              = "127.0.0.1:18900"
 	DefaultLogMaxSizeMB            = 10
@@ -239,6 +239,8 @@ func DefaultConfig() *Config {
 		Agents: AgentsConfig{
 			Codex: CodexConfig{
 				Binary:      "codex",
+				Model:       "gpt-6.2-sol",
+				Effort:      "high",
 				SandboxMode: "read-only",
 			},
 			Claude: ClaudeConfig{
@@ -290,6 +292,14 @@ func Parse(raw []byte) (*Config, error) {
 	if err := doc.Decode(cfg); err != nil {
 		// yaml.TypeError includes snippets of the input and expanded credentials.
 		return nil, errors.New("config: invalid YAML field type or duplicate key")
+	}
+	if strings.TrimSpace(cfg.DefaultAgent) != "" && NormalizeAgent(cfg.DefaultAgent) == "" {
+		return nil, errors.New("config: unknown default_agent")
+	}
+	for i, bot := range cfg.Bots {
+		if strings.TrimSpace(bot.DefaultAgent) != "" && NormalizeAgent(bot.DefaultAgent) == "" {
+			return nil, fmt.Errorf("config: bots[%d] has unknown default_agent", i)
+		}
 	}
 	cfg.ApplyDefaults()
 	return cfg, nil
@@ -607,6 +617,9 @@ func ScopeIndex(haystackLower, tokenLower string) int {
 }
 
 func (c *Config) ValidateForRun() error {
+	if err := c.Agents.validateModels(); err != nil {
+		return err
+	}
 	if err := c.validateTrustedQueries(); err != nil {
 		return err
 	}

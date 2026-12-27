@@ -40,6 +40,8 @@ func (a *ClaudeAdapter) getConfig() config.ClaudeConfig {
 	return a.cfg
 }
 
+func (a *ClaudeAdapter) ApplyConfig(cfg config.AgentsConfig) { a.UpdateConfig(cfg.Claude) }
+
 func (a *ClaudeAdapter) UpdateConfig(cfg config.ClaudeConfig) {
 	a.mu.Lock()
 	a.cfg = cfg
@@ -70,10 +72,6 @@ func (a *ClaudeAdapter) effectiveModel(req TurnRequest) string {
 		return m
 	}
 	return strings.TrimSpace(a.getConfig().Model)
-}
-
-func (a *ClaudeAdapter) effectiveEffort() string {
-	return strings.TrimSpace(a.getConfig().Effort)
 }
 
 func (a *ClaudeAdapter) buildBaseArgs(req TurnRequest, promptFile string, bidirectional bool) []string {
@@ -130,10 +128,10 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 	if strings.TrimSpace(req.ThreadID) != "" {
 		args = append(args, "--resume", req.ThreadID)
 	}
-	if model := a.effectiveModel(req); model != "" {
+	if model := override(req.Model, cfg.Model); model != "" {
 		args = append(args, "--model", model)
 	}
-	if effort := strings.TrimSpace(cfg.Effort); effort != "" {
+	if effort := override(req.Effort, cfg.Effort); effort != "" {
 		args = append(args, "--effort", effort)
 	}
 
@@ -296,7 +294,7 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	if model == "" {
 		model = strings.TrimSpace(cfg.Model)
 	}
-	effort := strings.TrimSpace(cfg.Effort)
+	effort := override(req.Effort, cfg.Effort)
 
 	h := sha256.New()
 	writeBool := func(b bool) {

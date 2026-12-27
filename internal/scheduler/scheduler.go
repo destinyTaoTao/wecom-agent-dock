@@ -69,7 +69,7 @@ type Scheduler struct {
 
 func normalizeOptions(opts Options) Options {
 	if opts.MaxGlobal <= 0 {
-		opts.MaxGlobal = 4
+		opts.MaxGlobal = 5
 	}
 	if opts.MaxPerGroup <= 0 || opts.MaxPerGroup > opts.MaxGlobal {
 		opts.MaxPerGroup = opts.MaxGlobal

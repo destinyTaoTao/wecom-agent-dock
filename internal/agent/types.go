@@ -77,6 +77,7 @@ type TurnRequest struct {
 	SessionKey           string // "<chat_id>:<user_id>:<agent>" for warm pool lookup
 	ThreadID             string // empty for fresh session, non-empty to resume
 	Model                string // optional per-group override
+	Effort               string
 	WorkDir              string
 	GroupDir             string
 	ExtraDirs            []string // extra read-only business directories (related repos, multi-project worktrees, project root)

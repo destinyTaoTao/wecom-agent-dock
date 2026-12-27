@@ -29,6 +29,8 @@ func (a *OpenCodeAdapter) getConfig() config.OpenCodeConfig {
 	return a.cfg
 }
 
+func (a *OpenCodeAdapter) ApplyConfig(cfg config.AgentsConfig) { a.UpdateConfig(cfg.OpenCode) }
+
 func (a *OpenCodeAdapter) UpdateConfig(cfg config.OpenCodeConfig) {
 	a.mu.Lock()
 	a.cfg = cfg

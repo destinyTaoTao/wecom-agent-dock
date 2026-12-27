@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
@@ -24,16 +25,11 @@ func credentialFilter(cfg *config.Config, live map[string]botRuntimeConfig) *str
 	for _, rt := range live {
 		values = append(values, rt.botID, rt.botSecret)
 	}
-	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"} {
-		values = append(values, os.Getenv(key))
-		if cfg != nil {
-			values = append(values,
-				cfg.Agents.Claude.Env[key],
-				cfg.Agents.Codex.Env[key],
-				cfg.Agents.OpenCode.Env[key],
-			)
-		}
+	var agents config.AgentsConfig
+	if cfg != nil {
+		agents = cfg.Agents
 	}
+	values = append(values, agent.ProviderSecrets(agents)...)
 	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
 	seen := make(map[string]struct{}, len(values))
 	var pairs []string
