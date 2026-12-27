@@ -389,7 +389,7 @@ wecom-cli auth init
 | --- | --- |
 | 静态检查和离线测试 | Windows 执行 `.\scripts\build.ps1 -Action check`，macOS 执行 `sh scripts/build.sh check` |
 | 完整构建 | 将 `check` 改为 `all`。项目使用 `CGO_ENABLED=0` 和纯 Go SQLite |
-| 本机 CLI 回环 | 安装两套 CLI，在临时终端设置 `WECOM_AGENT_DOCK_LOOPBACK_SMOKE=1`，执行 `go test -count=1 -run 'TestScopedCLIWithLoopbackProvider\|TestGatewayInstalledCLIs' ./internal/agent ./internal/bot`。模型和企微协议由本机测试服务模拟 |
+| 本机 CLI 回环 | 安装两套 CLI，在临时终端设置 `WECOM_AGENT_DOCK_LOOPBACK_SMOKE=1`，执行 `go test -count=1 -run 'TestScopedCLIWithLoopbackProvider\|TestGateway.*InstalledCLIs' ./internal/agent ./internal/bot`。本机模拟模型与企微服务，验证两种 CLI 的五路并发、同人排队、重复回调及线程隔离 |
 | 真实模型抽测 | 仅在同意消耗额度后，在独立终端设置 `WECOM_AGENT_DOCK_NATIVE_SMOKE=1`，执行 `go test -count=1 -run '^TestNativeSkillAndMCP$' ./internal/agent`。使用本机模型登录、虚构技能和回环 MCP，不向企微发消息 |
 | 打包 | Windows 执行 `.\scripts\package.ps1`，macOS 执行 `CGO_ENABLED=0 go run ./scripts` |
 

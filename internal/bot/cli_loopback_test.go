@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -65,77 +66,8 @@ func TestGatewayInstalledCLIs(t *testing.T) {
 		}
 		writeFixtureAnswer(w, claude, tag)
 	}))
-	defer models.Close()
-	home := t.TempDir()
-	bin := filepath.Join(home, "loopback-codex.exe")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "-ldflags", "-X main.provider="+models.URL, "./testdata/loopback")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatal(err, string(out))
-	}
-	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"} {
-		t.Setenv(k, home)
-	}
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("ANTHROPIC_API_KEY", "loopback-only")
-	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
-	t.Setenv("ANTHROPIC_BASE_URL", models.URL)
-	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
-	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-	t.Setenv("NO_PROXY", "localhost,127.0.0.1")
-
-	connections := make(chan *websocket.Conn, 1)
-	var up websocket.Upgrader
-	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if ws, err := up.Upgrade(w, r, nil); err == nil {
-			select {
-			case connections <- ws:
-			default:
-				ws.Close()
-			}
-		}
-	}))
-	defer gateway.Close()
-	b, _, _ := fixture(t)
-	b.cfg.Agents.Codex.Binary = bin
-	b.cfg.Agents.Claude.Model = "claude-sonnet-4-5"
-	b.cfg.Bots = []config.BotConfig{{Name: "main", BotID: "fixture-bot", BotSecret: "loopback-only", DefaultAgent: "codex", WSURL: "ws" + strings.TrimPrefix(gateway.URL, "http")}}
-	b.engine.Register(agent.NewCodexAdapter(b.cfg.Agents.Codex))
-	b.engine.Register(agent.NewClaudeAdapter(b.cfg.Agents.Claude))
-	b.engine.UpdatePoolOptions(agent.DefaultPoolOptions())
-	if err := b.Start(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	defer b.Stop()
-	var ws *websocket.Conn
-	select {
-	case ws = <-connections:
-	case <-time.After(5 * time.Second):
-		t.Fatal("subscription timeout")
-	}
-	defer ws.Close()
-	receive := func() wecom.Frame {
-		t.Helper()
-		ws.SetReadDeadline(time.Now().Add(45 * time.Second))
-		var f wecom.Frame
-		if err := ws.ReadJSON(&f); err != nil {
-			t.Fatal(err)
-		}
-		zero := 0
-		if err := ws.WriteJSON(wecom.Frame{Headers: f.Headers, ErrCode: &zero}); err != nil {
-			t.Fatal(err)
-		}
-		return f
-	}
-	if f := receive(); f.Cmd != "aibot_subscribe" {
-		t.Fatalf("unexpected subscribe %q", f.Cmd)
-	}
-	send := func(id, user, text string) {
-		t.Helper()
-		body, _ := json.Marshal(map[string]any{"msgid": id, "aibotid": "fixture-bot", "chatid": "room", "chattype": "group", "create_time": time.Now().Unix(), "from": map[string]string{"userid": user}, "msgtype": "text", "text": map[string]string{"content": "@fixture-bot " + text}})
-		if err := ws.WriteJSON(wecom.Frame{Cmd: "aibot_msg_callback", Headers: wecom.FrameHeaders{ReqID: id}, Body: body}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	t.Cleanup(models.Close)
+	b, receive, send := installedGateway(t, models.URL)
 	await := func(id, marker string) {
 		t.Helper()
 		for {
@@ -233,4 +165,245 @@ func writeFixtureAnswer(w http.ResponseWriter, claude bool, tag string) {
 	send("response.created", map[string]any{"response": map[string]any{"id": "resp_" + tag, "object": "response", "status": "in_progress", "output": []string{}}})
 	send("response.output_item.done", map[string]any{"output_index": 0, "item": item})
 	send("response.completed", map[string]any{"response": map[string]any{"id": "resp_" + tag, "object": "response", "status": "completed", "output": []any{item}, "usage": map[string]int{"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}})
+}
+
+// installedGateway runs the real WeCom client against a single in-process peer.
+// Reads and writes stay on the test goroutine, including all ACKs.
+func installedGateway(t *testing.T, endpoint string) (*Bot, func() wecom.Frame, func(string, string, string)) {
+	t.Helper()
+	home := t.TempDir()
+	bin := filepath.Join(home, "loopback-codex.exe")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "-ldflags", "-X main.provider="+endpoint, "./testdata/loopback")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"} {
+		t.Setenv(k, home)
+	}
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "loopback-only")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", endpoint)
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+
+	connections := make(chan *websocket.Conn, 1)
+	var up websocket.Upgrader
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ws, err := up.Upgrade(w, r, nil); err == nil {
+			select {
+			case connections <- ws:
+			default:
+				ws.Close()
+			}
+		}
+	}))
+	t.Cleanup(gateway.Close)
+	b, _, _ := fixture(t)
+	b.cfg.Agents.Codex.Binary = bin
+	b.cfg.Agents.Claude.Model = "claude-sonnet-4-5"
+	b.cfg.Bots = []config.BotConfig{{Name: "main", BotID: "fixture-bot", BotSecret: "loopback-only", DefaultAgent: "codex", WSURL: "ws" + strings.TrimPrefix(gateway.URL, "http")}}
+	b.engine.Register(agent.NewCodexAdapter(b.cfg.Agents.Codex))
+	b.engine.Register(agent.NewClaudeAdapter(b.cfg.Agents.Claude))
+	b.engine.UpdatePoolOptions(agent.DefaultPoolOptions())
+	if err := b.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Stop)
+	var ws *websocket.Conn
+	select {
+	case ws = <-connections:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscription timeout")
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+	receive := func() wecom.Frame {
+		t.Helper()
+		ws.SetReadDeadline(time.Now().Add(45 * time.Second))
+		var f wecom.Frame
+		if err := ws.ReadJSON(&f); err != nil {
+			t.Fatal(err)
+		}
+		zero := 0
+		if err := ws.WriteJSON(wecom.Frame{Headers: f.Headers, ErrCode: &zero}); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	if f := receive(); f.Cmd != "aibot_subscribe" {
+		t.Fatalf("unexpected subscribe %q", f.Cmd)
+	}
+	send := func(id, user, text string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"msgid": id, "aibotid": "fixture-bot", "chatid": "room", "chattype": "group", "create_time": time.Now().Unix(), "from": map[string]string{"userid": user}, "msgtype": "text", "text": map[string]string{"content": "@fixture-bot " + text}})
+		if err := ws.WriteJSON(wecom.Frame{Cmd: "aibot_msg_callback", Headers: wecom.FrameHeaders{ReqID: id}, Body: body}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b, receive, send
+}
+
+// Hold the first five model responses at a barrier. This checks actual
+// parallel calls, not just a count of reserved scheduler slots.
+func TestGatewayBurstInstalledCLIs(t *testing.T) {
+	if os.Getenv("WECOM_AGENT_DOCK_LOOPBACK_SMOKE") != "1" {
+		t.Skip("requires installed Codex and Claude CLIs")
+	}
+	for _, name := range []string{"codex", "claude"} {
+		t.Run(name, func(t *testing.T) { testGatewayBurst(t, name) })
+	}
+}
+
+func testGatewayBurst(t *testing.T, name string) {
+	const first = "abcde"
+	started := make(chan struct{})
+	queued := make(chan struct{})
+	which := regexp.MustCompile("burst-([a-f])([12])")
+	var mu sync.Mutex
+	seen := map[string]int{}
+	models := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claude := strings.HasSuffix(r.URL.Path, "/messages")
+		if r.Method != "POST" || (!claude && !strings.HasSuffix(r.URL.Path, "/responses")) {
+			w.WriteHeader(404)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+		if err != nil {
+			w.WriteHeader(400)
+			return
+		}
+		body := string(raw)
+		matches := which.FindAllStringSubmatch(body, -1)
+		if len(matches) == 0 {
+			writeFixtureAnswer(w, claude, "auxiliary")
+			return
+		}
+		member := matches[0][1]
+		turn := "1"
+		for _, m := range matches {
+			if m[1] != member {
+				t.Errorf("mixed prompts for %s and %s", member, m[1])
+			}
+			if m[2] == "2" {
+				turn = "2"
+			}
+		}
+		tag := member + turn
+		if claude != (name == "claude") || !strings.Contains(body, "batch-notes") {
+			t.Errorf("wrong engine or missing group context %s", tag)
+		}
+		if turn == "2" && !strings.Contains(body, "answer-a1") {
+			t.Error("follow-up lost its own first answer")
+		}
+		mu.Lock()
+		seen[tag]++
+		if seen[tag] != 1 {
+			t.Errorf("duplicate model call %s", tag)
+		}
+		if len(seen) == len(first) && seen[tag] == 1 {
+			close(started)
+		}
+		mu.Unlock()
+		if turn == "1" && member != "f" {
+			for _, barrier := range []chan struct{}{started, queued} {
+				select {
+				case <-barrier:
+				case <-r.Context().Done():
+					return
+				case <-time.After(35 * time.Second):
+					t.Errorf("parallel rendezvous timed out %s", tag)
+					return
+				}
+			}
+		}
+		writeFixtureAnswer(w, claude, tag)
+	}))
+	t.Cleanup(models.Close)
+	b, receive, send := installedGateway(t, models.URL)
+	send("setup", "owner", "/init\n背景：batch-notes\n引擎："+name)
+	if f := receive(); f.Headers.ReqID != "setup" || !strings.Contains(string(f.Body), "初始化完成") {
+		t.Fatalf("init failed %q", f.Cmd)
+	}
+	for _, user := range first {
+		id := string(user) + "1"
+		send(id, string(user), "查询测试项目 burst-"+id)
+	}
+	read := func() (string, string, bool) {
+		t.Helper()
+		for {
+			f := receive()
+			if f.Cmd == "ping" {
+				continue
+			}
+			var m struct {
+				Stream struct {
+					Finish  bool
+					Content string
+				}
+			}
+			if err := json.Unmarshal(f.Body, &m); err != nil || f.Cmd != "aibot_respond_msg" {
+				t.Fatalf("unexpected frame %q", f.Cmd)
+			}
+			return f.Headers.ReqID, m.Stream.Content, m.Stream.Finish
+		}
+	}
+	pending := map[string]bool{}
+	for len(pending) < 5 {
+		id, text, finish := read()
+		if finish || strings.Contains(text, "已排队") {
+			t.Fatalf("first batch did not start %s: %q", id, text)
+		}
+		pending[id] = true
+	}
+	for _, id := range []string{"f1", "a2", "a2"} {
+		send(id, id[:1], "核对测试项目 burst-"+id)
+	}
+	for len(pending) < 7 {
+		id, text, finish := read()
+		if finish {
+			t.Fatalf("premature completion %s", id)
+		}
+		if id == "f1" || id == "a2" {
+			if !strings.Contains(text, "已排队") {
+				t.Fatalf("no queue notification for %s: %q", id, text)
+			}
+			pending[id] = true
+		}
+	}
+	if st := b.sched.Stats("room"); st.ActiveInChat != 5 || st.QueuedInChat != 2 {
+		t.Fatalf("active / queued %+v", st)
+	}
+	close(queued)
+	for len(pending) > 0 {
+		id, text, finish := read()
+		if !finish {
+			continue
+		}
+		if !pending[id] || !strings.Contains(text, "answer-"+id) || !strings.Contains(text, "<@"+id[:1]+">") {
+			t.Fatalf("invalid delivery for %s: %q", id, text)
+		}
+		if id == "a2" && pending["a1"] {
+			t.Fatal("same member received answers in reverse order")
+		}
+		delete(pending, id)
+	}
+	threads := map[string]bool{}
+	for _, user := range first + "f" {
+		session, err := b.store.GetSession("room", string(user), name)
+		want := int64(1)
+		if user == 'a' {
+			want = 2
+		}
+		if err != nil || session == nil || session.TurnCount != want || session.ThreadID == "" || threads[session.ThreadID] {
+			t.Fatalf("bad thread for %c", user)
+		}
+		threads[session.ThreadID] = true
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 7 {
+		t.Errorf("unexpected calls %v", seen)
+	}
+	t.Log("five simultaneous requests, one extra member, one ordered follow-up, one duplicate, six isolated sessions")
 }
