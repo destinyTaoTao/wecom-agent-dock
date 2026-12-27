@@ -95,6 +95,15 @@ func setTestHomeDir(t *testing.T, homeDir string) {
 	t.Setenv("USERPROFILE", homeDir)
 }
 
+func timedSessionKey(t *testing.T, b *Bot, user string) string {
+	t.Helper()
+	window := b.takeoverWindow("g1", user)
+	if window == nil || window.id == "" {
+		t.Fatal("missing active authorization window")
+	}
+	return "g1:" + user + ":claude@" + window.id + ":exec"
+}
+
 func TestAdminExecAndTakeoverSecurityRedlines(t *testing.T) {
 	const (
 		fakeAnthropicKey = "sk-ant-test-secret-9876543210"
@@ -323,7 +332,7 @@ func TestAdminExecAndTakeoverSecurityRedlines(t *testing.T) {
 	rAliceG1 := reqs[len(reqs)-2]
 	rAdminG2 := reqs[len(reqs)-1]
 	mu.Unlock()
-	if !rAdminG1.AdminElevated || rAdminG1.SessionKey != "g1:admin1:claude:exec" {
+	if !rAdminG1.AdminElevated || rAdminG1.SessionKey != timedSessionKey(t, b, "admin1") {
 		t.Fatalf("admin1 in g1 should be elevated during takeover: %+v", rAdminG1)
 	}
 	if rAliceG1.AdminElevated || rAliceG1.SessionKey != "g1:alice:claude" {
@@ -411,7 +420,7 @@ concurrency:
 	// 1. Timer expiry automatically clears takeover and evicts :exec warm session.
 	b.activateTakeover("g1", "admin1", 120*time.Millisecond)
 	sendMsg(b, tr, "g1", "group", "admin1", "exp-1", "高权操作1", "")
-	sExp := adp.latestSession("g1:admin1:claude:exec")
+	sExp := adp.latestSession(timedSessionKey(t, b, "admin1"))
 	if sExp == nil || sExp.closed.Load() {
 		t.Fatal("expected live :exec warm session")
 	}
@@ -426,7 +435,7 @@ concurrency:
 	// 2. /off clears takeover and evicts :exec warm session.
 	sendMsg(b, tr, "g1", "group", "admin1", "to-on2", "/takeover 5", "")
 	sendMsg(b, tr, "g1", "group", "admin1", "off-run", "高权操作2", "")
-	sOff := adp.latestSession("g1:admin1:claude:exec")
+	sOff := adp.latestSession(timedSessionKey(t, b, "admin1"))
 	sendMsg(b, tr, "g1", "group", "admin1", "cmd-off", "/off", "")
 	if !sOff.closed.Load() || b.isTakeoverActive("g1", "admin1") {
 		t.Fatalf("/off did not clear takeover and evict :exec session: closed=%v active=%v", sOff.closed.Load(), b.isTakeoverActive("g1", "admin1"))
@@ -436,7 +445,7 @@ concurrency:
 	sendMsg(b, tr, "g1", "group", "admin1", "cmd-on", "/on", "")
 	sendMsg(b, tr, "g1", "group", "admin2", "a2-to", "/takeover 10", "")
 	sendMsg(b, tr, "g1", "group", "admin2", "a2-run", "admin2高权", "")
-	sA2 := adp.latestSession("g1:admin2:claude:exec")
+	sA2 := adp.latestSession(timedSessionKey(t, b, "admin2"))
 	if sA2 == nil || sA2.closed.Load() {
 		t.Fatal("expected admin2 :exec warm session")
 	}
@@ -451,7 +460,7 @@ concurrency:
 	// 4. /reload turning off admin_group_takeover clears admin1's takeover and evicts :exec warm session.
 	sendMsg(b, tr, "g1", "group", "admin1", "a1-to", "/takeover 10", "")
 	sendMsg(b, tr, "g1", "group", "admin1", "a1-run", "admin1高权", "")
-	sA1 := adp.latestSession("g1:admin1:claude:exec")
+	sA1 := adp.latestSession(timedSessionKey(t, b, "admin1"))
 	writeCfg(false, `["admin1"]`)
 	if _, err := b.ReloadConfig(); err != nil {
 		t.Fatalf("reload disable takeover failed: %v", err)
@@ -1226,9 +1235,14 @@ func TestOneShotExecEvictsWarmProcessImmediatelyAndTakeoverRetainsUntilOff(t *te
 	// 2. Active /takeover window DOES reuse :exec warm session across turns, then evicts on /takeover off.
 	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-on", "/takeover 5", "")
 	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-1", "接管第一轮", "")
-	sTakeover := adp.latestSession("g1:admin1:claude:exec")
+	sTakeover := adp.latestSession(timedSessionKey(t, b, "admin1"))
 	if sTakeover == nil || sTakeover.closed.Load() {
 		t.Fatal("expected :exec warm session to stay alive during active /takeover")
+	}
+	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-exec", "/exec 独立检查", "")
+	independent := adp.latestSession("g1:admin1:claude:exec")
+	if independent == nil || independent == sExec || !independent.closed.Load() || sTakeover.closed.Load() {
+		t.Fatal("closing an independent command changed the active window process")
 	}
 	sendMsg(b, tr, "g1", "group", "admin1", "oz-to-2", "接管第二轮", "")
 	if eng.PoolStats().Hits != 1 || sTakeover.closed.Load() {

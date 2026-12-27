@@ -662,7 +662,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 
 	// Pre-LLM zero-token command interceptor.
 	// Handle /exec separately: invalid attempts reject at zero-token layer, while
-	// valid /exec turns fall through to elevated execution with zero residual state.
+	// valid /exec turns receive a single-use authorization and a separate audit entry.
 	adminElevated := false
 	elevatedMode := ""
 	if cmd, ok := parseCommand(msg.Text); ok && cmd.name == "/exec" {

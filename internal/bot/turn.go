@@ -55,11 +55,10 @@ func (b *Bot) executeTurn(
 	sessionAgent := effAgent
 	if adminElevated {
 		sessionAgent = effAgent + ":exec"
-		audit.Agent = sessionAgent
-	}
-	recoveryKey := sessionAgent
-	if adminElevated {
-		recoveryKey += ":" + authorizationID
+		audit.Agent = sessionAgent // Aggregate elevated usage without a per-window identifier.
+		if elevatedMode == "takeover" {
+			sessionAgent = windowAgent(effAgent, authorizationID)
+		}
 	}
 	caps := b.engine.Capabilities(effAgent)
 	profile := agent.ResolveProfile(cfg.Agents, effAgent, g.Model, g.Effort)
@@ -221,7 +220,7 @@ func (b *Bot) executeTurn(
 	recoverCmd := strings.TrimSpace(msg.Text)
 	resumeOnly := false
 	if elevatedMode != "exec" && !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && (recoverCmd == "/last" || recoverCmd == "/continue" || recoverCmd == "继续") {
-		cached, err := b.store.Recovery(msg.ChatID, msg.UserID, recoveryKey)
+		cached, err := b.store.Recovery(msg.ChatID, msg.UserID, sessionAgent)
 		if err != nil {
 			finish("error", "读取历史答案失败。")
 			return
@@ -231,7 +230,7 @@ func (b *Bot) executeTurn(
 			if err == nil {
 				room.mu.Lock()
 				if _, ok := valid(); ok {
-					_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
+					_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
 				}
 				room.mu.Unlock()
 			}
@@ -468,6 +467,10 @@ func (b *Bot) executeTurn(
 	// or dropping ThreadID. Only path, security policy, role/access, or skill
 	// delegation changes invalidate boundary.
 	sessionKey := store.SessionKey(msg.ChatID, msg.UserID, sessionAgent)
+	if elevatedMode == "exec" {
+		// Release before the FIFO admits the next command, never after it starts.
+		defer b.engine.EvictSession(sessionKey)
+	}
 	if forceFresh {
 		b.engine.EvictUser(msg.ChatID, msg.UserID)
 		if _, err := b.store.DeleteUserSessions(msg.ChatID, msg.UserID); err != nil {
@@ -679,8 +682,8 @@ func (b *Bot) executeTurn(
 	stream.UpdateStage(b.formatWorkingStage(g, effAgent, adminElevated))
 	// A new question supersedes a prior automatic recovery suggestion; /last
 	// remains available until that earlier answer expires.
-	if !resumeOnly {
-		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
+	if !resumeOnly && elevatedMode != "exec" {
+		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
 	}
 
 	// Step C: Execute via unified Agent Engine (handles warm pool, fallback, and stale-session retry).
@@ -711,6 +714,7 @@ func (b *Bot) executeTurn(
 			audit.Model = b.replyText(res.Model, false)
 		}
 		next = sessionAfterTurn(sess, res, audit, curHash)
+		next.Agent = sessionAgent
 	}
 	notice := b.contactNotice(cfg)
 	if res != nil && res.Grant.Valid() && cfg.Access.WeComCLI != "" && sameAccess() && turnCtx.Err() == nil {
@@ -806,7 +810,7 @@ func (b *Bot) executeTurn(
 	cleanAnswer = replyText(cleanAnswer)
 	recoverable := false
 	if elevatedMode != "exec" {
-		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, recoveryKey, store.Recovery{Answer: cleanAnswer, Pending: true, Scope: answerScope}); err != nil {
+		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, sessionAgent, store.Recovery{Answer: cleanAnswer, Pending: true, Scope: answerScope}); err != nil {
 			log.Warn("cannot cache answer for recovery")
 		} else {
 			recoverable = true
@@ -875,7 +879,7 @@ func (b *Bot) executeTurn(
 			return
 		}
 		if recoverable {
-			_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
+			_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
 		}
 		if !adminElevated {
 			_ = b.store.SaveRecentReply(&store.RecentReply{

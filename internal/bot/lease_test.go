@@ -189,3 +189,22 @@ func TestReloadTerminatesOnlyWhenScopedPolicyChanges(t *testing.T) {
 		t.Fatal("removed MCP still available to running turn")
 	}
 }
+
+func TestOneShotDuringTakeoverPreservesWindowConversation(t *testing.T) {
+	b, a, tr := newScenarioHarness(t, func(_ context.Context, r agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+		return &agent.TurnResult{ThreadID: "thread-" + r.PromptInput.Question, Answer: r.PromptInput.Question}, nil
+	}, func(c *config.Config) { c.AdminGroupTakeover = true })
+	for i, q := range []string{"/init", "/takeover 1", "window-task", "/exec independent-task", "/last", "window-next"} {
+		sendMsg(b, tr, "room", "group", "admin1", string(rune('a'+i)), q, "")
+		if q == "/last" && (!strings.Contains(tr.latest(), "window-task") || strings.Contains(tr.latest(), "independent-task")) {
+			t.Fatal("one-shot replaced the active window answer")
+		}
+	}
+	calls := a.snapshotCalls()
+	if len(calls) != 3 || calls[0].ThreadID != "" || calls[1].ThreadID != "" || calls[2].ThreadID != "thread-window-task" {
+		t.Fatal("one-shot overwrote or inherited the ongoing takeover thread")
+	}
+	if calls[0].SessionKey == calls[1].SessionKey || calls[0].SessionKey != calls[2].SessionKey {
+		t.Fatal("single command and timed window share a process key")
+	}
+}

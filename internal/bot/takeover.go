@@ -61,46 +61,50 @@ func (b *Bot) beginElevatedTurn(parent context.Context, key takeoverKey, window 
 		b.takeovers.mu.Lock()
 		delete(b.takeovers.runs, run)
 		b.takeovers.mu.Unlock()
-		if window == nil {
-			b.evictExecSessions(key)
-		}
 	}
 }
 
-func (b *Bot) evictExecSessions(key takeoverKey) {
+// A timed conversation survives an independent /exec. Expiring an old
+// window must not close a new window's process, even on the same adapter.
+func windowAgent(name, id string) string {
+	return name + "@" + id + ":exec"
+}
+
+func (b *Bot) evictWindow(key takeoverKey, id string) {
 	if b.engine == nil {
 		return
 	}
 	for _, name := range b.engine.Names() {
-		b.engine.EvictSession(store.SessionKey(key.chatID, key.userID, name+":exec"))
+		b.engine.EvictSession(store.SessionKey(key.chatID, key.userID, windowAgent(name, id)))
 	}
 }
 
 // Never cancel unrelated work in the same FIFO. CLI execution, including an
 // unpooled process, and queued work are both children of the registered context.
 func (b *Bot) clearElevations(match func(takeoverKey) bool, evict bool) bool {
-	keys := map[takeoverKey]bool{}
+	windows := map[takeoverKey]string{}
+	cancelled := false
 	b.takeovers.mu.Lock()
 	for key, entry := range b.takeovers.active {
 		if match(key) {
 			entry.timer.Stop()
 			delete(b.takeovers.active, key)
-			keys[key] = true
+			windows[key] = entry.id
 		}
 	}
 	for run := range b.takeovers.runs {
 		if match(run.key) {
 			run.cancel()
-			keys[run.key] = true
+			cancelled = true
 		}
 	}
 	b.takeovers.mu.Unlock()
 	if evict {
-		for key := range keys {
-			b.evictExecSessions(key)
+		for key, id := range windows {
+			b.evictWindow(key, id)
 		}
 	}
-	return len(keys) > 0
+	return cancelled || len(windows) > 0
 }
 
 func (b *Bot) evictExecUserAllChats(userID string) {
@@ -134,7 +138,7 @@ func (b *Bot) expireTakeover(key takeoverKey, entry *takeoverEntry) {
 	}
 	b.endWindowLocked(key, entry)
 	b.takeovers.mu.Unlock()
-	b.evictExecSessions(key)
+	b.evictWindow(key, entry.id)
 	slog.Info("admin group takeover expired", "chat", key.chatID, "user", key.userID)
 }
 
@@ -153,7 +157,7 @@ func (b *Bot) activateTakeover(chatID, userID string, duration time.Duration) ti
 	b.takeovers.active[key] = entry
 	b.takeovers.mu.Unlock()
 	if old != nil {
-		b.evictExecSessions(key)
+		b.evictWindow(key, old.id)
 	}
 	return entry.expiresAt
 }
@@ -197,7 +201,7 @@ func (b *Bot) validateExecCommand(msg *wecom.IncomingMessage, arg string, isAdmi
 	}
 	instruction := strings.TrimSpace(arg)
 	if instruction == "" {
-		return "", "用法：`/exec <指令>`（别名 `/执行`，仅对本条消息授予管理员原生最高权限，执行完零残留）。", false
+		return "", "用法：`/exec <指令>`（别名 `/执行`，仅本次使用管理员权限，保留审计记录，结果全群可见）。", false
 	}
 	return instruction, "", true
 }
@@ -234,9 +238,9 @@ func (b *Bot) handleTakeoverCommand(msg *wecom.IncomingMessage, arg string, isAd
 		existed := b.deactivateTakeover(msg.ChatID, msg.UserID)
 		if existed {
 			slog.Warn("admin group takeover ended manually", "chat", msg.ChatID, "user", msg.UserID)
-			return "✅ 已退出本群管理员接管模式，并已回收独立 `:exec` 热会话。"
+			return "✅ 已退出本群管理员接管模式。已执行的操作不会自动撤销。"
 		}
-		return "ℹ️ 当前群未处于管理员接管模式（已确认无残留 `:exec` 热会话）。"
+		return "ℹ️ 你在本群没有开启管理员接管。"
 	}
 
 	if !cfg.AdminGroupTakeover {
@@ -263,9 +267,9 @@ func (b *Bot) handleTakeoverCommand(msg *wecom.IncomingMessage, arg string, isAd
 	)
 	return fmt.Sprintf(
 		"🛡️ [管理员接管模式] **已开启**（%d 分钟，到期：%s）\n"+
-			"- 仅对你本人在本群的**文字直发**消息生效，语音/引用自动拒绝，同群其他成员零影响\n"+
-			"- 使用独立 `:exec` 会话与源仓库目录，不污染群共享 worktree，不写入群公开问答记录\n"+
-			"- 进程重启自动失效；随时发送 `/takeover off` 立即退出并回收热会话",
+			"- 仅对你本人在本群的**文字直发**消息生效，语音、引用和附件会被拒绝\n"+
+			"- 使用独立会话和源目录，工具可能有写权限。保留审计记录，结果全群可见\n"+
+			"- 发送 `/takeover off` 可提前退出。重启后接管自动失效",
 		mins, expiresAt.Format("15:04:05"),
 	)
 }
