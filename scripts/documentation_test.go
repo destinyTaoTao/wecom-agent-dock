@@ -44,7 +44,13 @@ func TestPublishedDocumentation(t *testing.T) {
 				}
 				found := false
 				for line := range strings.SplitSeq(string(content), "\n") {
-					if strings.HasPrefix(line, "#") && strings.TrimSpace(strings.TrimLeft(line, "#")) == anchor {
+					if !strings.HasPrefix(line, "#") {
+						continue
+					}
+					// The linked headings use letters and spaces. GitHub lowercases
+					// Latin letters and uses a hyphen for each space in the fragment.
+					title := strings.TrimSpace(strings.TrimLeft(line, "#"))
+					if strings.ReplaceAll(strings.ToLower(title), " ", "-") == anchor {
 						found = true
 						break
 					}
@@ -90,6 +96,21 @@ func TestPublishedDocumentation(t *testing.T) {
 				t.Error("diagram missing accessible title or description")
 			}
 		})
+	}
+}
+
+func TestReadmeNativeExample(t *testing.T) {
+	data, err := os.ReadFile("../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	example := regexp.MustCompile("```yaml\\r?\\n(group_mode: [^\\r\\n]+)\\r?\\n```").FindSubmatch(data)
+	if example == nil {
+		t.Fatal("missing one-line group mode example")
+	}
+	cfg, err := config.Parse(example[1])
+	if err != nil || cfg.NativeGroupMode() != config.Native || cfg.DMPolicy != config.DefaultDMPolicy || cfg.AdminGroupTakeover {
+		t.Fatal("the native example should inherit CLI permissions and keep private chat defaults")
 	}
 }
 

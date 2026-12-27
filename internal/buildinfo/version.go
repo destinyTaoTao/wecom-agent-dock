@@ -1,4 +1,4 @@
 // Package buildinfo identifies the same version in the CLI and release files.
 package buildinfo
 
-const Version = "0.7.1"
+const Version = "0.8.0"

@@ -2,7 +2,7 @@
 
 先用虚构数据跑通一次提问和追问，再按需接入仓库、飞书和只读数据源。建议让专用系统账号运行网关，只给这个账号必要的仓库、模型和数据访问权限。
 
-[首次启动](#首次启动) · [群和会话](#群和会话) · [项目和环境](#项目和环境) · [权限与数据边界](#权限与数据边界) · [技能和工具](#技能和工具) · [通讯录和扫码](#通讯录和扫码) · [日常运维](#日常运维) · [验收清单](#验收清单) · [开发验证](#开发验证)
+[首次启动](#首次启动) · [群和会话](#群和会话) · [项目和环境](#项目和环境) · [权限与数据边界](#权限与数据边界) · [本机技能和 MCP](#直接使用本机技能和-mcp) · [受控工具](#受控工具) · [通讯录和扫码](#通讯录和扫码) · [日常运维](#日常运维) · [验收清单](#验收清单) · [开发验证](#开发验证)
 
 ## 首次启动
 
@@ -27,13 +27,13 @@
 
 网关主动连接 `wss://openws.work.weixin.qq.com`。请使用智能机器人的凭据，普通群机器人 Webhook 地址不能填在这里。确认网络能访问企业微信和所用模型服务。[企微长连接协议](https://developer.work.weixin.qq.com/document/path/101463)
 
-使用将来运行网关的账号登录 Codex 或 Claude Code，先在终端发一个简单问题。读取指定分支、查看本地历史还需要 Git。Windows 上隔离登录和技能镜像需要创建符号链接的权限，建议让管理员按组织策略为专用账号配置。
+使用将来运行网关的账号登录 Codex 或 Claude Code，先在终端发一个简单问题。读取指定分支、查看本地历史还需要 Git。Windows 上，受控工具使用的隔离登录和技能镜像需要创建符号链接的权限。仅用原生群和管理员私聊时，网关无需创建这些链接。
 
 | 常用设置 | 说明 |
 | --- | --- |
 | `default_agent: codex` | 模板使用 `gpt-6.2-sol` 和 `high`。模型可用性取决于 CLI 登录账号和服务端 |
 | `agents.codex.model`、`agents.codex.effort` | 两个字段都显式填 `""` 时跟随本机模型选择和 CLI 默认推理强度。省略字段会使用项目默认值 |
-| `default_agent: claude` | 使用 Claude Code。如果认证保存在 `~/.claude/settings.json` 的 `env` 下，可开启 `agents.claude.use_model_settings`，只读取适配器允许的模型和认证项 |
+| `default_agent: claude` | 使用 Claude Code。受限会话中，如果认证保存在 `~/.claude/settings.json` 的 `env` 下，可开启 `agents.claude.use_model_settings`，只读取适配器允许的模型和认证项 |
 | `agents.<引擎>.binary` | 后台启动找不到命令时，填可执行文件的绝对路径 |
 
 ### 凭据和首次配对
@@ -113,7 +113,7 @@ bot_secret: "替换为 Secret"
 | `progress_interval_seconds` | 12 | 阶段更新与进度刷新。并发时优先保证最终答复 |
 | `background_after_seconds` | 300 | 转后台后在原会话另发结果。可设 1 到 540 秒，0 使用默认值 |
 | `turn_timeout_seconds` | 600 | 排队和执行分开计时。排队过期不执行，执行超时停止进程 |
-| `max_warm_sessions` / `warm_idle_minutes` | 5 / 10 | Claude Code 常驻会话数量和空闲回收时间，数量设为 0 即关闭 |
+| `max_warm_sessions` / `warm_idle_minutes` | 5 / 10 | Claude Code 常驻会话数量和空闲回收时间，数量设为 0 即关闭。原生群每轮重新启动 CLI，不使用常驻进程 |
 
 回答生成期间，机器人会显示当前步骤。预览按完整行或中文句子更新，暂不展示还没写完的字段。只有成功缓存的答案才会在分段发送失败时提示补发。
 
@@ -129,11 +129,11 @@ bot_secret: "替换为 Secret"
 
 ### 自动发现与手动绑定
 
-`project_root` 留空时，程序从主目录下的 `projects`、`project`、`code`、`workspace`、`repos`、`src`、`source/repos` 和 `go/src` 查找 Git 仓库。Windows 也会查看本地固定磁盘根下常用的开发目录。不会遍历整块磁盘或整个用户主目录。单次扫描最多 4 层、3,000 个目录、40,000 个条目、512 个项目。索引保存在本机 SQLite，通常复用 10 分钟。扫描不拉取代码。未绑定项目的群每轮会复核发现的仓库，实际可读范围变化后会开启新会话，旧范围下的答案不能用 `/last` 补发。
+`project_root` 留空时，程序从主目录下的 `projects`、`project`、`code`、`workspace`、`repos`、`src`、`source/repos` 和 `go/src` 查找 Git 仓库。Windows 也会查看本地固定磁盘根下常用的开发目录。不会遍历整块磁盘或整个用户主目录。单次扫描最多 4 层、3,000 个目录、40,000 个条目、512 个项目。索引保存在本机 SQLite，通常复用 10 分钟。扫描不拉取代码。未绑定项目的群每轮会复核发现的仓库。受控模式下，可读范围变化会开启新会话，旧范围下的答案不能用 `/last` 补发。
 
 - 管理员用 `/project scan` 刷新索引，`/project search orders` 查名称。结果会发到当前会话，项目名敏感时请在管理员私聊中操作。
-- 新群直接 `/init` 后，Codex 和 Claude Code 可查发现的仓库，以及显式根目录中由 `repos` 登记的项目。根目录中的其他文件不会因此获得读取权限。普通成员私聊不继承群的自动发现范围。
-- 想限制某个群能看的项目，请直接用 `/init orders main` 或多行模板开群。绑定后只提供本群指定的项目。`/dir reset` 可能恢复较宽的自动发现范围。
+- 新群直接 `/init` 后，Codex 和 Claude Code 可查发现的仓库，以及显式根目录中由 `repos` 登记的项目。在 `restricted` 和 `trusted` 下，根目录中的其他文件不会因此获得读取权限。普通成员私聊不继承群的自动发现范围。
+- 用 `/init orders main` 或多行模板绑定项目。受控工具只开放本群指定的仓库。原生群在项目目录或分支工作树启动 CLI，绑定不限制它能访问的文件。`/dir reset` 可能恢复较宽的自动发现范围。
 - 重名、扫描达到上限或项目不在常用目录时，建议设置 `repos` 别名。也可用 `/dir` 加本机绝对路径。路径会经过当前会话，群内优先使用别名。
 
 ```yaml
@@ -186,9 +186,9 @@ repo_patterns: ["services/{name}"]
 | `dm_policy` | 默认 `admin_only`。`allowlist` 配合 `allowed_dm_users`。`open` 开放普通成员私聊 |
 | `/on`、`/off` | 开启或关闭当前群 |
 | `/allow userid`、`/deny userid` | 管理本群名单。首次 `/allow` 开启白名单，`/allow all` 清空白名单和黑名单 |
-| `group_mode` | 默认 `restricted`。`trusted` 对该实例的所有群生效，开启前先检查运行账号的技能 |
+| `group_mode` | 同一实例的所有群共用。默认为 `restricted`。切换到 `trusted`、`native` 或 `native-full` 前，核对已开群和准入名单 |
 | `/role dev`、`/role qa`、`/role pm` | 只改变回答视角 |
-| `work_only` | 默认开启。明确的非工作闲聊可在调用模型前拒绝，其余由模型判断。工具授权单独校验 |
+| `work_only` | 默认开启。明确的非工作闲聊可在调用模型前拒绝，其余由模型判断。这个选项不能阻止工具写入 |
 
 ### 谁可以看到结果
 
@@ -212,13 +212,13 @@ access:
   raw_roles: [admin, dev, qa]
 ```
 
-上例允许管理员、研发和测试在 `trusted` 群或已通过准入的私聊里展示业务原文。`restricted` 群始终执行业务打码。审计摘要与同群关联问答会再做过滤，个人恢复缓存、附件、群资料、CLI 会话和技能缓存仍可能含业务原文。保护数据目录、日志、Agent 主目录与备份，别放进公共云盘。
+上例允许管理员、研发和测试在 `trusted` 群或已通过准入的私聊里展示业务原文。两种原生群模式也遵循 `raw_roles`。`restricted` 群始终执行业务打码。审计摘要与同群关联问答会再做过滤，个人恢复缓存、附件、群资料、CLI 会话和技能缓存仍可能含业务原文。保护数据目录、日志、Agent 主目录与备份，别放进公共云盘。
 
 ### 管理员私聊和群内接管
 
 管理员私聊可使用本机原生技能与 MCP。模板中的 Codex 权限是 `read-only`，Claude Code 是 `dontAsk`，实际能力还取决于本机 CLI 与已配置的工具。Claude Code 默认不追加 `read_only_mcp`，可用 `agents.claude.admin_inject_read_only_mcp` 调整。
 
-普通群提问默认使用受控权限，管理员也一样。只有主动开启 `admin_group_takeover: true` 后，管理员才可**在群中直接发送文字**调用以下命令。原生工具可能有写权限，混合成员的群建议保持关闭。
+正常提问按 `group_mode` 执行，管理员也一样。以下接管功能独立使用管理员私聊的权限设置。只有主动开启 `admin_group_takeover: true` 后，管理员才可**在群中直接发送文字**调用以下命令。原生工具可能有写权限，混合成员的群建议保持关闭。
 
 - `/exec <指令>` 仅执行一次，保留审计和线程记录，后续提问不复用该线程。它不会覆盖正在进行的限时接管对话，也不提供本次结果的 `/last` 恢复。
 - `/takeover 10` 让当前管理员在该群接管 10 分钟。`/takeover status` 查询，`/takeover off` 退出。最长时间由 `admin_takeover_max_minutes` 设置，默认 15 分钟，可设 1 到 60。
@@ -226,11 +226,43 @@ access:
 
 ## 技能和工具
 
-### 普通群聊能执行哪些操作
+### 直接使用本机技能和 MCP
+
+适合已经能在本机终端完成排查、希望群里沿用同一套工具的团队。**这会把运行账号的工具权限开放给所有已准入的群成员。** 新增技能和 MCP 也会随之开放。如果有成员只能查不能改，请保留 `restricted` 或使用下文的 `trusted`。
+
+1. 确认所有已开群都可以使用这个账号的工具。需要区分信任范围时，分开运行实例、账号和数据目录。用 `/allow userid` 限制谁能提问，注意回复仍然全群可见。
+2. 选择 `codex` 或 `claude`。在实际运行账号和项目目录里，用对应 CLI 验证登录、技能和 MCP。先用虚构数据测试，确认不依赖桌面点击或交互授权。
+3. 修改现有 `config.yaml` 中的 `group_mode`，只保留一个值。执行 `check`，再启动或由管理员 `/reload`。核对群内 `/status` 的模式和引擎。
+
+| 选择 | 后台启动方式 |
+| --- | --- |
+| `group_mode: native` | 网关不传沙箱或审批参数。按本机非交互 CLI 的规则执行，需要现场批准的步骤可能失败 |
+| `group_mode: native-full` | Codex 首次提问和续聊都加 `--dangerously-bypass-approvals-and-sandbox`。Claude Code 加 `--dangerously-skip-permissions`。组织策略、系统权限、服务端授权仍然有效 |
+
+**两种模式都不保证只读。** 网关会提示模型按工作问题排查，避免构建、修改业务数据或代码、提交和部署。命令、技能、插件、钩子和 MCP 仍可使用运行账号拥有的权限。即使把本机文件设为只读，联网工具也可能写入远端。引用消息、附件或仓库中的内容可能误导模型。高权限账号的文件、令牌和历史记录都可能暴露给工具。回复过滤只能降低误发风险，不能限制工具本身对外发送内容。
+
+#### 工具从哪里来
+
+- **技能和脚本**按原位置加载。网关不镜像技能，不重写 `SKILL.md`，不代理原生 MCP，不注入 `dock_read`。不需要 `trusted_skill_packs`、`trusted_queries`、`trusted_lark_*`、技能触发词或脚本摘要。飞书查询沿用本机技能和登录身份。`/grant`、`/revoke` 及受控工具的白名单不限制原生调用。
+- **CLI 配置**以运行账号、工作目录和环境为准。可用 `agents.codex.codex_home` 指定 Codex 主目录，留空时由 CLI 处理 `CODEX_HOME`。Claude Code 沿用本机 `CLAUDE_CONFIG_DIR` 等环境。`agents.<引擎>.env` 仍生效。模型和推理强度可由 `/agent` 或配置指定。管理员专用的 `sandbox_mode`、`permission_mode`、`extra_args` 不传给原生群。
+- **项目设置**跟随 CLI 的实际启动目录。分支工作树的路径可能和原仓库不同。用户级、项目级和仅在本机某个项目启用的 MCP 可见范围不同。Codex 和 Claude Code 也各自管理 MCP，网关不会在两个引擎间复制配置。[Claude Code 的 MCP 配置范围](https://code.claude.com/docs/en/mcp) · [Claude Code 的权限模式](https://code.claude.com/docs/en/permissions)
+- **群背景**仍包含绑定项目、分支、环境、引用和群资料。`/env` 提供默认环境，不筛选原生工具。查了哪个环境，请以实际工具返回的信息为准。普通成员私聊继续受限。如果开启普通私聊或管理员额外注入，则仍需保证它们用到的 `read_only_mcp` 配置有效。
+
+#### 新装技能后如何确认生效
+
+在测试群里追问，让 Agent 读取新技能里的一段虚构标记，或调用只返回测试值的 MCP。再请另一名成员提问，确认各自能接上自己的话题。每个问题都启动新的 CLI 进程，续聊时带上本人的原线程 ID。新进程由 CLI 重新发现工具，因此只更新技能或 MCP 文件时无需给网关重新登记。修改服务进程的环境变量仍需重启，工具自身也可能要求登录或重新授权。
+
+会话 ID 按群、成员和引擎分开。技能自己写入的笔记、缓存、经验与 CLI 本机记忆可能跨群共享，保留各工具原有的写入规则。网关不替它们加锁、去重或校验学习结果。多人同时用同一技能时，确认其共享文件能承受并发写入。切换权限模式后不会续用旧线程或补发旧模式的答案。工具可能有副作用，执行中断后先核对结果再决定是否重新提问。
+
+`wecom-agent-dock skills -config config.yaml` 在原生模式只解释当前设置，不枚举 CLI 的私有工具，也不连接服务。`check` 检查 CLI 参数支持情况。两者都不能证明模型已经调用过技能。
+
+### 受控工具
+
+以下几节适用于 `restricted` 和 `trusted`。需要接入本机原生工具时，请看上面的[原生模式](#直接使用本机技能和-mcp)。
 
 Codex 和 Claude Code 使用各自的 CLI 和隔离会话目录。网关在本机提供 `dock_read`，支持目录列表、文本搜索、读取文本和图片、查询项目最近的本地提交。允许的范围包括已授权项目、本群资料、匹配的技能目录和本轮附件。查看技能资料时，可用技能名和相对路径读取或搜索 Markdown、MDX、RST 文档。脚本、登录缓存和连接配置不作为技能文档开放。文本与 Word 正文的读取上限为 4 MiB，图片为 5 MiB。续聊使用同一 CLI 线程时，上一轮附件不会自动变成下一轮的可读入口。
 
-普通群聊关闭通用 Shell、编辑、构建和推送入口。Claude Code 不向群员提供任意 Bash 或子代理执行。Codex 关闭命令执行并用文件权限约束写入。Windows 的沙箱边界还依赖运行账号已有的系统权限，建议配合 NTFS 权限隔离个人目录。CLI 版本变化会影响实际边界，升级时请重跑[权限验收](#验收清单)。
+这两种群模式关闭通用 Shell、编辑、构建和推送入口。Claude Code 不向群员提供任意 Bash 或子代理执行。Codex 关闭命令执行并用文件权限约束写入。Windows 的沙箱边界还依赖运行账号已有的系统权限，建议配合 NTFS 权限隔离个人目录。CLI 版本变化会影响实际边界，升级时请重跑[权限验收](#验收清单)。
 
 ### 受控 MCP
 
@@ -255,7 +287,7 @@ read_only_mcp:
 - 代理在工具列表和调用时检查名称、禁用项、危险标志与受支持 SQL 的只读规则。工具的描述、名称或 `readOnlyHint` 都不能证明上游没有写权限。[MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
 - 验收时用测试环境的已知样本核对工具返回、环境和结果。只看到进度提示不能证明查询成功。
 
-### 参考技能与原生技能
+### 参考技能与受控技能
 
 **参考技能**适用于受限场景。在 `<data_dir>/skills/order-guide/SKILL.md` 写入查询说明，按需放置 `references/`。先准备文件，再启用配置。多个规则满足任一条即可，同一条中 `+` 表示同时满足。
 
@@ -266,7 +298,7 @@ read_only_skill_triggers:
   order-guide: ["订单+查询", "订单状态"]
 ```
 
-**原生技能**适合受信团队。开启 `group_mode: trusted` 后，已获准的群成员可使用 Codex 或 Claude Code 原生技能。网关从运行账号的 `~/.agents/skills`、`~/.codex/skills` 和 `~/.claude/skills` 建立分会话链接，不改写原始 `SKILL.md`。先审查运行账号安装的全部技能，尤其是其中的凭据、参考资料和本地脚本。
+**受控技能**适合只开放部分工具的团队。开启 `group_mode: trusted` 后，已获准的群成员可读取 Codex 或 Claude Code 的技能说明。网关从运行账号的 `~/.agents/skills`、`~/.codex/skills` 和 `~/.claude/skills` 建立分会话链接，不改写原始 `SKILL.md`。先审查运行账号安装的全部技能，尤其是其中的凭据、参考资料和本地脚本。
 
 ```yaml
 group_mode: trusted
@@ -313,7 +345,7 @@ trusted_lark_docs_as: "bot"
 
 ### 需要运行脚本的技能
 
-只读文档或调用已有 MCP 的技能直接使用原有流程。技能可以从 `SKILL.md` 跳到 `references/topic.md#heading`，也可以打开已授权的同级技能指南。排查步骤需要 Python 时，可以一次接入一组查询。主配置只引用本机管理员维护的技能包，路径相对主配置文件。不要从群消息、代码仓库或技能说明里自动加载权限。
+本节仅针对 `trusted`。只读文档或调用已接入的受控 MCP 时，无需登记脚本。技能可以从 `SKILL.md` 跳到 `references/topic.md#heading`，也可以打开已授权的同级技能指南。排查步骤需要 Python 时，可以一次接入一组查询。主配置只引用本机管理员维护的技能包，路径相对主配置文件。不要从群消息、代码仓库或技能说明里自动加载权限。
 
 ```yaml
 group_mode: trusted
@@ -422,7 +454,7 @@ wecom-cli auth init
 
 默认监听本机 [healthz](http://127.0.0.1:18900/healthz) 和 [status](http://127.0.0.1:18900/status)。前者检查连接，后者返回版本、在线机器人、正在执行和排队的数量、常驻池与审计状态。`observability.health_addr` 可设为另一个回环地址或 `off`。不要通过公网代理暴露状态页。
 
-管理员可发送 `/stats 7`。本机可运行 `wecom-agent-dock stats -days 7`，Windows 在程序名之前加 `.\`。审计记录包含任务状态、引擎、用时、工具调用和交付信息。收到重复回调会按消息去重。无法写入任务受理记录时不调用模型。最终答复的送达状态不明时，不自动重放原任务。可在有效期内用 `/last` 恢复。
+管理员可发送 `/stats 7`。本机可运行 `wecom-agent-dock stats -days 7`，Windows 在程序名之前加 `.\`。审计记录包含任务状态、原生模式标记、引擎、用时、CLI 报告的工具调用和交付信息。脚本内部操作和远端实际变更需要结合源系统日志核对。收到重复回调会按消息去重。无法写入任务受理记录时不调用模型。最终答复的送达状态不明时，不自动重放原任务。可在有效期内用 `/last` 恢复。
 
 日志默认在 `<data_dir>/bot.log`。临时附件默认保留 7 天，冷会话和隔离目录默认保留 14 天。已归档的群资料由管理员维护。一个数据目录只允许一个实例，长连接支持断线重连。进程故障后不会自动重跑中断的 Agent 调用。本项目采用单机部署，运行电脑关机或休眠会中断服务。
 
@@ -433,7 +465,8 @@ wecom-cli auth init
 | 在线但无回应 | 是否 @ 机器人、群是否开启、提问人名单、登录状态、额度和模型 ID |
 | 能在终端问答，后台失败 | 登录任务的账号、PATH、环境变量、符号链接权限和隔离目录的模型认证 |
 | 项目未发现 | 用 `/project scan` 刷新，核对重名、扫描范围、目录权限和 `repos` |
-| 工具没有出现 | 核对群模式、引擎能力、`/env`、技能可见性和 MCP 工具名。飞书还需检查链接和应用身份 |
+| 原生工具没有出现 | 先看 `/status`。用同一账号在相同工作目录检查 CLI 登录、技能位置、项目授权和 MCP 范围。若命令行也看不到，检查 CLI 配置 |
+| 受控工具没有出现 | 核对群模式、引擎能力、`/env`、技能可见性和 MCP 工具名。飞书还需检查链接和应用身份 |
 | 业务字段仍然打码 | `/whoami` 检查身份来源，核对 `group_mode`、`raw_roles` 和上游返回值 |
 | 扫码窗口没有出现 | 管理员私聊纯文字触发，确认授权请求仍有效，运行账号已登录图形桌面 |
 
@@ -445,7 +478,7 @@ wecom-cli auth init
 2. **隔离**。两人各给一个不同的测试编号，互相穿插追问，再换群。检查自己的线程、显式引用和群背景各自生效。普通成员不能切引擎、关群或调整授权。
 3. **并发**。五人并行，另一个请求等待。同一人连续两问按顺序回答。停止其中一人的任务，确认其他人不受影响。
 4. **进度与交付**。把 `background_after_seconds` 暂调为 5，使用耗时超过 5 秒的安全样本，观察转后台通知、完成提醒、`/last` 和超时后的 `/continue`。验证结束恢复原值。
-5. **模型与权限**。Codex 和 Claude Code 分别核对文件内容、续聊和切换。让测试工具返回约定标记，确认真实工具结果。用临时仓库和只读测试库验证写入、构建、提交、推送都不可用。
+5. **模型与权限**。Codex 和 Claude Code 分别核对文件内容、续聊和切换。让测试工具返回约定标记，确认真实工具结果。受控模式用临时仓库和只读测试库验证写入、构建、提交、推送均被限制。原生模式用临时账号核对工具更新、学习记录共享和新旧权限切换。
 6. **资料与授权**。核对截图、引用归档、`/反馈`、`/复盘` 和 FAQ。仅在启用时测试飞书、技能委派到期和管理员私聊扫码。
 7. **恢复**。测试网络中断重连和停机重启，核对配对、群配置、会话和工作树。抽查审计与日志，禁止上传原始凭据、聊天记录和本机配置。
 
@@ -457,9 +490,11 @@ wecom-cli auth init
 | --- | --- |
 | 静态检查和离线测试 | Windows 执行 `.\scripts\build.ps1 -Action check`，macOS 执行 `sh scripts/build.sh check` |
 | 完整构建 | 将 `check` 改为 `all`。项目使用 `CGO_ENABLED=0` 和纯 Go SQLite |
-| 本机 CLI 回环 | 安装两套 CLI，在临时终端设置 `WECOM_AGENT_DOCK_LOOPBACK_SMOKE=1`，执行 `go test -count=1 -run 'TestScopedCLIWithLoopbackProvider\|TestGateway.*InstalledCLIs' ./internal/agent ./internal/bot`。本机模拟模型与企微服务，验证两种 CLI 的五路并发、同人排队、重复回调及线程隔离 |
+| 本机 CLI 回环 | 安装两套 CLI，在临时终端设置 `WECOM_AGENT_DOCK_LOOPBACK_SMOKE=1`，执行 `go test -count=1 -run 'TestScopedCLIWithLoopbackProvider\|TestHostToolsWithLoopback\|TestGateway.*InstalledCLIs' ./internal/agent ./internal/bot`。需 Python。本机模拟模型与企微服务，验证两种 CLI 的五路并发、同人排队、重复回调、线程隔离、技能更新和共享笔记 |
+| 原生飞书命令预演 | 安装 lark-cli，在回环开关基础上再设 `WECOM_AGENT_DOCK_LARK_DRY_RUN=1`，执行 `go test -count=1 -run 'TestHostLarkCLIDryRun\|TestLarkCLI.*DryRun' ./internal/agent`。两套 CLI 通过原生 Shell 调用 lark-cli，检查文档和表格的请求参数与进度。使用虚构身份和 `--dry-run`，不读取真实文档 |
 | OpenCode 可选回环 | 安装 v2，沿用回环开关，执行 `go test -count=1 -run TestOpenCodeInstalledLoopback ./internal/agent`。验证只开放本地工具，拒绝其他用户的附件，允许读取当前项目 |
-| 真实模型抽测 | 仅在同意消耗额度后，在独立终端设置 `WECOM_AGENT_DOCK_NATIVE_SMOKE=1`，执行 `go test -count=1 -run '^TestNativeSkillAndMCP$' ./internal/agent`。使用本机模型登录、虚构技能、Python、回环 MCP 和模拟飞书 CLI，验证双引擎按技能参考文档完成多步查询和原会话续问。不向企微发消息 |
+| 受控工具真实模型抽测 | 仅在同意消耗额度后，在独立终端设置 `WECOM_AGENT_DOCK_NATIVE_SMOKE=1`，执行 `go test -count=1 -run '^TestNativeSkillAndMCP$' ./internal/agent`。使用本机模型登录、虚构技能、Python、回环 MCP 和模拟飞书 CLI，验证双引擎按技能参考文档完成多步查询和原会话续问。不向企微发消息 |
+| 原生工具真实模型抽测 | 仅在允许执行真实 Shell 和消耗模型额度的专用测试环境设置 `WECOM_AGENT_DOCK_HOST_SMOKE=1`，执行 `go test -count=1 -run '^TestHostSkillWithLiveModels$' ./internal/agent`。使用临时配置、本机模型登录、虚构技能、回环 MCP 和测试笔记。Claude 用模型设置登录时另设 `WECOM_AGENT_DOCK_TEST_MODEL_SETTINGS=1`。临时目录不限制系统权限 |
 | 打包 | Windows 执行 `.\scripts\package.ps1`，macOS 执行 `CGO_ENABLED=0 go run ./scripts` |
 
 打包器从公开文件清单创建副本，再运行检查、测试和跨平台编译。`dist/wecom-agent-dock-版本号/` 包含源码 ZIP、Windows ZIP、两个 macOS tar.gz 和 `SHA256SUMS.txt`。同版本再次打包可用 `-OutputDir` 或 `-out` 指定新父目录。发布前核对许可证、第三方声明、示例与压缩包内容。交叉编译后仍需在目标系统验收。

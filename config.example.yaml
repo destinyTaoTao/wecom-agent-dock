@@ -32,9 +32,13 @@ admin_takeover_max_minutes: 15
 dm_policy: "admin_only"
 allowed_dm_users: []
 
-# 群聊安全模式：
-# - "restricted"（默认）。Codex 和 Claude 只使用授权的文件读取、搜索和 read_only_mcp。
-# - "trusted"（公司内部可控群）：群内所有已授权成员可使用本机只读排查技能（日志、配置、数据与代码查询），MCP 仍走回环只读代理校验；非管理员私聊始终保持隔离。
+# group_mode 影响本实例的所有群。普通成员私聊始终使用受限工具。
+# - restricted（默认）只开放限定范围的文件、搜索和 read_only_mcp。
+# - trusted 附加获准的技能、飞书读取和经过审查的查询脚本。
+# - native 直接复用运行账号的 Codex 或 Claude Code，权限跟随本机 CLI。
+# - native-full 还请求跳过 CLI 审批和 Codex 沙箱。仅限完全可信的团队。
+# 两种原生模式都可能写入本地和远端。技能按自身流程共享经验，网关不筛选工具。
+# 原生模式不用配置 trusted_*、技能包、脚本或群 MCP。项目绑定和 /env 仅提供背景。
 group_mode: "restricted"
 
 # 可选。仅在 trusted 群为已安装的 lark-doc 开通文档读取。空值关闭。
@@ -44,11 +48,11 @@ trusted_lark_docs_as: ""
 # 默认关闭表格读取。links 仅打开本轮明示的表格链接，embedded 还读文档内嵌表格，仅限 bot。
 trusted_lark_tables: ""
 
-# 可选。每个技能包只需引用一次，路径相对本配置文件。仅使用本机管理员审过的包。
+# 仅 trusted 群可选。技能包路径相对本配置文件。仅使用本机管理员审过的包。
 # trusted_skill_packs: ["private/diagnostics.yaml"]
 trusted_skill_packs: []
 
-# 可选。没有技能包时，也可以单独登记只读脚本。
+# 仅 trusted 群可选。没有技能包时，也可以单独登记只读脚本。
 # 脚本以运行账号执行，可保留自己的缓存。网关限制入口和参数，无法保证脚本内部只读。
 # 一个占位符只能占一个参数，接受简单标识符。命令行、URL、SQL 均不能作为动态参数。
 trusted_queries: {}
@@ -87,11 +91,11 @@ privileged_skills: []
 delegable_skills: []
 # delegable_skills: ["incident-lookup-*", "ticket-read"]
 
-# 可选。额外剥离的敏感环境变量名。请勿把写库、发布或推送凭证交给机器人账号。
+# 受限会话可额外剥离的环境变量名。原生群不使用此列表。
 trusted_drop_env_vars: []
 # trusted_drop_env_vars: ["INTERNAL_ADMIN_SECRET", "CLOUD_ACCESS_KEY"]
 
-# 全局默认 AI 引擎（codex | claude | opencode），每个群可通过 `/claude` `/codex` `/opencode` 随时切换
+# 默认引擎可选 codex、claude、opencode。原生群只支持前两种。群管理员用 /agent 切换。
 default_agent: "codex"
 
 # 群默认回复角色（dev 研发视角 | pm 产品业务视角 | qa 测试视角），每群可通过 `/role` 切换
@@ -162,7 +166,7 @@ read_only_mcp: {}
 #     scopes: ["stage", "预发布"]  # 首项为环境名，其余为别名，供 /env 与提问匹配
 #     tools: ["orders-list-tables", "redis-get"]
 
-# 普通成员不能执行通用 Shell。先为技能接入只读工具，需要脚本时引用 trusted_skill_packs 或单独登记 trusted_queries。
+# restricted 和 trusted 不开放通用 Shell。trusted 群可用 trusted_skill_packs 或 trusted_queries 接入脚本。
 # 只读参考技能放在 <data_dir>/skills/<技能名>/SKILL.md。trusted 模式另外镜像本机原生技能。
 read_only_skills: {}
 # read_only_skills:
@@ -172,7 +176,8 @@ read_only_skill_triggers: {}
 # read_only_skill_triggers:
 #   order-guide: ["订单+查询", "订单状态"]
 
-# 模型与可执行程序适用于全部会话。权限、额外参数和环境覆盖仅用于管理员私聊（以及开启后的群内显式接管）。
+# 模型与可执行程序适用于全部会话。原生群也使用 env 和 codex_home。
+# sandbox_mode、permission_mode 和 extra_args 仅用于管理员私聊和群内显式接管。
 agents:
   codex:
     binary: "codex"
@@ -189,7 +194,7 @@ agents:
     admin_inject_read_only_mcp: false # 管理员私聊默认保留本机原生 MCP；设为 true 时额外注入 read_only_mcp
     # model: ""               # 留空使用本机 Claude Code 默认模型（如 opus / sonnet）
     # effort: ""              # 可选 low | medium | high | xhigh | max
-    permission_mode: "dontAsk" # 仅管理员私聊（或群内显式接管），如需放开写操作可改为 auto 或 bypassPermissions；群聊默认独立受限
+    permission_mode: "dontAsk" # 仅管理员私聊（或群内显式接管），如需放开写操作可改为 auto 或 bypassPermissions
     extra_args: []
     env: {}
 

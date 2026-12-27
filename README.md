@@ -6,7 +6,7 @@
 
 管理员给群绑定项目、分支和环境。成员共享这些背景，各自续聊。默认可同时处理 5 个问题，同一人在同一群里连续发问会按顺序执行。
 
-[快速开始](#快速开始) · [群里怎么用](#群里怎么用) · [权限边界](#权限边界) · [接入与运维指南](docs/GETTING_STARTED.md) · [完整配置](config.example.yaml)
+[快速开始](#快速开始) · [群里怎么用](#群里怎么用) · [复用本机技能和 MCP](#复用本机技能和-mcp) · [权限边界](#权限边界) · [接入与运维指南](docs/GETTING_STARTED.md) · [完整配置](config.example.yaml)
 
 ## 群里怎么用
 
@@ -14,7 +14,7 @@
 
 ![对话示意。机器人先询问请求号，收到补充后结合代码和测试环境日志给出判断。](docs/assets/conversation.svg)
 
-上例使用虚构数据，查日志需先接入只读工具。机器人能用的是企微推送给它的消息、引用内容和它保存的问答。**无法通过智能机器人长连接补拉整群历史。** 重要决定可以引用原消息，交给管理员归档。[企微消息说明](https://developer.work.weixin.qq.com/document/path/100719)
+上例使用虚构数据。查日志需要运行账号有对应的查询工具和权限。机器人能用的是企微推送给它的消息、引用内容和它保存的问答。**无法通过智能机器人长连接补拉整群历史。** 重要决定可以引用原消息，交给管理员归档。[企微消息说明](https://developer.work.weixin.qq.com/document/path/100719)
 
 | 想做什么 | 在群内 @ 机器人后发送 |
 | --- | --- |
@@ -65,7 +65,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Act
 - 默认**引擎**为 `codex`，模型 `gpt-6.2-sol`，推理强度 `high`。账号不支持该组合时，将 `agents.codex.model` 和 `effort` 都设成 `""`，或把 `default_agent` 改为 `claude`。
 - 用 `project_root` 限制**项目扫描范围**。留空时自动发现常用开发目录下的 Git 项目。群未绑定项目时可查询发现的仓库。试用时建议指向一个只含演示项目的目录。
 
-> **从旧开发版升级请使用新的 `data_dir`，重新配对和开群。**
+> 从 0.5 或更早版本升级，先备份，使用新的 `data_dir`，重新配对和开群。[升级注意事项](docs/GETTING_STARTED.md#首次启动)
 
 按表格执行 `check` 和 `run`。`check` 只检查本机。首次运行没有管理员时，**私聊**机器人发送控制台给出的 `/pair 六位码`。确认 `/whoami` 显示管理员后，把机器人加入内部测试群。
 
@@ -83,32 +83,34 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Act
 
 发 `/status` 核对项目和分支，再问“订单创建入口在哪个文件？请给出方法名和依据”。接着问“它在哪里判断重复请求？”核对两次答案与仓库是否一致。
 
+## 复用本机技能和 MCP
+
+如果同一个账号在终端里已经能查日志、读飞书文档，群里可以直接用这套工具。Codex 和 Claude Code 各自发现技能、插件和 MCP。每次提问都会启动 CLI，续聊时传入原会话 ID。新增技能、更新脚本或调整 MCP 后，CLI 会按自己的规则重新加载。**不用复制技能、维护技能包或逐个登记脚本。**
+
+**只给可信团队开启。** 这项设置会影响同一实例下所有已开启的群。先核对群成员和提问名单，再在 `config.yaml` 里替换原有的 `group_mode`。需要沿用本机 CLI 非交互权限时，使用下面这一行。
+
+```yaml
+group_mode: native
+```
+
+如果工具需要人工确认，后台调用可能失败。只有愿意让群成员以运行账号的权限执行命令时，才改用 `group_mode: native-full`。它会请求跳过 CLI 审批和 Codex 沙箱。**这两种原生模式都无法保证只读**，可能修改代码、数据库和远端服务。业务只读要求通过提示词传达。
+
+网关仍按群和成员分别续聊。技能自己的缓存、经验和学习记录由本机工具管理，可能跨用户、跨群共享。[原生配置和验证方法](docs/GETTING_STARTED.md#直接使用本机技能和-mcp)
+
 ## 权限边界
 
-![普通群聊从企微长连接到本机网关、Agent 适配器、只读工具和外部模型服务的路径](docs/assets/architecture.svg)
-
-| 会话 | 能使用什么 |
+| 会话 | 工具从哪里来 |
 | --- | --- |
-| 默认群聊 `restricted`、普通成员私聊 | Codex 和 Claude Code 使用限定范围的文件读取、搜索、Git 历史及配置的只读 MCP |
-| 已授权的 `trusted` 群成员 | 额外加载允许的原生技能。可单独接入飞书文档和管理员审查过的查询脚本 |
-| 管理员私聊 | 使用本机 CLI 的技能、MCP 和配置的权限模式。群内原生接管需另外开启，默认关闭 |
+| 默认群聊 `restricted`、普通成员私聊 | 限定范围的文件读取、搜索、Git 历史和[受控 MCP](docs/GETTING_STARTED.md#受控-mcp) |
+| `trusted` 群聊 | 在受限工具上增加获准的技能、[飞书查询](docs/GETTING_STARTED.md#飞书文档)和[已审查的脚本](docs/GETTING_STARTED.md#需要运行脚本的技能) |
+| `native`、`native-full` 群聊 | 直接使用运行账号在当前目录可用的 Codex 或 Claude Code 工具 |
+| 管理员私聊 | 使用本机 CLI，权限由管理员配置决定。群内 `/exec` 和 `/takeover` 单独开启 |
 
-普通群聊不开放通用 Shell、构建、改库、改代码或 Git 推送入口。**脚本以运行账号执行，数据源也必须使用只读账号。** 建议单独建立低权限系统账号，避免将个人凭据交给群聊。
+下图展示默认的 `restricted` 群聊。它和 `trusted` 都不提供通用 Shell。脚本和 MCP 仍需使用只读服务账号，避免接入写库、部署或推送凭据。
 
-群回复所有成员可见，`access.raw_roles` 默认为空。模型会接收本次问题和用到的上下文，接入前请确认代码和数据的使用范围。[技能、飞书与 MCP](docs/GETTING_STARTED.md#技能和工具) · [权限和存储](docs/GETTING_STARTED.md#权限与数据边界) · [上线验收](docs/GETTING_STARTED.md#验收清单)
+![默认群聊通过企微长连接、本机网关和 Agent 适配器调用只读工具和外部模型服务](docs/assets/architecture.svg)
 
-### 已经在用本机技能，怎么接进群？
-
-启用 `group_mode: trusted` 后，Codex 和 Claude Code 可以读取获准技能的原始 `SKILL.md` 和参考文档。管理员按技能需要的能力配置一次。
-
-| 技能需要做什么 | 接入方式 |
-| --- | --- |
-| 读项目、查现有 MCP | 配置只读 MCP 的工具和环境。无需登记 Python 脚本 |
-| 读飞书需求、核对表格 | 用[飞书应用身份](docs/GETTING_STARTED.md#飞书文档)读取明确分享的链接，可限制到选区、工作表范围或视图 |
-| 调用本机排查脚本 | 在 `trusted_skill_packs` 引用一个[已审查的技能包](docs/GETTING_STARTED.md#需要运行脚本的技能)，一次接入查实例、看日志等多个动作 |
-| 记住排查经验 | 可选开通[个人排查笔记](docs/GETTING_STARTED.md#个人排查笔记)。查询成功后才能记录，按群、成员、引擎和查询隔离 |
-
-上线前先运行 `wecom-agent-dock skills -config config.yaml -env test1`，把 `test1` 换成配置中的环境名，预览普通群员可见的技能工具。这个检查不会启动模型或查询业务服务。
+群回复所有成员可见，`access.raw_roles` 默认为空。模型会接收本次问题和用到的上下文，接入前请确认代码和数据的使用范围。[权限和存储](docs/GETTING_STARTED.md#权限与数据边界) · [上线验收](docs/GETTING_STARTED.md#验收清单)
 
 ## 开发和扩展
 
