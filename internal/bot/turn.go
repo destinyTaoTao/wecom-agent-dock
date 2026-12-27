@@ -323,7 +323,10 @@ func (b *Bot) executeTurn(
 		if expected == "" {
 			expected = cfg.ProjectRoot
 		}
-		if expected == "" || workDir != expected {
+		if expected == "" {
+			expected = b.ws.GroupDir(msg.ChatID)
+		}
+		if workDir != expected {
 			finish("error", "指定工作目录不可用，请联系管理员检查项目绑定。")
 			return
 		}
@@ -396,24 +399,25 @@ func (b *Bot) executeTurn(
 	contextMD := ctxBundle.ContextMD
 	faqMD := ctxBundle.FAQMD
 
-	// A broad implicit Glob from the multi-repo root can take tens of seconds.
-	// Keep explicit cross-project reads, and provide a shallow directory index.
+	// Discovery is only for unbound rooms. An explicit binding keeps its
+	// existing, narrower path set even when the index contains other repos.
 	var projectNames []string
-	if scopedTurn && g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == "" &&
-		caps.UseGroupDirWhenUnbound {
-		if entries, e := os.ReadDir(workDir); e == nil {
-			for _, entry := range entries {
-				name := entry.Name()
-				if entry.IsDir() && !strings.HasPrefix(name, ".") && len(name) <= 80 && strings.Trim(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == "" {
-					projectNames = append(projectNames, name)
-					if len(projectNames) == 60 {
-						break
-					}
-				}
+	unbound := g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == ""
+	if unbound && (msg.ChatType == "group" || isAdmin) {
+		snapshot, _ := b.catalog(cfg, false)
+		projectNames = snapshot.hints(cfg, msg.Text+"\n"+contextMD)
+		if cfg.ProjectRoot == "" {
+			// Implicit roots are search locations, never file grants. Only
+			// discovered Git projects may be opened by the structured tools.
+			if (scopedTurn && caps.SupportsScopedMCP) || !scopedTurn {
+				extraDirs = append(extraDirs, snapshot.Paths...)
+			} else {
+				projectNames = nil
 			}
+		} else if scopedTurn && caps.UseGroupDirWhenUnbound {
+			extraDirs = append(extraDirs, workDir)
+			workDir = groupDir
 		}
-		extraDirs = append(extraDirs, workDir)
-		workDir = groupDir
 	}
 
 	// Step B: Smart session lookup (idle TTL + turn-cap rotation).
@@ -438,7 +442,7 @@ func (b *Bot) executeTurn(
 	threadID := ""
 	contextChanged := false
 	var previous turnRoute
-	sortedRelated := slices.Clone(relatedDirs)
+	sortedRelated := slices.Clone(extraDirs)
 	sort.Strings(sortedRelated)
 	policy, _ := json.Marshal([]any{
 		cfg.ReadOnlyMCP,
@@ -468,7 +472,7 @@ func (b *Bot) executeTurn(
 	if access.role == "dev" || access.role == "qa" || access.role == "pm" {
 		role = access.role
 	}
-	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(refs)))[:16]
+	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(refs+"\x00"+strings.Join(projectNames, "\x00"))))[:16]
 	curBaseHash := boundary + ":" + role + ":" + ctxBundle.Hash
 	curHash := curBaseHash + ":" + refsHash
 	if sess != nil && !strings.HasPrefix(sess.ContextHash, boundary+":") {

@@ -5,8 +5,9 @@
 # 数据与状态目录（存放 bot.db、各群 CONTEXT.md / FAQ.md / docs / worktree / tmp）
 data_dir: "~/.wecom-agent-dock"
 
-# 本机项目根目录（群未绑定具体仓库时，Agent 按需自动在此目录下定位项目代码）
-project_root: "~/projects"  # 请改为实际存在的项目根目录。避免使用整个用户目录或机器人配置目录。
+# 推荐填写专用项目根目录，例如 "~/projects"。无绑定的群可读取此目录内的项目。
+# 留空会从常见开发目录发现 Git 仓库。只需文档问答时可指定一个空目录。
+project_root: ""
 # 先匹配 repos 别名，再检查根目录直属子目录和以下相对布局。
 repo_patterns: []
 # repo_patterns: ["services/{name}", "modules/{name}/{name}"]

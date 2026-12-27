@@ -63,6 +63,7 @@ func (r TurnRequest) readScope(source string) readScope {
 	user, _ := os.UserHomeDir()
 	data := filepath.Dir(filepath.Dir(r.GroupDir))
 	if filepath.IsAbs(data) {
+		scope.private = append(scope.private, data)
 		for _, name := range []string{"private", "secrets", "groups", "skills"} {
 			scope.private = append(scope.private, filepath.Join(data, name))
 		}
@@ -77,7 +78,7 @@ func (r TurnRequest) readScope(source string) readScope {
 		if !filepath.IsAbs(dir) || filepath.Dir(dir) == dir || normalizePathForCompare(dir) == normalizePathForCompare(user) || normalizePathForCompare(dir) == normalizePathForCompare(data) || normalizePathForCompare(dir) == normalizePathForCompare(r.GroupDir) {
 			continue
 		}
-		if normalizePathForCompare(scope.work) == normalizePathForCompare(r.GroupDir) {
+		if len(r.ExtraDirs) == 1 && normalizePathForCompare(scope.work) == normalizePathForCompare(r.GroupDir) {
 			scope.work = filepath.Clean(dir)
 		}
 		scope.trees = append(scope.trees, filepath.Clean(dir))
@@ -172,6 +173,11 @@ func (s readScope) open(raw string) (*os.Root, string, error) {
 		return nil, "", err
 	}
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		return nil, "", fs.ErrPermission
+	}
+	// Recheck the whole path at use time. An indexed project may have
+	// been replaced by a symlink in a parent directory since discovery.
+	if resolved, ok := canonicalPath(dir); !ok || normalizePathForCompare(resolved) != normalizePathForCompare(dir) {
 		return nil, "", fs.ErrPermission
 	}
 	root, err := os.OpenRoot(dir)

@@ -38,6 +38,7 @@ type Bot struct {
 	cfg                *config.Config
 	cfgPath            string
 	knownMCPBearerEnvs map[string]string // normalized env var name -> canonical name (names only, never values)
+	projectIndex       projectCatalog
 	store              *store.Store
 	ws                 *workspace.Manager
 	engine             *agent.Engine
@@ -976,8 +977,10 @@ func (b *Bot) resolveGroupWorkDir(g *store.Group) string {
 			return cfg.ProjectRoot
 		}
 	}
-	wd, _ := os.Getwd()
-	return wd
+	if g != nil {
+		return b.ws.GroupDir(g.ChatID)
+	}
+	return ""
 }
 
 func (b *Bot) formatInitialStage(g *store.Group, agentName string, adminElevated bool) string {

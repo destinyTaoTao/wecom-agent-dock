@@ -194,7 +194,7 @@ func BuildUserPrompt(in PromptInput) string {
 			b.WriteString("项目根目录（可按需跨项目定位代码）：" + in.ProjectRoot + "\n")
 		}
 		if len(in.ProjectNames) > 0 {
-			b.WriteString("项目根目录下的候选子目录（仅作路径线索，最多 60 个）：" + strings.Join(in.ProjectNames, ", ") + "\n")
+			b.WriteString("已发现项目（优先匹配问题和群背景，最多列出 60 个）：" + strings.Join(in.ProjectNames, ", ") + "\n")
 			b.WriteString("禁止对整个项目根目录执行 Glob 或 Grep。需要本地代码时先指定具体仓库或子目录的绝对路径。\n")
 		}
 		if in.GroupDir != "" {

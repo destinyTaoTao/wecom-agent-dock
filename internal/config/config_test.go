@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -335,5 +336,13 @@ func TestMatchSkillPattern(t *testing.T) {
 		if got := MatchSkillPattern(tc.name, tc.pats); got != tc.want {
 			t.Errorf("MatchSkillPattern(%q, %v) = %v, want %v", tc.name, tc.pats, got, tc.want)
 		}
+	}
+}
+
+func TestAmbiguousRepoAliasesRejected(t *testing.T) {
+	c := DefaultConfig()
+	c.Repos = map[string]string{"Orders": "one", "orders": "two"}
+	if err := c.ValidateForRun(); err == nil || !strings.Contains(err.Error(), "unique local aliases") {
+		t.Fatalf("ambiguous repository set: %v", err)
 	}
 }

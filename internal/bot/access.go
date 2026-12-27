@@ -347,6 +347,7 @@ func (b *Bot) watchAccess(parent context.Context, valid func() bool) (context.Co
 func sameScopedPolicy(a, b *config.Config) bool {
 	return a.GroupMode == b.GroupMode && a.ProjectRoot == b.ProjectRoot &&
 		a.WorkOnlyEnabled() == b.WorkOnlyEnabled() &&
+		slices.Equal(a.RepoPatterns, b.RepoPatterns) &&
 		slices.Equal(a.DelegableSkills, b.DelegableSkills) &&
 		slices.Equal(a.PrivilegedSkills, b.PrivilegedSkills) &&
 		slices.Equal(a.TrustedSkillExcludePrefixes, b.TrustedSkillExcludePrefixes) &&

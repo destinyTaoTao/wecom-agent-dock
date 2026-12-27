@@ -274,9 +274,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	resolvedProjects := make([]initProjectEntry, 0, len(spec.projects))
 	seenRepo := make(map[string]int, len(spec.projects))
 	for _, p := range spec.projects {
-		repoPath, ok := cfg.ResolveRepoAlias(p.alias)
-		if !ok {
-			return fmt.Sprintf("❌ 未找到仓库别名 `%s`，未修改群配置。请核对 `config.yaml` 的 `repos` 或 `project_root`。", p.alias)
+		repoPath, err := b.resolveProject(cfg, p.alias)
+		if err != nil {
+			return "❌ " + err.Error() + "，未修改群配置。"
 		}
 		normKey := strings.ToLower(repoPath)
 		if prevIdx, dup := seenRepo[normKey]; dup {
@@ -444,7 +444,12 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	}
 	fmt.Fprintf(&summary, "- 引擎：%s | 视角：`%s`\n", agentLabel, role)
 	if len(bound) == 0 {
-		summary.WriteString("- 代码范围：默认项目库（按需自动定位）\n")
+		snapshot, _ := b.catalog(cfg, false)
+		if len(snapshot.Paths) > 0 {
+			fmt.Fprintf(&summary, "- 代码范围：发现 %d 个 Git 项目，提问时带上项目名即可。\n", len(snapshot.Paths))
+		} else {
+			summary.WriteString("- 暂未发现 Git 项目。可先查群文档，或由管理员用 /dir 绑定目录。\n")
+		}
 	} else {
 		var projLines []string
 		for _, bp := range bound {
@@ -481,7 +486,7 @@ func (b *Bot) handleLegacyInit(ctx context.Context, msg *wecom.IncomingMessage, 
 	cfg := b.config()
 	if len(fields) == 0 {
 		spec.bare = true
-	} else if _, ok := cfg.ResolveRepoAlias(fields[0]); ok {
+	} else if _, lookupErr := b.resolveProject(cfg, fields[0]); lookupErr == nil {
 		p := initProjectEntry{alias: fields[0]}
 		start := 1
 		if len(fields) > 1 {
@@ -499,7 +504,7 @@ func (b *Bot) handleLegacyInit(ctx context.Context, msg *wecom.IncomingMessage, 
 		likelyAlias := strings.Trim(fields[0], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == "" || strings.ContainsAny(fields[0], "/\\@")
 		likelyBranch := len(fields) > 1 && (fields[1] == "--" || fields[1] == "main" || fields[1] == "master" || strings.Contains(fields[1], "/"))
 		if !isEnv && (likelyAlias || likelyBranch) {
-			return "❌ 未找到仓库别名，未修改群配置。请核对项目名。只设置背景可发 /init 背景：项目说明。"
+			return "❌ " + lookupErr.Error() + "，未修改群配置。只设置背景可发 /init 背景：项目说明。"
 		}
 		spec.envRaw = arg
 	}

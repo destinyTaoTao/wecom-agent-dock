@@ -158,6 +158,15 @@ func projects(g *store.Group) []store.Project {
 
 func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg string) string {
 	parts := strings.Fields(arg)
+	if len(parts) > 0 {
+		cmd, term := splitFirstToken(arg)
+		switch strings.ToLower(cmd) {
+		case "scan", "扫描", "刷新":
+			return b.projectSearch(b.config(), term, true)
+		case "search", "查找", "发现":
+			return b.projectSearch(b.config(), term, false)
+		}
+	}
 	if len(parts) == 0 || arg == "列表" || arg == "list" {
 		room := b.room(msg.ChatID)
 		room.mu.Lock()
@@ -167,11 +176,21 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 			return "读取项目失败"
 		}
 		var list []string
+		if g.RepoOriginPath != "" && g.WorktreePath == "" {
+			name := g.RepoAlias
+			if name == "" {
+				name = filepath.Base(g.RepoOriginPath)
+			}
+			list = append(list, name+"（本地目录）")
+		}
+		for _, extra := range g.RelatedDirs {
+			list = append(list, filepath.Base(extra)+"（关联目录）")
+		}
 		for _, p := range projects(g) {
 			list = append(list, p.Alias+" @ "+p.Branch)
 		}
 		if len(list) == 0 {
-			return "尚未绑定分支。"
+			return "尚未绑定项目。用 /project scan 发现本机仓库。"
 		}
 		return strings.Join(list, "\n")
 	}
@@ -183,9 +202,9 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	}
 	alias, branch := parts[1], parts[2]
 	cfg := b.config()
-	repo, ok := cfg.ResolveRepoAlias(alias)
-	if !ok {
-		return "未知仓库，未修改绑定"
+	repo, err := b.resolveProject(cfg, alias)
+	if err != nil {
+		return err.Error() + "，未修改绑定。"
 	}
 	op, err := b.beginProjectSync(ctx, msg, cfg)
 	if err != nil {

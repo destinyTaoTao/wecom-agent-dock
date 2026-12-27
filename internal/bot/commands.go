@@ -391,7 +391,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("\n**管理员 · 群初始化与代码**\n")
 		out.WriteString("- `/init 模板`：获取可复制的多行结构化初始化卡片\n")
 		out.WriteString("- `/init [仓库] [分支] [环境说明]`：快捷初始化并开启群（带分支自动建独立 worktree）\n")
-		out.WriteString("- `/项目 添加 <仓库> <分支>` · `列表` · `同步` | `同步代码`（`/sync`）| `/dir <仓库|reset>`\n")
+		out.WriteString("- `/project scan` · `/project search 关键词` · `/项目 添加 <仓库> <分支>` · `列表` · `同步` | `同步代码`（`/sync`）| `/dir <仓库|reset>`\n")
 
 		out.WriteString("\n**管理员 · 上下文、引擎与管控**\n")
 		out.WriteString("- `/context [set|append|clear] <内容>` | `/pin [结论]` 沉淀 FAQ | `存文档`（`/doc`）归档文档\n")
@@ -717,6 +717,14 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) string {
 	tokens := strings.FieldsFunc(arg, func(r rune) bool {
 		return r == ' ' || r == '\t' || r == ',' || r == '，' || r == '、'
 	})
+	// A single absolute path can contain spaces. Never interpret an
+	// unresolved alias relative to the service working directory.
+	whole := config.ExpandHome(strings.Trim(arg, "\"'"))
+	if filepath.IsAbs(whole) {
+		if info, err := os.Stat(whole); err == nil && info.IsDir() {
+			tokens = []string{whole}
+		}
+	}
 	var dirs []string
 	var firstAlias string
 	for _, tok := range tokens {
@@ -724,15 +732,15 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) string {
 		if tok == "" {
 			continue
 		}
-		if resolved, ok := b.config().ResolveRepoAlias(tok); ok {
-			if firstAlias == "" {
+		if resolved, err := b.resolveProject(b.config(), tok); err == nil {
+			if len(dirs) == 0 {
 				firstAlias = tok
 			}
 			dirs = append(dirs, resolved)
 			continue
 		}
 		abs := config.ExpandHome(tok)
-		if info, statErr := os.Stat(abs); statErr == nil && info.IsDir() {
+		if info, statErr := os.Stat(abs); statErr == nil && info.IsDir() && safeProjectDir(b.config(), abs) {
 			dirs = append(dirs, filepath.Clean(abs))
 			continue
 		}

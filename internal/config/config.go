@@ -636,6 +636,14 @@ func (c *Config) ValidateForRun() error {
 			return fmt.Errorf("config: invalid trusted_drop_env_vars entry %q", envName)
 		}
 	}
+	seenAliases := map[string]bool{}
+	for alias, dir := range c.Repos {
+		key := strings.ToLower(strings.TrimSpace(alias))
+		if key == "" || seenAliases[key] || strings.TrimSpace(dir) == "" || key != strings.ToLower(alias) || !filepath.IsLocal(key) || strings.ContainsAny(key, "/\\:") || strings.HasPrefix(key, ".") {
+			return errors.New("config: repos requires unique local aliases and non-empty paths")
+		}
+		seenAliases[key] = true
+	}
 	for _, pattern := range c.RepoPatterns {
 		if !strings.Contains(pattern, "{name}") || !filepath.IsLocal(pattern) {
 			return errors.New("config: repo_patterns requires relative paths containing {name}")
@@ -736,7 +744,7 @@ func (c *Config) ResolveRepoAlias(alias string) (string, bool) {
 			return v, true
 		}
 	}
-	if c.ProjectRoot != "" && !filepath.IsAbs(trimmed) && !strings.ContainsAny(trimmed, `/\`) && trimmed != "." && trimmed != ".." {
+	if c.ProjectRoot != "" && filepath.IsLocal(trimmed) && !strings.ContainsAny(trimmed, `/\:`) && !strings.HasPrefix(trimmed, ".") {
 		candidates := []string{filepath.Join(c.ProjectRoot, trimmed)}
 		for _, pattern := range c.RepoPatterns {
 			rel := strings.ReplaceAll(pattern, "{name}", trimmed)
@@ -745,8 +753,15 @@ func (c *Config) ResolveRepoAlias(alias string) (string, bool) {
 			}
 		}
 		for _, cand := range candidates {
-			if info, err := os.Stat(cand); err == nil && info.IsDir() {
-				return filepath.Clean(cand), true
+			if info, err := os.Lstat(cand); err == nil && info.IsDir() && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+				root, e1 := filepath.EvalSymlinks(c.ProjectRoot)
+				real, e2 := filepath.EvalSymlinks(cand)
+				if e1 != nil || e2 != nil {
+					continue
+				}
+				if rel, e := filepath.Rel(root, real); e == nil && filepath.IsLocal(rel) && rel != "." {
+					return filepath.Clean(cand), true
+				}
 			}
 		}
 	}
