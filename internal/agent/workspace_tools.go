@@ -26,14 +26,21 @@ const (
 
 // A warm process may span many messages, but its file capability lasts
 // exactly one SendTurn. Expose a read-only snapshot to concurrent MCP calls.
-type attachmentSet struct{ files, images []string }
-type attachmentSlot struct{ active atomic.Pointer[attachmentSet] }
-
-func (a *attachmentSlot) set(req TurnRequest) {
-	a.active.Store(&attachmentSet{files: slices.Clone(req.FilePaths), images: slices.Clone(req.ImagePaths)})
+type turnFiles struct {
+	files, images []string
+	docs          map[string]bool
 }
-func (a *attachmentSlot) clear() { a.active.Store(nil) }
-func (a *attachmentSlot) permits(path string, imageOnly bool) bool {
+type turnResources struct{ active atomic.Pointer[turnFiles] }
+
+func (a *turnResources) set(req TurnRequest) {
+	current := &turnFiles{files: slices.Clone(req.FilePaths), images: slices.Clone(req.ImagePaths)}
+	if req.trustedOperator() && req.TrustedLarkDocsAs != "" {
+		current.docs = turnDocuments(req.PromptInput)
+	}
+	a.active.Store(current)
+}
+func (a *turnResources) clear() { a.active.Store(nil) }
+func (a *turnResources) permits(path string, imageOnly bool) bool {
 	if a == nil || !filepath.IsAbs(path) {
 		return false
 	}
@@ -42,17 +49,17 @@ func (a *attachmentSlot) permits(path string, imageOnly bool) bool {
 }
 
 type readScope struct {
-	work        string
-	trees       []string
-	files       []string
-	attachments *attachmentSlot
-	aliases     map[string]string
-	private     []string
+	work      string
+	trees     []string
+	files     []string
+	resources *turnResources
+	aliases   map[string]string
+	private   []string
 }
 
 func (r TurnRequest) readScope(source string) readScope {
-	scope := readScope{work: r.WorkDir, aliases: map[string]string{}, attachments: &attachmentSlot{}}
-	scope.attachments.set(r)
+	scope := readScope{work: r.WorkDir, aliases: map[string]string{}, resources: &turnResources{}}
+	scope.resources.set(r)
 	user, _ := os.UserHomeDir()
 	data := filepath.Dir(filepath.Dir(r.GroupDir))
 	if filepath.IsAbs(data) {
@@ -126,7 +133,7 @@ func (s readScope) location(raw string) (string, string, error) {
 			break
 		}
 	}
-	if s.attachments.permits(target, false) {
+	if s.resources.permits(target, false) {
 		return filepath.Dir(target), filepath.Base(target), nil
 	}
 	for _, file := range s.files {
@@ -205,7 +212,7 @@ func textFile(root *os.Root, rel string) ([]byte, error) {
 }
 
 func (s readScope) attachmentImage(raw string) ([]byte, string, error) {
-	if !s.attachments.permits(raw, true) {
+	if !s.resources.permits(raw, true) {
 		return nil, "", fs.ErrPermission
 	}
 	root, rel, err := s.open(raw)
@@ -382,17 +389,20 @@ func (s readScope) tools() localTools {
 func (r *TurnRequest) guardScopedTools(source string) (func(), error) {
 	return r.guardSessionTools(source, nil)
 }
-func (r *TurnRequest) guardSessionTools(source string, active *attachmentSlot) (func(), error) {
+func (r *TurnRequest) guardSessionTools(source string, active *turnResources) (func(), error) {
 	if !r.scoped() {
 		return func() {}, nil
 	}
 	scope := r.readScope(source)
 	if active != nil {
-		scope.attachments = active
+		scope.resources = active
 	}
 	tools := scope.tools()
 	if active != nil || len(r.ImagePaths) > 0 {
 		tools["read_image"] = localTool{description: "Open one of this message's image attachments by its exact absolute path.", required: []string{"path"}, image: scope.attachmentImage}
+	}
+	if r.trustedOperator() {
+		r.addTrustedQueries(tools, source, scope.resources)
 	}
 	return r.guardTools(tools)
 }

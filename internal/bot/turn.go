@@ -358,8 +358,8 @@ func (b *Bot) executeTurn(
 			relatedDirs = append(relatedDirs, p.Dir)
 		}
 	}
-	// GroupDir already encloses groups/<chat>/tmp/<msgid>; omit per-message
-	// staged.Dir from ExtraDirs so attachment turns do not churn warm-session fingerprints.
+	// Attachment access is limited to the exact paths for this turn.
+	// Never add a group temporary directory to the business roots.
 	extraDirs := append([]string{}, relatedDirs...)
 
 	// Collect original business repo paths strictly for write protection (never
@@ -442,6 +442,8 @@ func (b *Bot) executeTurn(
 	sort.Strings(sortedRelated)
 	policy, _ := json.Marshal([]any{
 		cfg.ReadOnlyMCP,
+		cfg.TrustedQueries,
+		cfg.TrustedLarkDocsAs,
 		cfg.ReadOnlySkills,
 		cfg.ReadOnlySkillTriggers,
 		sortedStringsCopy(cfg.TrustedSkillExcludePrefixes),
@@ -581,6 +583,8 @@ func (b *Bot) executeTurn(
 		DelegableSkills:      cfg.DelegableSkills,
 		GrantedSkills:        grantedSkills,
 		DocNames:             ctxBundle.DocNames,
+		TrustedQueries:       cfg.TrustedQueries,
+		TrustedLarkDocsAs:    cfg.TrustedLarkDocsAs,
 		StateDirs:            cfg.TrustedStateDirs,
 		OnPreview: func(s string) {
 			if turnCtx.Err() == nil && sameAccess() {

@@ -352,6 +352,8 @@ func sameScopedPolicy(a, b *config.Config) bool {
 		slices.Equal(a.TrustedSkillExcludePrefixes, b.TrustedSkillExcludePrefixes) &&
 		slices.Equal(a.TrustedDropEnvVars, b.TrustedDropEnvVars) &&
 		slices.Equal(a.TrustedStateDirs, b.TrustedStateDirs) &&
+		a.TrustedLarkDocsAs == b.TrustedLarkDocsAs &&
+		reflect.DeepEqual(a.TrustedQueries, b.TrustedQueries) &&
 		reflect.DeepEqual(a.ReadOnlyMCP, b.ReadOnlyMCP) &&
 		reflect.DeepEqual(a.ReadOnlySkills, b.ReadOnlySkills) &&
 		reflect.DeepEqual(a.Repos, b.Repos)

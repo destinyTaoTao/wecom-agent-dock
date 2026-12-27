@@ -228,6 +228,9 @@ func cmdCheck(args []string) int {
 			fmt.Printf("[MISS] Agent %-8s 不可用: %s\n", c.Name, c.Error)
 		}
 	}
+	for _, warn := range agent.QueryWarnings(cfg) {
+		fmt.Println("[WARN]", warn)
+	}
 	if warn := windowsCodexIsolationWarning(runtime.GOOS, cfg, available); warn != "" {
 		fmt.Println(warn)
 	}

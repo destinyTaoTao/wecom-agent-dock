@@ -14,25 +14,25 @@ import (
 )
 
 const (
-	DefaultWSURL            = "wss://openws.work.weixin.qq.com"
-	DefaultAgent            = "codex"
-	DefaultRole             = "dev"
-	DefaultDMPolicy         = "admin_only"
-	DefaultGroupMode        = "restricted"
-	DefaultMaxGlobal        = 4
-	DefaultMaxPerGroup      = 3
-	DefaultMaxQueuePerUser  = 3
-	DefaultTurnTimeoutSec   = 600
-	DefaultRateLimitPerMin  = 6
-	DefaultSyncTTLMinutes   = 5
-	DefaultCleanupTmpDays   = 7
-	DefaultCleanupSessDays  = 14
-	DefaultProgressInterval = 12
-	DefaultSessionIdleMins  = 120
-	DefaultSessionMaxTurns  = 20
-	DefaultMentionMode      = "always"
-	DefaultMaxWarmSessions  = 4
-	DefaultWarmIdleMinutes  = 10
+	DefaultWSURL                   = "wss://openws.work.weixin.qq.com"
+	DefaultAgent                   = "codex"
+	DefaultRole                    = "dev"
+	DefaultDMPolicy                = "admin_only"
+	DefaultGroupMode               = "restricted"
+	DefaultMaxGlobal               = 4
+	DefaultMaxPerGroup             = 3
+	DefaultMaxQueuePerUser         = 3
+	DefaultTurnTimeoutSec          = 600
+	DefaultRateLimitPerMin         = 6
+	DefaultSyncTTLMinutes          = 5
+	DefaultCleanupTmpDays          = 7
+	DefaultCleanupSessDays         = 14
+	DefaultProgressInterval        = 12
+	DefaultSessionIdleMins         = 120
+	DefaultSessionMaxTurns         = 20
+	DefaultMentionMode             = "always"
+	DefaultMaxWarmSessions         = 4
+	DefaultWarmIdleMinutes         = 10
 	DefaultHealthAddr              = "127.0.0.1:18900"
 	DefaultLogMaxSizeMB            = 10
 	DefaultLogMaxBackups           = 3
@@ -49,6 +49,8 @@ type ReadOnlyServer struct {
 type Config struct {
 	RepoPatterns                []string                  `yaml:"repo_patterns"`
 	Access                      AccessConfig              `yaml:"access"`
+	TrustedLarkDocsAs           string                    `yaml:"trusted_lark_docs_as"`
+	TrustedQueries              map[string]TrustedQuery   `yaml:"trusted_queries"`
 	TrustedStateDirs            []string                  `yaml:"trusted_state_dirs"`
 	ReadOnlySkills              map[string]string         `yaml:"read_only_skills"`
 	ReadOnlySkillTriggers       map[string][]string       `yaml:"read_only_skill_triggers"` // optional keyword rules per skill (use "a+b" for AND)
@@ -208,14 +210,14 @@ func DefaultConfig() *Config {
 		AdminGroupTakeover:      false,
 		AdminTakeoverMaxMinutes: DefaultAdminTakeoverMaxMinutes,
 		DataDir:                 ExpandHome("~/.wecom-agent-dock"),
-		DMPolicy:     DefaultDMPolicy,
-		GroupMode:    DefaultGroupMode,
-		DefaultAgent: DefaultAgent,
-		DefaultRole:  DefaultRole,
-		WorkOnly:     boolPtr(true),
-		MentionMode:  DefaultMentionMode,
-		ShowFooter:   boolPtr(true),
-		Repos:        map[string]string{},
+		DMPolicy:                DefaultDMPolicy,
+		GroupMode:               DefaultGroupMode,
+		DefaultAgent:            DefaultAgent,
+		DefaultRole:             DefaultRole,
+		WorkOnly:                boolPtr(true),
+		MentionMode:             DefaultMentionMode,
+		ShowFooter:              boolPtr(true),
+		Repos:                   map[string]string{},
 		Concurrency: ConcurrencyConfig{
 			MergeWindowMS:           800,
 			MaxGlobal:               DefaultMaxGlobal,
@@ -605,6 +607,9 @@ func ScopeIndex(haystackLower, tokenLower string) int {
 }
 
 func (c *Config) ValidateForRun() error {
+	if err := c.validateTrustedQueries(); err != nil {
+		return err
+	}
 	if err := c.validateAccess(); err != nil {
 		return err
 	}

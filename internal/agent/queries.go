@@ -1,0 +1,263 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
+)
+
+var (
+	docLink   = regexp.MustCompile(`https://[a-zA-Z0-9.-]+/(?:docx|wiki)/[a-zA-Z0-9_-]+(?:\?[A-Za-z0-9.%=_&+/-]*)?(?:#[A-Za-z0-9_-]+)?`)
+	docPath   = regexp.MustCompile(`^/(docx|wiki)/[a-zA-Z0-9_-]{6,96}$`)
+	docAnchor = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+)
+
+func canonicalDoc(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" || u.Host != u.Hostname() || u.RawPath != "" || !docPath.MatchString(u.Path) {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if !strings.HasSuffix(host, ".feishu.cn") && !strings.HasSuffix(host, ".larksuite.com") {
+		return ""
+	}
+	if strings.HasPrefix(host, ".") || strings.Contains(host, "..") || strings.Trim(host, "abcdefghijklmnopqrstuvwxyz0123456789.-") != "" {
+		return ""
+	}
+	if u.Fragment != "" && !docAnchor.MatchString(u.Fragment) {
+		return ""
+	}
+	// Discard tracking parameters and preserve section/share anchors. Never
+	// broaden an explicitly shared selection into access to the full document.
+	u.Host = host
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.RawFragment = ""
+	return u.String()
+}
+
+func turnDocuments(in PromptInput) map[string]bool {
+	seen := map[string]bool{}
+	for _, text := range []string{in.Question, in.QuoteText, in.ContextMD, in.FAQMD} {
+		for _, raw := range docLink.FindAllString(text, 100) {
+			if doc := canonicalDoc(raw); doc != "" {
+				seen[doc] = true
+			}
+		}
+	}
+	return seen
+}
+
+func (a *turnResources) docArgs(identity string, values map[string]string) ([]string, error) {
+	active := a.active.Load()
+	doc := canonicalDoc(values["doc"])
+	if (identity != "user" && identity != "bot") || doc == "" || active == nil || !active.docs[doc] {
+		return nil, fs.ErrPermission
+	}
+	args := []string{"docs", "+fetch", "--as", identity, "--doc", doc, "--doc-format", "markdown", "--format", "json"}
+	if keyword := strings.TrimSpace(values["keyword"]); keyword != "" {
+		if strings.HasPrefix(keyword, "-") || strings.ContainsAny(keyword, "\x00\r\n") || len(keyword) > 180 || strings.Contains(doc, "#") {
+			return nil, fs.ErrInvalid
+		}
+		args = append(args, "--scope", "keyword", "--keyword", keyword)
+	}
+	return args, nil
+}
+
+func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *turnResources) {
+	if !r.trustedOperator() || len(r.TrustedQueries) == 0 && r.TrustedLarkDocsAs == "" {
+		return
+	}
+	user, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+	all, entries := scanLiveSkillsCached(user, source)
+	visible := r.skillPolicy().visibleSkills(all, entries)
+	drop := r.droppedEnvVars()
+	id := sha256.Sum256([]byte(r.SessionKey))
+	if dir := visible["lark-doc"]; dir != "" && r.TrustedLarkDocsAs != "" {
+		identity := r.TrustedLarkDocsAs
+		tools["fetch_lark_doc"] = localTool{
+			description: "Read a Feishu/Lark docx or wiki HTTPS link explicitly included in the current request, quote or group notes. Preserve the URL anchor. Optional keyword narrows an unanchored document.",
+			required:    []string{"doc"}, optional: []string{"keyword"},
+			run: func(ctx context.Context, values map[string]string) (string, error) {
+				args, err := active.docArgs(identity, values)
+				if err != nil {
+					return "", err
+				}
+				return runLookup(ctx, id, "fetch_lark_doc", "lark-cli", dir, args, drop)
+			},
+		}
+	}
+	for name, q := range r.TrustedQueries {
+		dir := visible[q.Skill]
+		if dir == "" || q.Validate() != nil {
+			continue
+		}
+		tool := "query_" + name
+		tools[tool] = localTool{
+			description: "Read-only entry for " + q.Skill + ". " + q.Description, required: q.Fields(),
+			run: func(ctx context.Context, values map[string]string) (string, error) {
+				if active.active.Load() == nil {
+					return "", fs.ErrPermission
+				}
+				binary, args, err := skillCommand(dir, q, values)
+				if err != nil {
+					return "", err
+				}
+				return runLookup(ctx, id, tool, binary, dir, args, drop)
+			},
+		}
+	}
+}
+
+func skillCommand(dir string, q config.TrustedQuery, values map[string]string) (string, []string, error) {
+	tail, err := q.Arguments(values)
+	if err != nil {
+		return "", nil, fs.ErrInvalid
+	}
+	entry := filepath.Join(dir, filepath.FromSlash(q.Script))
+	real, ok := canonicalPath(entry)
+	info, err := os.Lstat(entry)
+	if !ok || err != nil || !info.Mode().IsRegular() || normalizePathForCompare(real) != normalizePathForCompare(entry) || !isPathSameOrAncestor(dir, real) {
+		return "", nil, errQueryUnavailable
+	}
+	return queryPython(), append([]string{"-B", "-X", "utf8", real}, tail...), nil
+}
+
+// Limit retained output even if a local CLI ignores its own page size.
+type lookupOutput struct {
+	buf  bytes.Buffer
+	over bool
+}
+
+func (w *lookupOutput) Write(p []byte) (int, error) {
+	const limit = 1 << 20
+	n := len(p)
+	if n > limit-w.buf.Len() {
+		p = p[:limit-w.buf.Len()]
+		w.over = true
+	}
+	_, _ = w.buf.Write(p)
+	return n, nil
+}
+
+// This runs only locally reviewed code. Never interpret a shell string or
+// let a caller specify a binary, script path, flags or working directory.
+func runLookup(ctx context.Context, id [32]byte, tool, binary, dir string, args, drop []string) (text string, err error) {
+	start := time.Now()
+	defer func() {
+		slog.Info("read-only skill query", "session", fmt.Sprintf("%x", id[:8]), "tool", tool, "ok", err == nil, "duration_ms", time.Since(start).Milliseconds())
+	}()
+	exe, prefix, err := ResolveCommand(binary)
+	if err != nil || runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(exe), ".exe") {
+		return "", errQueryUnavailable
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	cmd := exec.Command(exe, append(prefix, args...)...)
+	cmd.Dir = dir
+	cmd.Env = processEnv(true, drop, nil)
+	cmd.WaitDelay = 2 * time.Second
+	var out lookupOutput
+	cmd.Stdout = &out
+	guard, err := startWithGuard(cmd)
+	if err != nil {
+		return "", errQueryUnavailable
+	}
+	defer guard.Close()
+	stop := context.AfterFunc(ctx, guard.Kill)
+	err = cmd.Wait()
+	stop()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil || out.over || !utf8.Valid(out.buf.Bytes()) {
+		return "", errQueryUnavailable
+	}
+	text = wecom.RedactSecrets(out.buf.String())
+	if len(text) > maxListingBytes {
+		text = clipLine([]byte(text), maxListingBytes) + "\n[结果不完整，请缩小范围或指定关键词]"
+	}
+	return text, nil
+}
+
+func queryPython() string {
+	if runtime.GOOS == "windows" {
+		return "python"
+	}
+	return "python3"
+}
+
+// QueryWarnings checks optional local prerequisites without running a script,
+// initiating a login or sending requests to a business service.
+func QueryWarnings(cfg *config.Config) []string {
+	if len(cfg.TrustedQueries) == 0 && cfg.TrustedLarkDocsAs == "" {
+		return nil
+	}
+	if !cfg.IsTrustedGroupMode() {
+		return []string{"group_mode 未启用 trusted，原生技能查询入口不会开放。"}
+	}
+	user, err := os.UserHomeDir()
+	if err != nil {
+		return []string{"无法定位本机技能目录。"}
+	}
+	all, entries := scanLiveSkillsCached(user, cfg.Agents.Codex.CodexHome)
+	var grants []string
+	for _, q := range cfg.TrustedQueries {
+		grants = append(grants, q.Skill)
+	}
+	grants = append(grants, "lark-doc")
+	visible := scopedSkillPolicy(cfg, grants).visibleSkills(all, entries)
+	var warns []string
+	check := func(name string) {
+		path, _, e := ResolveCommand(name)
+		if e != nil || runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(path), ".exe") {
+			warns = append(warns, "找不到可直接执行的 "+name+"。")
+		}
+	}
+	if cfg.TrustedLarkDocsAs != "" {
+		check("lark-cli")
+		if visible["lark-doc"] == "" {
+			warns = append(warns, "lark-doc 未安装或已被策略排除，飞书文档读取不可用。")
+		}
+	}
+	if len(cfg.TrustedQueries) > 0 {
+		check(queryPython())
+	}
+	for name, q := range cfg.TrustedQueries {
+		params := map[string]string{}
+		for _, field := range q.Fields() {
+			params[field] = "example"
+		}
+		dir := visible[q.Skill]
+		if dir != "" {
+			if _, _, e := skillCommand(dir, q, params); e == nil {
+				continue
+			}
+		}
+		warns = append(warns, "查询 "+name+" 的技能或脚本不可用，请核对路径和授权。")
+	}
+	slices.Sort(warns)
+	return warns
+}

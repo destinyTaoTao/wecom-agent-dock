@@ -31,11 +31,28 @@ dm_policy: "admin_only"
 allowed_dm_users: []
 
 # 群聊安全模式：
-# - "restricted"（默认）：严格隔离 private/ 目录，Claude 仅开放 Read/Glob/Grep + read_only_mcp
+# - "restricted"（默认）。Codex 和 Claude 只使用授权的文件读取、搜索和 read_only_mcp。
 # - "trusted"（公司内部可控群）：群内所有已授权成员可使用本机只读排查技能（日志、配置、数据与代码查询），MCP 仍走回环只读代理校验；非管理员私聊始终保持隔离。
 group_mode: "restricted"
 
-# trusted 群原生技能自己的缓存目录，填用户主目录下的专用隐藏子目录名。
+# 可选。仅在 trusted 群为已安装的 lark-doc 开通文档读取。空值关闭。
+# bot 使用应用身份，user 使用本机已登录用户的身份。群成员能看到读取结果。
+# 仅接受本轮问题、引用、群背景或 FAQ 里明确给出的飞书 docx/wiki 链接。
+trusted_lark_docs_as: ""
+
+# 可选。只登记管理员核过源码、依赖和数据权限的本机只读查询脚本。
+# 脚本以运行账号执行，可保留自己的缓存。网关限制入口和参数，无法保证脚本内部只读。
+# 一个占位符只能占一个参数，接受简单标识符。命令行、URL、SQL 均不能作为动态参数。
+trusted_queries: {}
+# trusted_queries:
+#   invoice:
+#     skill: read-invoice
+#     description: 查询发票状态
+#     script: scripts/lookup.py
+#     args: ["--site", "sandbox", "--id", "{invoice_id}"]
+
+# 可选。允许 trusted 群的 Codex 写入用户主目录下独立的技能状态目录。
+# 这些目录不能放可执行代码、账号凭据或多人共享的指令。
 trusted_state_dirs: []
 # trusted_state_dirs: [".skill-state", ".tool-cache"]
 
@@ -68,9 +85,9 @@ access:
 # 2. 仅管理员特权技能：默认不对群员镜像且不可委派，仅管理员私聊与群内显式接管可用
 privileged_skills: []
 # privileged_skills: ["ops-deploy", "git-push-*"]
-# 3. 可委派动作技能池：默认不对群员镜像，仅经管理员 `/grant` 按群或按人临时放开后原生执行，到期自动收回
+# 3. 可委派的只读技能默认隐藏。管理员可用 /grant 按群或按人临时开放，仍受只读边界约束。
 delegable_skills: []
-# delegable_skills: ["ops-restart-*", "ticket-sync"]
+# delegable_skills: ["incident-lookup-*", "ticket-read"]
 
 # 可选：在 trusted 受限群会话中额外剥离的本机敏感环境变量名（按需配置，避免一刀切破坏合法技能）
 trusted_drop_env_vars: []

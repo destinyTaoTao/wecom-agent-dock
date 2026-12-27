@@ -371,7 +371,7 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	}
 	h.Write([]byte(sysPrompt))
 	h.Write([]byte{0})
-	policy, _ := json.Marshal(req.ReadOnlyMCP)
+	policy, _ := json.Marshal([]any{req.ReadOnlyMCP, req.TrustedLarkDocsAs, req.TrustedQueries})
 	h.Write(policy)
 	h.Write([]byte{0})
 	// Include only dropped variable names (never values) so credential-isolation
@@ -396,7 +396,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 	if err != nil {
 		return nil, fmt.Errorf("claude binary not found (%s): %w", cfg.Binary, err)
 	}
-	active := &attachmentSlot{}
+	active := &turnResources{}
 	stopMCP, err := req.guardSessionTools("", active)
 	if err != nil {
 		return nil, err
@@ -465,7 +465,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 	}
 
 	s := &claudePersistentSession{
-		attachments:  active,
+		resources:    active,
 		cmd:          cmd,
 		guard:        guard,
 		stdin:        stdin,
@@ -489,7 +489,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 }
 
 type claudePersistentSession struct {
-	attachments  *attachmentSlot
+	resources    *turnResources
 	stopMCP      func()
 	cmd          *exec.Cmd
 	guard        *processGuard
@@ -552,9 +552,9 @@ func (s *claudePersistentSession) readStdout(stdout io.ReadCloser) {
 func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
-	if s.attachments != nil {
-		s.attachments.set(req)
-		defer s.attachments.clear()
+	if s.resources != nil {
+		s.resources.set(req)
+		defer s.resources.clear()
 	}
 
 	if err := ctx.Err(); err != nil {

@@ -128,14 +128,14 @@ func TestWorkspaceGuardBoundaries(t *testing.T) {
 	if key != cl.SessionFingerprint(r) {
 		t.Fatal("attachments should not restart the process")
 	}
-	scope.attachments.clear()
+	scope.resources.clear()
 	if _, err := scope.read(ctx, map[string]string{"path": attach}); err == nil {
 		t.Fatal("file remained visible while idle")
 	}
 	if _, _, err := scope.attachmentImage(png); err == nil {
 		t.Fatal("image remained visible while idle")
 	}
-	scope.attachments.set(TurnRequest{FilePaths: []string{sibling}})
+	scope.resources.set(TurnRequest{FilePaths: []string{sibling}})
 	if _, err := scope.read(ctx, map[string]string{"path": attach}); err == nil {
 		t.Fatal("file visible to next turn")
 	}

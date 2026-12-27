@@ -64,6 +64,8 @@ type TurnRequest struct {
 	DropEnvVars          []string // env var names only (never values) stripped from scoped CLI subprocesses
 	TrustedGroup         bool     // true when config group_mode=trusted grants local troubleshooting skills in company-internal chats
 	AdminElevated        bool     // true only when admin explicitly runs /exec or active /takeover in a group (Engine clears for non-admins)
+	TrustedQueries       map[string]config.TrustedQuery
+	TrustedLarkDocsAs    string
 	StateDirs            []string // dedicated user-home subdirectories for trusted skill state
 	SkillExcludePrefixes []string // optional prefixes excluded from live skill mirroring in trusted group mode
 	PrivilegedSkills     []string // admin-only skill patterns (hidden in scoped mode, never delegable)
