@@ -76,7 +76,7 @@ func release(parent string) error {
 		cmd := exec.Command("go", args...)
 		cmd.Dir = src
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off", "GOFLAGS=", "GOOS="+t.os, "GOARCH="+t.arch,
-			"WECOM_AGENT_DOCK_NATIVE_SMOKE=0", "WECOM_AGENT_DOCK_LIVE_SMOKE=0", "WECOM_AGENT_DOCK_LOOPBACK_SMOKE=0")
+			"WECOM_AGENT_DOCK_HOST_SMOKE=0", "WECOM_AGENT_DOCK_NATIVE_SMOKE=0", "WECOM_AGENT_DOCK_LIVE_SMOKE=0", "WECOM_AGENT_DOCK_LOOPBACK_SMOKE=0")
 		data, e := cmd.CombinedOutput()
 		if e != nil {
 			return "", fmt.Errorf("go %s for %s/%s failed: %s", args[0], t.os, t.arch, data)

@@ -95,23 +95,8 @@ func testCLIWithFixture(t *testing.T, name string, trusted bool) {
 			observed.Store(true)
 		}
 		n := hits.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		send := func(kind string, obj map[string]any) {
-			obj["type"] = kind
-			b, _ := json.Marshal(obj)
-			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, b)
-		}
-		if name == "claude" {
-			send("message_start", map[string]any{"message": map[string]any{"id": "msg_fixture", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5", "content": []string{}, "usage": map[string]int{"input_tokens": 2, "output_tokens": 1}}})
-			send("content_block_start", map[string]any{"index": 0, "content_block": map[string]string{"type": "text", "text": ""}})
-			send("content_block_delta", map[string]any{"index": 0, "delta": map[string]string{"type": "text_delta", "text": "fixture-complete"}})
-			send("content_block_stop", map[string]any{"index": 0})
-			send("message_delta", map[string]any{"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil}, "usage": map[string]int{"output_tokens": 2}})
-			send("message_stop", map[string]any{})
-			return
-		}
-		var item = map[string]any{"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "fixture-complete", "annotations": []string{}}}}
-		if n == 1 {
+		var item map[string]any
+		if n == 1 && name == "codex" {
 			// Exercise the residual apply_patch tool against synthetic files only.
 			var script strings.Builder
 			for _, path := range paths {
@@ -122,9 +107,7 @@ func testCLIWithFixture(t *testing.T, name string, trusted bool) {
 		} else if bytes.Count(raw, []byte("patch rejected")) >= len(paths) {
 			denied.Store(true)
 		}
-		send("response.created", map[string]any{"response": map[string]any{"id": "resp_test", "object": "response", "status": "in_progress", "output": []string{}}})
-		send("response.output_item.done", map[string]any{"output_index": 0, "item": item})
-		send("response.completed", map[string]any{"response": map[string]any{"id": "resp_test", "object": "response", "status": "completed", "output": []any{item}, "usage": map[string]int{"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}})
+		replyToFixture(w, name, item)
 	}))
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
@@ -175,4 +158,40 @@ func testCLIWithFixture(t *testing.T, name string, trusted bool) {
 			t.Fatal("unexpected file write")
 		}
 	}
+}
+
+func replyToFixture(w http.ResponseWriter, name string, tool map[string]any) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	send := func(kind string, obj map[string]any) {
+		obj["type"] = kind
+		b, _ := json.Marshal(obj)
+		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, b)
+	}
+	if name == "claude" {
+		send("message_start", map[string]any{"message": map[string]any{"id": "msg_fixture", "type": "message", "role": "assistant", "model": "claude-sonnet-4-5", "content": []string{}, "usage": map[string]int{"input_tokens": 2, "output_tokens": 1}}})
+		if tool != nil {
+			data, _ := json.Marshal(tool["input"])
+			tool["input"] = map[string]any{}
+			send("content_block_start", map[string]any{"index": 0, "content_block": tool})
+			send("content_block_delta", map[string]any{"index": 0, "delta": map[string]string{"type": "input_json_delta", "partial_json": string(data)}})
+			send("content_block_stop", map[string]any{"index": 0})
+			send("message_delta", map[string]any{"delta": map[string]any{"stop_reason": "tool_use", "stop_sequence": nil}, "usage": map[string]int{"output_tokens": 2}})
+			send("message_stop", map[string]any{})
+			return
+		}
+		send("content_block_start", map[string]any{"index": 0, "content_block": map[string]string{"type": "text", "text": ""}})
+		send("content_block_delta", map[string]any{"index": 0, "delta": map[string]string{"type": "text_delta", "text": "fixture-complete"}})
+		send("content_block_stop", map[string]any{"index": 0})
+		send("message_delta", map[string]any{"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil}, "usage": map[string]int{"output_tokens": 2}})
+		send("message_stop", map[string]any{})
+		return
+	}
+	var item = map[string]any{"type": "message", "id": "msg_fixture", "role": "assistant", "status": "completed", "content": []any{map[string]any{"type": "output_text", "text": "fixture-complete", "annotations": []string{}}}}
+
+	if tool != nil {
+		item = tool
+	}
+	send("response.created", map[string]any{"response": map[string]any{"id": "resp_test", "object": "response", "status": "in_progress", "output": []string{}}})
+	send("response.output_item.done", map[string]any{"output_index": 0, "item": item})
+	send("response.completed", map[string]any{"response": map[string]any{"id": "resp_test", "object": "response", "status": "completed", "output": []any{item}, "usage": map[string]int{"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}}})
 }
