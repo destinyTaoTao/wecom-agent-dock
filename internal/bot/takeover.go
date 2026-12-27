@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"context"
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -18,377 +20,164 @@ type takeoverKey struct {
 }
 
 type takeoverEntry struct {
-	seq       uint64
+	id        string
 	expiresAt time.Time
 	timer     *time.Timer
 }
 
-// takeoverState maintains strictly in-memory admin group takeover windows
-// keyed by (chatID, userID). Process restarts automatically clear all windows.
+type elevatedRun struct {
+	key    takeoverKey
+	window *takeoverEntry // nil for an independent /exec
+	cancel context.CancelFunc
+}
+
 type takeoverState struct {
-	mu       sync.Mutex
-	seq      uint64
-	active   map[takeoverKey]*takeoverEntry
-	inFlight map[takeoverKey]int                 // ref-counted active/queued elevated turns for immediate cancellation
-	execKeys map[takeoverKey]map[string]struct{} // tracked "<chat>:<user>:<agent>:exec" keys for guaranteed eviction
+	mu     sync.Mutex
+	active map[takeoverKey]*takeoverEntry
+	runs   map[*elevatedRun]struct{}
 }
 
-// beginElevatedTurn registers an admitted/queued elevated turn for (chatID, userID)
-// so /reload disabling admin_group_takeover, /takeover off, or admin revocation
-// can immediately cancel in-flight or queued elevated tasks.
-func (b *Bot) beginElevatedTurn(chatID, userID string) func() {
-	if chatID == "" || userID == "" {
-		return func() {}
-	}
-	k := takeoverKey{chatID: chatID, userID: userID}
+// Pin the window before queueing. A later activation must not revive queued
+// work or resume a thread from another authorization window.
+func (b *Bot) beginElevatedTurn(parent context.Context, key takeoverKey, window *takeoverEntry) (context.Context, string, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	run := &elevatedRun{key, window, cancel}
+	id := rand.Text()
 	b.takeovers.mu.Lock()
-	if b.takeovers.inFlight == nil {
-		b.takeovers.inFlight = make(map[takeoverKey]int)
-	}
-	b.takeovers.inFlight[k]++
-	b.takeovers.mu.Unlock()
-
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			b.takeovers.mu.Lock()
-			if n := b.takeovers.inFlight[k]; n <= 1 {
-				delete(b.takeovers.inFlight, k)
-			} else {
-				b.takeovers.inFlight[k] = n - 1
-			}
-			b.takeovers.mu.Unlock()
-		})
-	}
-}
-
-func (b *Bot) recordExecSession(chatID, userID, sessionKey string) {
-	if chatID == "" || userID == "" || sessionKey == "" {
-		return
-	}
-	k := takeoverKey{chatID: chatID, userID: userID}
-	b.takeovers.mu.Lock()
-	if b.takeovers.execKeys == nil {
-		b.takeovers.execKeys = make(map[takeoverKey]map[string]struct{})
-	}
-	set := b.takeovers.execKeys[k]
-	if set == nil {
-		set = make(map[string]struct{})
-		b.takeovers.execKeys[k] = set
-	}
-	set[sessionKey] = struct{}{}
-	b.takeovers.mu.Unlock()
-}
-
-func (b *Bot) evictExecSessions(chatID, userID string) {
-	k := takeoverKey{chatID: chatID, userID: userID}
-	b.takeovers.mu.Lock()
-	var keys []string
-	if set := b.takeovers.execKeys[k]; len(set) > 0 {
-		keys = make([]string, 0, len(set))
-		for sk := range set {
-			keys = append(keys, sk)
+	if window != nil {
+		id = window.id
+		if b.takeovers.active[key] != window || !b.now().Before(window.expiresAt) {
+			cancel()
 		}
-		delete(b.takeovers.execKeys, k)
 	}
+	if b.takeovers.runs == nil {
+		b.takeovers.runs = make(map[*elevatedRun]struct{})
+	}
+	b.takeovers.runs[run] = struct{}{}
 	b.takeovers.mu.Unlock()
+	return ctx, id, func() {
+		cancel()
+		b.takeovers.mu.Lock()
+		delete(b.takeovers.runs, run)
+		b.takeovers.mu.Unlock()
+		if window == nil {
+			b.evictExecSessions(key)
+		}
+	}
+}
 
+func (b *Bot) evictExecSessions(key takeoverKey) {
 	if b.engine == nil {
 		return
 	}
-	seen := make(map[string]struct{}, len(keys)+3)
-	for _, sk := range keys {
-		seen[sk] = struct{}{}
-		b.engine.EvictSession(sk)
+	for _, name := range b.engine.Names() {
+		b.engine.EvictSession(key.chatID + ":" + key.userID + ":" + name + ":exec")
 	}
-	for _, ag := range []string{"codex", "claude", "opencode"} {
-		sk := chatID + ":" + userID + ":" + ag + ":exec"
-		if _, ok := seen[sk]; !ok {
-			b.engine.EvictSession(sk)
+}
+
+// Never cancel unrelated work in the same FIFO. CLI execution, including an
+// unpooled process, and queued work are both children of the registered context.
+func (b *Bot) clearElevations(match func(takeoverKey) bool, evict bool) bool {
+	keys := map[takeoverKey]bool{}
+	b.takeovers.mu.Lock()
+	for key, entry := range b.takeovers.active {
+		if match(key) {
+			entry.timer.Stop()
+			delete(b.takeovers.active, key)
+			keys[key] = true
 		}
 	}
+	for run := range b.takeovers.runs {
+		if match(run.key) {
+			run.cancel()
+			keys[run.key] = true
+		}
+	}
+	b.takeovers.mu.Unlock()
+	if evict {
+		for key := range keys {
+			b.evictExecSessions(key)
+		}
+	}
+	return len(keys) > 0
 }
 
 func (b *Bot) evictExecUserAllChats(userID string) {
-	if userID == "" {
-		return
-	}
-	var keys []string
-	var timers []*time.Timer
-	var cancelPairs []takeoverKey
-	seenPair := make(map[takeoverKey]struct{})
-	addPair := func(k takeoverKey) {
-		if _, ok := seenPair[k]; !ok {
-			seenPair[k] = struct{}{}
-			cancelPairs = append(cancelPairs, k)
-		}
-	}
-	b.takeovers.mu.Lock()
-	for k, ent := range b.takeovers.active {
-		if k.userID == userID {
-			if ent.timer != nil {
-				timers = append(timers, ent.timer)
-			}
-			addPair(k)
-			delete(b.takeovers.active, k)
-		}
-	}
-	for k, n := range b.takeovers.inFlight {
-		if k.userID == userID && n > 0 {
-			addPair(k)
-		}
-	}
-	for k, set := range b.takeovers.execKeys {
-		if k.userID == userID {
-			for sk := range set {
-				keys = append(keys, sk)
-			}
-			addPair(k)
-			delete(b.takeovers.execKeys, k)
-		}
-	}
-	b.takeovers.mu.Unlock()
-
-	for _, t := range timers {
-		t.Stop()
-	}
-	for _, k := range cancelPairs {
-		if b.sched != nil {
-			b.sched.CancelUser(k.chatID, k.userID)
-		}
-	}
-	if b.engine != nil {
-		seenKey := make(map[string]struct{}, len(keys)+len(cancelPairs)*3)
-		for _, sk := range keys {
-			seenKey[sk] = struct{}{}
-			b.engine.EvictSession(sk)
-		}
-		for _, k := range cancelPairs {
-			for _, ag := range []string{"codex", "claude", "opencode"} {
-				sk := k.chatID + ":" + k.userID + ":" + ag + ":exec"
-				if _, ok := seenKey[sk]; !ok {
-					seenKey[sk] = struct{}{}
-					b.engine.EvictSession(sk)
-				}
-			}
-		}
-	}
+	b.clearElevations(func(key takeoverKey) bool { return userID != "" && key.userID == userID }, true)
 }
-
 func (b *Bot) clearTakeoverChat(chatID string) {
-	if chatID == "" {
-		return
-	}
-	var timers []*time.Timer
-	var keys []string
-	var cancelPairs []takeoverKey
-	seenPair := make(map[takeoverKey]struct{})
-	addPair := func(k takeoverKey) {
-		if _, ok := seenPair[k]; !ok {
-			seenPair[k] = struct{}{}
-			cancelPairs = append(cancelPairs, k)
-		}
-	}
-	b.takeovers.mu.Lock()
-	for k, ent := range b.takeovers.active {
-		if k.chatID == chatID {
-			if ent.timer != nil {
-				timers = append(timers, ent.timer)
-			}
-			addPair(k)
-			delete(b.takeovers.active, k)
-		}
-	}
-	for k, n := range b.takeovers.inFlight {
-		if k.chatID == chatID && n > 0 {
-			addPair(k)
-		}
-	}
-	for k, set := range b.takeovers.execKeys {
-		if k.chatID == chatID {
-			for sk := range set {
-				keys = append(keys, sk)
-			}
-			addPair(k)
-			delete(b.takeovers.execKeys, k)
-		}
-	}
-	b.takeovers.mu.Unlock()
+	b.clearElevations(func(key takeoverKey) bool { return chatID != "" && key.chatID == chatID }, true)
+}
+func (b *Bot) clearAllTakeovers(evictSessions bool) {
+	b.clearElevations(func(takeoverKey) bool { return true }, evictSessions)
+}
+func (b *Bot) deactivateTakeover(chatID, userID string) bool {
+	return b.clearElevations(func(key takeoverKey) bool { return key == (takeoverKey{chatID, userID}) }, true)
+}
 
-	for _, t := range timers {
-		t.Stop()
-	}
-	for _, k := range cancelPairs {
-		if b.sched != nil {
-			b.sched.CancelUser(k.chatID, k.userID)
-		}
-	}
-	if b.engine != nil {
-		for _, sk := range keys {
-			b.engine.EvictSession(sk)
+func (b *Bot) endWindowLocked(key takeoverKey, entry *takeoverEntry) {
+	entry.timer.Stop()
+	delete(b.takeovers.active, key)
+	for run := range b.takeovers.runs {
+		if run.window == entry {
+			run.cancel()
 		}
 	}
 }
 
-func (b *Bot) clearAllTakeovers(evictSessions bool) {
-	var timers []*time.Timer
-	var keys []string
-	var cancelPairs []takeoverKey
-	seenPair := make(map[takeoverKey]struct{})
-	addPair := func(k takeoverKey) {
-		if _, ok := seenPair[k]; !ok {
-			seenPair[k] = struct{}{}
-			cancelPairs = append(cancelPairs, k)
-		}
-	}
+func (b *Bot) expireTakeover(key takeoverKey, entry *takeoverEntry) {
 	b.takeovers.mu.Lock()
-	for k, ent := range b.takeovers.active {
-		if ent.timer != nil {
-			timers = append(timers, ent.timer)
-		}
-		addPair(k)
-		delete(b.takeovers.active, k)
+	if b.takeovers.active[key] != entry {
+		b.takeovers.mu.Unlock()
+		return
 	}
-	for k, n := range b.takeovers.inFlight {
-		if n > 0 {
-			addPair(k)
-		}
-	}
-	for k, set := range b.takeovers.execKeys {
-		for sk := range set {
-			keys = append(keys, sk)
-		}
-		addPair(k)
-		delete(b.takeovers.execKeys, k)
-	}
+	b.endWindowLocked(key, entry)
 	b.takeovers.mu.Unlock()
-
-	for _, t := range timers {
-		t.Stop()
-	}
-	if evictSessions {
-		for _, k := range cancelPairs {
-			if b.sched != nil {
-				b.sched.CancelUser(k.chatID, k.userID)
-			}
-		}
-		if b.engine != nil {
-			seenKey := make(map[string]struct{}, len(keys)+len(cancelPairs)*3)
-			for _, sk := range keys {
-				seenKey[sk] = struct{}{}
-				b.engine.EvictSession(sk)
-			}
-			for _, k := range cancelPairs {
-				for _, ag := range []string{"codex", "claude", "opencode"} {
-					sk := k.chatID + ":" + k.userID + ":" + ag + ":exec"
-					if _, ok := seenKey[sk]; !ok {
-						seenKey[sk] = struct{}{}
-						b.engine.EvictSession(sk)
-					}
-				}
-			}
-		}
-	}
+	b.evictExecSessions(key)
+	slog.Info("admin group takeover expired", "chat", key.chatID, "user", key.userID)
 }
 
 func (b *Bot) activateTakeover(chatID, userID string, duration time.Duration) time.Time {
-	now := b.now()
-	expiresAt := now.Add(duration)
-	k := takeoverKey{chatID: chatID, userID: userID}
-
+	key := takeoverKey{chatID, userID}
+	entry := &takeoverEntry{id: rand.Text(), expiresAt: b.now().Add(duration)}
 	b.takeovers.mu.Lock()
 	if b.takeovers.active == nil {
 		b.takeovers.active = make(map[takeoverKey]*takeoverEntry)
 	}
-	if old, ok := b.takeovers.active[k]; ok && old.timer != nil {
-		old.timer.Stop()
+	old := b.takeovers.active[key]
+	if old != nil {
+		b.endWindowLocked(key, old)
 	}
-	b.takeovers.seq++
-	seq := b.takeovers.seq
-	ent := &takeoverEntry{
-		seq:       seq,
-		expiresAt: expiresAt,
-	}
-	ent.timer = time.AfterFunc(duration, func() {
-		expired := false
-		b.takeovers.mu.Lock()
-		if cur, ok := b.takeovers.active[k]; ok && cur.seq == seq {
-			delete(b.takeovers.active, k)
-			expired = true
-		}
-		b.takeovers.mu.Unlock()
-		if expired {
-			slog.Warn("admin group takeover expired", "chat", chatID, "user", userID)
-			b.evictExecSessions(chatID, userID)
-		}
-	})
-	b.takeovers.active[k] = ent
+	entry.timer = time.AfterFunc(duration, func() { b.expireTakeover(key, entry) })
+	b.takeovers.active[key] = entry
 	b.takeovers.mu.Unlock()
-	return expiresAt
+	if old != nil {
+		b.evictExecSessions(key)
+	}
+	return entry.expiresAt
 }
 
-func (b *Bot) deactivateTakeover(chatID, userID string) bool {
-	k := takeoverKey{chatID: chatID, userID: userID}
-	var oldTimer *time.Timer
-	existed := false
-	hasInFlight := false
+func (b *Bot) takeoverWindow(chatID, userID string) *takeoverEntry {
+	key := takeoverKey{chatID, userID}
 	b.takeovers.mu.Lock()
-	if ent, ok := b.takeovers.active[k]; ok {
-		oldTimer = ent.timer
-		delete(b.takeovers.active, k)
-		existed = true
-	}
-	if b.takeovers.inFlight[k] > 0 {
-		hasInFlight = true
-	}
+	entry := b.takeovers.active[key]
 	b.takeovers.mu.Unlock()
-	if oldTimer != nil {
-		oldTimer.Stop()
+	if entry != nil && !b.now().Before(entry.expiresAt) {
+		b.expireTakeover(key, entry)
+		return nil
 	}
-	if hasInFlight && b.sched != nil {
-		b.sched.CancelUser(chatID, userID)
-	}
-	b.evictExecSessions(chatID, userID)
-	return existed
+	return entry
 }
 
 func (b *Bot) takeoverRemaining(chatID, userID string) (time.Duration, time.Time, bool) {
-	if chatID == "" || userID == "" {
-		return 0, time.Time{}, false
+	if entry := b.takeoverWindow(chatID, userID); entry != nil {
+		return entry.expiresAt.Sub(b.now()), entry.expiresAt, true
 	}
-	k := takeoverKey{chatID: chatID, userID: userID}
-	now := b.now()
-	var expiredTimer *time.Timer
-	var expiredNow bool
-
-	b.takeovers.mu.Lock()
-	ent, ok := b.takeovers.active[k]
-	if !ok {
-		b.takeovers.mu.Unlock()
-		return 0, time.Time{}, false
-	}
-	rem := ent.expiresAt.Sub(now)
-	exp := ent.expiresAt
-	if rem <= 0 {
-		expiredTimer = ent.timer
-		delete(b.takeovers.active, k)
-		expiredNow = true
-	}
-	b.takeovers.mu.Unlock()
-
-	if expiredTimer != nil {
-		expiredTimer.Stop()
-	}
-	if expiredNow {
-		b.evictExecSessions(chatID, userID)
-		return 0, time.Time{}, false
-	}
-	return rem, exp, true
+	return 0, time.Time{}, false
 }
 
 func (b *Bot) isTakeoverActive(chatID, userID string) bool {
-	_, _, ok := b.takeoverRemaining(chatID, userID)
-	return ok
+	return b.takeoverWindow(chatID, userID) != nil
 }
 
 func (b *Bot) validateExecCommand(msg *wecom.IncomingMessage, arg string, isAdmin bool) (string, string, bool) {

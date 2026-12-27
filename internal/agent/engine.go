@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,9 +56,16 @@ func (e *Engine) Get(name string) (Adapter, error) {
 	a, ok := e.adapters[norm]
 	e.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("不支持的 Agent 引擎 %q（可选：codex / claude / opencode）", name)
+		return nil, fmt.Errorf("不支持的 Agent 引擎 %q（可选：%s）", name, strings.Join(e.Names(), " / "))
 	}
 	return a, nil
+}
+
+// Names returns the registered adapters in stable display order.
+func (e *Engine) Names() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return slices.Clone(e.order)
 }
 
 func (e *Engine) DisplayName(name string) string {
@@ -95,6 +103,14 @@ func (e *Engine) EvictUser(chatID, userID string) {
 
 func (e *Engine) EvictChat(chatID string) {
 	e.pool.EvictPrefix(chatID + ":")
+}
+
+func (e *Engine) RetireSessions(chatID, userID string) {
+	prefix := chatID + ":"
+	if userID != "" {
+		prefix += userID + ":"
+	}
+	e.pool.evictPrefix(prefix, false)
 }
 
 func (e *Engine) EvictUserAllChats(userID string) int {

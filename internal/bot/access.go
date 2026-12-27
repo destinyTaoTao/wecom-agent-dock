@@ -1,15 +1,18 @@
 package bot
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
 
@@ -312,4 +315,44 @@ func generateRotatedPairCode(previous string) (string, error) {
 		}
 	}
 	return generatePairCode()
+}
+
+type activeAccess struct {
+	valid  func() bool
+	cancel context.CancelFunc
+}
+
+// Check after registering too: a reload may finish between capturing the
+// original policy and registering this turn. Never invoke callbacks under cfgMu.
+func (b *Bot) watchAccess(parent context.Context, valid func() bool) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	check := &activeAccess{valid, cancel}
+	b.cfgMu.Lock()
+	if b.accessChecks == nil {
+		b.accessChecks = map[*activeAccess]struct{}{}
+	}
+	b.accessChecks[check] = struct{}{}
+	b.cfgMu.Unlock()
+	if !valid() {
+		cancel()
+	}
+	return ctx, func() {
+		cancel()
+		b.cfgMu.Lock()
+		delete(b.accessChecks, check)
+		b.cfgMu.Unlock()
+	}
+}
+
+func sameScopedPolicy(a, b *config.Config) bool {
+	return a.GroupMode == b.GroupMode && a.ProjectRoot == b.ProjectRoot &&
+		a.WorkOnlyEnabled() == b.WorkOnlyEnabled() &&
+		slices.Equal(a.DelegableSkills, b.DelegableSkills) &&
+		slices.Equal(a.PrivilegedSkills, b.PrivilegedSkills) &&
+		slices.Equal(a.TrustedSkillExcludePrefixes, b.TrustedSkillExcludePrefixes) &&
+		slices.Equal(a.TrustedDropEnvVars, b.TrustedDropEnvVars) &&
+		slices.Equal(a.TrustedStateDirs, b.TrustedStateDirs) &&
+		reflect.DeepEqual(a.ReadOnlyMCP, b.ReadOnlyMCP) &&
+		reflect.DeepEqual(a.ReadOnlySkills, b.ReadOnlySkills) &&
+		reflect.DeepEqual(a.Repos, b.Repos)
 }

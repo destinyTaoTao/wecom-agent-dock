@@ -36,7 +36,7 @@ func (b *Bot) executeTurn(
 	isAdmin bool,
 	forceFresh bool,
 	adminElevated bool,
-	elevatedMode string,
+	elevatedMode, authorizationID string,
 ) {
 	cfg, historicalDropEnvVars := b.configAndDroppedEnvVars()
 	room := b.room(msg.ChatID)
@@ -56,16 +56,15 @@ func (b *Bot) executeTurn(
 	if adminElevated {
 		sessionAgent = effAgent + ":exec"
 		audit.Agent = sessionAgent
-		// One-shot /exec must leave zero privileged warm process behind after completion
-		// unless an explicit /takeover window is currently active for this admin.
-		if elevatedMode == "exec" {
-			defer func() {
-				if !b.isTakeoverActive(msg.ChatID, msg.UserID) {
-					b.evictExecSessions(msg.ChatID, msg.UserID)
-				}
-			}()
-		}
 	}
+	recoveryKey := sessionAgent
+	if adminElevated {
+		recoveryKey += ":" + authorizationID
+	}
+	caps := b.engine.Capabilities(effAgent)
+	scopedTurn := (msg.ChatType == "group" && !adminElevated) || !isAdmin
+	trustedGroup := !adminElevated && cfg.IsTrustedGroupMode() && msg.ChatType == "group" && caps.SupportsTrustedGroup
+
 	// Limit invalidation to changes in the actual access policy. A model-only
 	// reload must not discard an answer that has already been computed.
 	sameAccess := func() bool {
@@ -76,16 +75,16 @@ func (b *Bot) executeTurn(
 		if current.GroupMode != cfg.GroupMode || !reflect.DeepEqual(current.Access, cfg.Access) {
 			return false
 		}
-		if !slices.Equal(current.DelegableSkills, cfg.DelegableSkills) ||
-			!slices.Equal(current.PrivilegedSkills, cfg.PrivilegedSkills) ||
-			!slices.Equal(current.TrustedSkillExcludePrefixes, cfg.TrustedSkillExcludePrefixes) {
+		if scopedTurn && !sameScopedPolicy(current, cfg) {
 			return false
 		}
 		if adminElevated && !current.AdminGroupTakeover {
 			return false
 		}
-		return true
+		return isAdmin || (b.allowBotUser(msg.BotName, msg.UserID) && (msg.ChatType == "group" || b.allowDM(msg.UserID, false)))
 	}
+	slotCtx, stopWatching := b.watchAccess(slotCtx, sameAccess)
+	defer stopWatching()
 	finish := func(status, text string) {
 		audit.Status = status
 		audit.DurationMS = time.Since(startedAt).Milliseconds()
@@ -105,8 +104,11 @@ func (b *Bot) executeTurn(
 			if !curAdmin || !b.config().AdminGroupTakeover {
 				return nil, false
 			}
-			if elevatedMode == "takeover" && !b.isTakeoverActive(msg.ChatID, msg.UserID) {
-				return nil, false
+			if elevatedMode == "takeover" {
+				window := b.takeoverWindow(msg.ChatID, msg.UserID)
+				if window == nil || window.id != authorizationID {
+					return nil, false
+				}
 			}
 		}
 		if !curAdmin && !b.allowBotUser(msg.BotName, msg.UserID) {
@@ -134,6 +136,18 @@ func (b *Bot) executeTurn(
 		finish("timeout", "排队等待超时，尚未调用模型，请稍后重试。")
 		return
 	}
+	var grantedSkills []string
+	if trustedGroup {
+		var releaseGrants func()
+		var err error
+		slotCtx, grantedSkills, releaseGrants, err = b.bindGrantedSkills(slotCtx, cfg, msg.ChatID, msg.UserID)
+		if err != nil {
+			finish("error", "无法核验本群技能授权，请联系管理员。")
+			return
+		}
+		defer releaseGrants()
+	}
+
 	turnCtx, cancel := context.WithTimeout(slotCtx, timeout)
 	log = log.With("queue_ms", waited.Milliseconds())
 	log.Info("turn started", "agent", effAgent)
@@ -171,8 +185,8 @@ func (b *Bot) executeTurn(
 	// A recovery command participates in the same FIFO and authorization checks.
 	recoverCmd := strings.TrimSpace(msg.Text)
 	resumeOnly := false
-	if !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && (recoverCmd == "/last" || recoverCmd == "/continue" || recoverCmd == "继续") {
-		text, pending, err := b.store.Recovery(msg.ChatID, msg.UserID, sessionAgent)
+	if elevatedMode != "exec" && !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && (recoverCmd == "/last" || recoverCmd == "/continue" || recoverCmd == "继续") {
+		text, pending, err := b.store.Recovery(msg.ChatID, msg.UserID, recoveryKey)
 		if err != nil {
 			finish("error", "读取历史答案失败。")
 			return
@@ -182,7 +196,7 @@ func (b *Bot) executeTurn(
 			if err == nil {
 				room.mu.Lock()
 				if _, ok := valid(); ok {
-					_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
+					_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
 				}
 				room.mu.Unlock()
 			}
@@ -377,15 +391,6 @@ func (b *Bot) executeTurn(
 	}
 	sort.Strings(protectedDirs)
 
-	caps := b.engine.Capabilities(effAgent)
-	scopedTurn := (msg.ChatType == "group" && !adminElevated) || !isAdmin
-	trustedGroup := !adminElevated && cfg.IsTrustedGroupMode() && msg.ChatType == "group" && caps.SupportsTrustedGroup
-
-	var grantedSkills []string
-	if trustedGroup {
-		grantedSkills = b.effectiveGrantedSkills(cfg, msg.ChatID, msg.UserID)
-	}
-
 	// Single-pass disk read for CONTEXT.md, FAQ.md, docs/ filenames, and unified hash.
 	ctxBundle := b.ws.ReadContextBundle(msg.ChatID)
 	contextMD := ctxBundle.ContextMD
@@ -417,9 +422,6 @@ func (b *Bot) executeTurn(
 	// or dropping ThreadID. Only path, security policy, role/access, or skill
 	// delegation changes invalidate boundary.
 	sessionKey := store.SessionKey(msg.ChatID, msg.UserID, sessionAgent)
-	if adminElevated {
-		b.recordExecSession(msg.ChatID, msg.UserID, sessionKey)
-	}
 	if forceFresh {
 		b.engine.EvictUser(msg.ChatID, msg.UserID)
 		if _, err := b.store.DeleteUserSessions(msg.ChatID, msg.UserID); err != nil {
@@ -453,6 +455,7 @@ func (b *Bot) executeTurn(
 		access.raw,
 		trustedGroup,
 		adminElevated,
+		authorizationID,
 		caps.SupportsScopedMCP,
 		caps.SupportsTrustedGroup,
 		g.DefaultEnv,
@@ -579,19 +582,23 @@ func (b *Bot) executeTurn(
 		GrantedSkills:        grantedSkills,
 		DocNames:             ctxBundle.DocNames,
 		StateDirs:            cfg.TrustedStateDirs,
-		OnPreview:            func(s string) { stream.UpdatePreview(replyText(s)) },
-		NoReplay:             resumeOnly,
-		Agent:                effAgent,
-		SessionKey:           sessionKey,
-		ThreadID:             threadID,
-		Model:                g.Model,
-		WorkDir:              workDir,
-		GroupDir:             groupDir,
-		ExtraDirs:            extraDirs,
-		ProtectedDirs:        protectedDirs,
-		SkillDirs:            skillDirs,
-		ImagePaths:           imgPaths,
-		FilePaths:            filePaths,
+		OnPreview: func(s string) {
+			if turnCtx.Err() == nil && sameAccess() {
+				stream.UpdatePreview(replyText(s))
+			}
+		},
+		NoReplay:      resumeOnly,
+		Agent:         effAgent,
+		SessionKey:    sessionKey,
+		ThreadID:      threadID,
+		Model:         g.Model,
+		WorkDir:       workDir,
+		GroupDir:      groupDir,
+		ExtraDirs:     extraDirs,
+		ProtectedDirs: protectedDirs,
+		SkillDirs:     skillDirs,
+		ImagePaths:    imgPaths,
+		FilePaths:     filePaths,
 		PromptInput: agent.PromptInput{
 			ProjectNames:     projectNames,
 			CurrentSkill:     currentSkill,
@@ -642,13 +649,19 @@ func (b *Bot) executeTurn(
 	// A new question supersedes a prior automatic recovery suggestion; /last
 	// remains available until that earlier answer expires.
 	if !resumeOnly {
-		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
+		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
 	}
 
 	// Step C: Execute via unified Agent Engine (handles warm pool, fallback, and stale-session retry).
+	if _, ok := valid(); !ok || turnCtx.Err() != nil {
+		finish("cancelled", "会话或权限已变更，未调用模型。")
+		return
+	}
 	execStartedAt := time.Now()
 	res, runErr := b.engine.RunTurn(turnCtx, req, func(stage string) {
-		stream.UpdateStage(replyText(stage))
+		if turnCtx.Err() == nil && sameAccess() {
+			stream.UpdateStage(replyText(stage))
+		}
 	})
 	release()
 	execDuration := time.Since(execStartedAt)
@@ -660,6 +673,11 @@ func (b *Bot) executeTurn(
 	}
 	if res != nil && res.ToolCalls > 0 {
 		log.Info("tool results", "agent", effAgent, "tools", res.Tools, "calls", res.ToolCalls, "returned", res.ToolReturns, "failed", res.ToolFailures, "unconfirmed", res.ToolCalls-res.ToolReturns-res.ToolFailures)
+	}
+	if errors.Is(context.Cause(turnCtx), errExpiredGrant) {
+		b.engine.EvictSession(sessionKey)
+		finish("cancelled", "🔒 本轮技能授权已到期或撤销，排查已停止。请重新提问以使用当前可用的工具。")
+		return
 	}
 	if runErr == nil && turnCtx.Err() != nil {
 		runErr = turnCtx.Err()
@@ -685,6 +703,10 @@ func (b *Bot) executeTurn(
 			audit.Status = "timeout"
 			audit.ErrorMsg = "turn timeout"
 			reply = fmt.Sprintf("⏱️ 本次排查超过 %d 秒超时已自动中止。建议缩小排查范围或附上具体单号/TraceId 后重试。", cfg.Concurrency.TurnTimeoutSeconds)
+		case errors.Is(slotCtx.Err(), context.Canceled) && elevatedMode == "takeover" && !b.isTakeoverActive(msg.ChatID, msg.UserID):
+			audit.Status = "cancelled"
+			audit.ErrorMsg = "takeover ended"
+			reply = "接管已结束，已停止本轮执行。请先核对已完成的操作。"
 		case errors.Is(slotCtx.Err(), context.Canceled):
 			audit.Status = "cancelled"
 			audit.ErrorMsg = "cancelled"
@@ -700,7 +722,7 @@ func (b *Bot) executeTurn(
 				reply += " " + audit.ErrorMsg
 			}
 		}
-		if canContinue {
+		if canContinue && elevatedMode != "exec" {
 			reply += " 可在 30 分钟内发 /continue 续接。"
 		}
 		if audit.Status == "partial" || audit.Status == "error" {
@@ -752,8 +774,10 @@ func (b *Bot) executeTurn(
 		cleanAnswer += "\n\n> " + evidenceLine
 	}
 	cleanAnswer = replyText(cleanAnswer)
-	if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, sessionAgent, cleanAnswer, true); err != nil {
-		log.Warn("cannot cache answer for recovery")
+	if elevatedMode != "exec" {
+		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, recoveryKey, cleanAnswer, true); err != nil {
+			log.Warn("cannot cache answer for recovery")
+		}
 	}
 	room.mu.Unlock()
 	deliverText := cleanAnswer
@@ -767,7 +791,9 @@ func (b *Bot) executeTurn(
 		if msg.ChatType == "group" {
 			hint = "追问直接 @我，换话题发「新问题」"
 		}
-		if adminElevated {
+		if elevatedMode == "exec" {
+			hint = "单次执行已结束"
+		} else if adminElevated {
 			hint = "独立高权会话，发 `/takeover off` 退出接管"
 		}
 		warmBadge := ""
@@ -815,7 +841,7 @@ func (b *Bot) executeTurn(
 		if _, ok := valid(); !ok {
 			return
 		}
-		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
+		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
 		if !adminElevated {
 			_ = b.store.SaveRecentReply(&store.RecentReply{
 				StreamID:  stream.StreamID(),

@@ -1,7 +1,9 @@
 package bot
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -42,10 +44,19 @@ type skillGrantTimerEntry struct {
 	timer     *time.Timer
 }
 
+var errExpiredGrant = errors.New("skill grant expired or revoked")
+
+type grantedRun struct {
+	chatID, userID string
+	skills         []string
+	cancel         context.CancelCauseFunc
+}
+
 type skillGrantManager struct {
-	mu     sync.Mutex
-	seq    uint64
-	timers map[skillGrantTimerKey]*skillGrantTimerEntry
+	running map[*grantedRun]struct{}
+	mu      sync.Mutex
+	seq     uint64
+	timers  map[skillGrantTimerKey]*skillGrantTimerEntry
 }
 
 func skillGrantKey(chatID string) string {
@@ -90,7 +101,9 @@ func (b *Bot) loadActiveSkillGrants(chatID string) ([]skillGrant, error) {
 	}
 	b.skillGrants.mu.Lock()
 	grants, pruned, err := b.readActiveSkillGrantsLocked(chatID)
-	b.armSkillGrantTimersLocked(chatID, grants)
+	if err == nil {
+		b.armSkillGrantTimersLocked(chatID, grants)
+	}
 	b.skillGrants.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -146,6 +159,21 @@ func (b *Bot) writeSkillGrantsLocked(chatID string, grants []skillGrant) error {
 }
 
 func (b *Bot) armSkillGrantTimersLocked(chatID string, grants []skillGrant) {
+	// Also cover expiry found lazily by a reader before the timer fires.
+	// Overlapping group and personal grants can independently keep a skill live.
+	for run := range b.skillGrants.running {
+		if run.chatID != chatID {
+			continue
+		}
+		for _, name := range run.skills {
+			if !slices.ContainsFunc(grants, func(g skillGrant) bool {
+				return (g.UserID == "" || g.UserID == run.userID) && strings.EqualFold(g.Skill, name)
+			}) {
+				run.cancel(errExpiredGrant)
+				break
+			}
+		}
+	}
 	if b.skillGrants.timers == nil {
 		b.skillGrants.timers = make(map[skillGrantTimerKey]*skillGrantTimerEntry)
 	}
@@ -166,7 +194,7 @@ func (b *Bot) armSkillGrantTimersLocked(chatID string, grants []skillGrant) {
 		} else if ok && cur.timer != nil {
 			cur.timer.Stop()
 		}
-		delay := time.Unix(g.ExpiresAt, 0).Sub(now) + 50*time.Millisecond
+		delay := time.Unix(g.ExpiresAt, 0).Sub(now)
 		if delay < time.Millisecond {
 			delay = time.Millisecond
 		}
@@ -203,19 +231,22 @@ func (b *Bot) onSkillGrantExpired(tk skillGrantTimerKey, seq uint64, g skillGran
 		return
 	}
 	delete(b.skillGrants.timers, tk)
-	if b.store != nil {
-		if active, pruned, err := b.readActiveSkillGrantsLocked(tk.chatID); err == nil && pruned {
+	active, pruned, err := b.readActiveSkillGrantsLocked(tk.chatID)
+	if err == nil {
+		if pruned {
 			_ = b.writeSkillGrantsLocked(tk.chatID, active)
+		}
+		b.armSkillGrantTimersLocked(tk.chatID, active)
+	} else {
+		for run := range b.skillGrants.running {
+			if run.chatID == tk.chatID {
+				run.cancel(errExpiredGrant)
+			}
 		}
 	}
 	b.skillGrants.mu.Unlock()
-
 	if b.engine != nil {
-		if tk.userID == "" {
-			b.engine.EvictChat(tk.chatID)
-		} else {
-			b.engine.EvictUser(tk.chatID, tk.userID)
-		}
+		b.engine.RetireSessions(tk.chatID, tk.userID)
 	}
 	slog.Info("skill grant expired; evicted warm sessions",
 		"chat", tk.chatID, "user", tk.userID, "skill", g.Skill)
@@ -234,16 +265,46 @@ func isSkillDelegableUnderConfig(cfg *config.Config, skill string) bool {
 	return config.MatchSkillPattern(skill, cfg.DelegableSkills)
 }
 
-// effectiveGrantedSkills returns the sorted, deduplicated active delegated skill
-// names valid for (chatID, userID) under the current config's delegable_skills rules.
+// Bind a task to the exact grants observed when it starts. Registration and
+// grant changes share a mutex, so no revoke can slip between read and dispatch.
+func (b *Bot) bindGrantedSkills(ctx context.Context, cfg *config.Config, chatID, userID string) (context.Context, []string, func(), error) {
+	if len(cfg.DelegableSkills) == 0 {
+		return ctx, nil, func() {}, nil
+	}
+	b.skillGrants.mu.Lock()
+	defer b.skillGrants.mu.Unlock()
+	active, _, err := b.readActiveSkillGrantsLocked(chatID)
+	if err != nil {
+		return ctx, nil, nil, err
+	}
+	b.armSkillGrantTimersLocked(chatID, active)
+	skills := grantedSkillNames(cfg, active, userID)
+	if len(skills) == 0 {
+		return ctx, nil, func() {}, nil
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	run := &grantedRun{chatID, userID, skills, cancel}
+	if b.skillGrants.running == nil {
+		b.skillGrants.running = make(map[*grantedRun]struct{})
+	}
+	b.skillGrants.running[run] = struct{}{}
+	return ctx, skills, func() {
+		b.skillGrants.mu.Lock()
+		delete(b.skillGrants.running, run)
+		b.skillGrants.mu.Unlock()
+		cancel(nil)
+	}, nil
+}
+
 func (b *Bot) effectiveGrantedSkills(cfg *config.Config, chatID, userID string) []string {
-	if cfg == nil || len(cfg.DelegableSkills) == 0 || chatID == "" {
-		return nil
-	}
 	grants, err := b.loadActiveSkillGrants(chatID)
-	if err != nil || len(grants) == 0 {
+	if err != nil {
 		return nil
 	}
+	return grantedSkillNames(cfg, grants, userID)
+}
+
+func grantedSkillNames(cfg *config.Config, grants []skillGrant, userID string) []string {
 	seen := make(map[string]struct{}, len(grants))
 	out := make([]string, 0, len(grants))
 	for _, g := range grants {
@@ -431,10 +492,8 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 	b.armSkillGrantTimersLocked(msg.ChatID, active)
 	b.skillGrants.mu.Unlock()
 
-	// Evict target user's idle/active warm session when user-scoped so the grant
-	// takes effect immediately; group-wide grants naturally rotate via boundary on next turn.
-	if b.engine != nil && targetUser != "" {
-		b.engine.EvictUser(msg.ChatID, targetUser)
+	if b.engine != nil {
+		b.engine.RetireSessions(msg.ChatID, targetUser)
 	}
 
 	scopeLabel := "全群成员"
@@ -518,25 +577,19 @@ func (b *Bot) handleRevokeCommand(msg *wecom.IncomingMessage, arg string) string
 	b.armSkillGrantTimersLocked(msg.ChatID, kept)
 	b.skillGrants.mu.Unlock()
 
-	// Advance g.Epoch, cancel affected in-flight turns, and evict warm sessions.
-	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
-	if err != nil {
-		return "❌ 撤销已写入但更新群会话代次失败：" + err.Error()
-	}
-	g.Epoch++
-	if err := b.store.UpsertGroup(g); err != nil {
-		return "❌ 撤销已写入但保存群状态失败：" + err.Error()
-	}
-
-	if targetUser == "" || removedGroupWide {
-		b.sched.CancelChat(msg.ChatID)
-		if b.engine != nil {
-			b.engine.EvictChat(msg.ChatID)
-		}
-	} else {
-		b.sched.CancelUser(msg.ChatID, targetUser)
-		if b.engine != nil {
-			b.engine.EvictUser(msg.ChatID, targetUser)
+	// A queued request resolves the latest policy on admission. Already
+	// running tasks were cancelled above only if they lost a required grant.
+	if b.engine != nil {
+		if removedGroupWide {
+			b.engine.RetireSessions(msg.ChatID, "")
+		} else {
+			retired := map[string]bool{}
+			for _, grant := range removed {
+				if !retired[grant.UserID] {
+					b.engine.RetireSessions(msg.ChatID, grant.UserID)
+					retired[grant.UserID] = true
+				}
+			}
 		}
 	}
 

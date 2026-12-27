@@ -616,15 +616,15 @@ func TestSkillGrantsIsolationExpiryRevokeAndPersistence(t *testing.T) {
 		t.Fatalf("bob expected [ops-deploy], got %v", rBobG1After.GrantedSkills)
 	}
 
-	// 6. Revoking advances g.Epoch++ and immediately removes grant.
+	// 6. Revoking a personal grant leaves other users and the group generation unchanged.
 	gPre, _ := st.GetGroup("g1")
 	sendMsg(b, tr, "g1", "group", "admin1", "sg-rev1", "/撤销技能 ops-api-test @alice", "")
 	if !strings.Contains(tr.latest(), "已撤销") {
 		t.Fatalf("revoke failed: %q", tr.latest())
 	}
 	gPost, _ := st.GetGroup("g1")
-	if gPost.Epoch <= gPre.Epoch {
-		t.Fatalf("expected /revoke to advance g.Epoch, before=%d after=%d", gPre.Epoch, gPost.Epoch)
+	if gPost.Epoch != gPre.Epoch {
+		t.Fatalf("personal /revoke invalidated the group, before=%d after=%d", gPre.Epoch, gPost.Epoch)
 	}
 	sendMsg(b, tr, "g1", "group", "alice", "sg-t6", "查一下", "")
 	callsMu.Lock()

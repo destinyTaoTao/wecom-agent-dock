@@ -31,6 +31,8 @@ type botRuntimeConfig struct {
 }
 
 type Bot struct {
+	reloadMu           sync.Mutex
+	accessChecks       map[*activeAccess]struct{} // guarded by cfgMu
 	cfgMu              sync.RWMutex
 	credentialFilter   *strings.Replacer
 	cfg                *config.Config
@@ -136,6 +138,8 @@ func (b *Bot) configAndDroppedEnvVars() (*config.Config, []string) {
 // ReloadConfig reloads non-connection settings from config.yaml on disk without
 // dropping live WeCom WebSocket sessions.
 func (b *Bot) ReloadConfig() (string, error) {
+	b.reloadMu.Lock()
+	defer b.reloadMu.Unlock()
 	b.cfgMu.RLock()
 	path := b.cfgPath
 	cur := b.cfg
@@ -246,7 +250,16 @@ func (b *Bot) ReloadConfig() (string, error) {
 	b.credentialFilter = credentialFilter(fresh, nextLiveBots)
 	b.cfg = fresh
 	b.liveBots = nextLiveBots
+	checks := make([]*activeAccess, 0, len(b.accessChecks))
+	for check := range b.accessChecks {
+		checks = append(checks, check)
+	}
 	b.cfgMu.Unlock()
+	for _, check := range checks {
+		if !check.valid() {
+			check.cancel()
+		}
+	}
 	b.grants.reset()
 
 	var revokedAdmins []string
@@ -686,7 +699,11 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		return
 	}
 
-	if !adminElevated && isGroup && isAdmin && b.isTakeoverActive(msg.ChatID, msg.UserID) {
+	var window *takeoverEntry
+	if !adminElevated && isGroup && isAdmin {
+		window = b.takeoverWindow(msg.ChatID, msg.UserID)
+	}
+	if window != nil {
 		if !b.IsAdmin(msg.UserID) || !b.config().AdminGroupTakeover {
 			b.deactivateTakeover(msg.ChatID, msg.UserID)
 		} else if msg.FromVoice || msg.HasQuote || msg.HasMedia() {
@@ -798,8 +815,10 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	var admitted bool
 	var batch *pendingMedia
 
+	var authorizationID string
 	if adminElevated {
-		releaseElevated := b.beginElevatedTurn(msg.ChatID, msg.UserID)
+		var releaseElevated func()
+		ctx, authorizationID, releaseElevated = b.beginElevatedTurn(ctx, takeoverKey{msg.ChatID, msg.UserID}, window)
 		defer releaseElevated()
 	}
 
@@ -824,7 +843,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			}
 		},
 		func(slotCtx context.Context) {
-			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode)
+			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode, authorizationID)
 		},
 	)
 

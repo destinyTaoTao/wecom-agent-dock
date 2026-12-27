@@ -408,6 +408,12 @@ func (p *SessionPool) Evict(sessionKey string) {
 // EvictPrefix closes and removes all warm sessions whose key starts with prefix
 // (e.g. "<chat_id>:" on /off, /init, /dir, or "<chat_id>:<user_id>:" on /reset).
 func (p *SessionPool) EvictPrefix(prefix string) int {
+	return p.evictPrefix(prefix, true)
+}
+
+// Retiring a policy closes idle processes. A running job has its own
+// authorization lifetime and must not be interrupted by another user's grant.
+func (p *SessionPool) evictPrefix(prefix string, interrupt bool) int {
 	if p == nil || prefix == "" {
 		return 0
 	}
@@ -416,6 +422,9 @@ func (p *SessionPool) EvictPrefix(prefix string) int {
 	for k, e := range p.entries {
 		if strings.HasPrefix(k, prefix) {
 			e.stale = true
+			if e.inUse && !interrupt {
+				continue
+			}
 			delete(p.entries, k)
 			closing = append(closing, e.session)
 			p.evictions.Add(1)
