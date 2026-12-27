@@ -715,6 +715,11 @@ func (c *Config) ValidateForRun() error {
 		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || (u.Scheme != "https" && u.Scheme != "http") || len(server.Tools) == 0 {
 			return errors.New("config: read_only_mcp needs an HTTP endpoint and explicit tools")
 		}
+		for _, tool := range server.Tools {
+			if UnsafeMCPTool(tool) {
+				return fmt.Errorf("config: %s.%s is not allowed in read_only_mcp", name, tool)
+			}
+		}
 		seenTools := map[string]bool{}
 		for _, tool := range append(append([]string{}, server.Tools...), server.DisabledTools...) {
 			if seenTools[tool] {

@@ -127,3 +127,27 @@ func isDigits(s string) bool {
 func wordByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '$'
 }
+
+// Custom providers may expose SQL under other, explicitly allowlisted names.
+// Never treat a renamed SQL argument as an opaque free-form query.
+func checkSQLArguments(tool string, args map[string]any) (bool, string) {
+	isSQL := tool == "sql" || strings.HasSuffix(tool, "-sql") || strings.HasSuffix(tool, "-sql-query") || tool == "sql-query"
+	seen := false
+	for key, value := range args {
+		k := strings.ToLower(strings.ReplaceAll(key, "_", ""))
+		if k == "sql" || k == "sqlstatement" || k == "sqlquery" || isSQL && (k == "query" || k == "statement") {
+			if seen {
+				return false, "ambiguous SQL arguments"
+			}
+			seen = true
+			q, _ := value.(string)
+			if ok, why := checkReadQuery(q); !ok {
+				return false, why
+			}
+		}
+	}
+	if isSQL && !seen {
+		return false, "missing SQL query"
+	}
+	return true, ""
+}

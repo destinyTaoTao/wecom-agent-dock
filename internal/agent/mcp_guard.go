@@ -42,15 +42,32 @@ type trackedToolsListEntry struct {
 // (via Last-Event-ID and JSON-RPC id) isolated per proxy route and Mcp-Session-Id.
 type mcpToolsListTracker struct {
 	mu      sync.Mutex
+	blocked map[string]bool                  // restrictive capability hints, bounded by the allowlist
 	byEvent map[string]trackedToolsListEntry // key: sessionID + "\x00" + eventID
 	byRPC   map[string]trackedToolsListEntry // key: sessionID + "\x00" + rpcIDKey
 }
 
 func newMCPToolsListTracker() *mcpToolsListTracker {
 	return &mcpToolsListTracker{
+		blocked: make(map[string]bool),
 		byEvent: make(map[string]trackedToolsListEntry),
 		byRPC:   make(map[string]trackedToolsListEntry),
 	}
+}
+
+// An untrusted hint may restrict a route but must never grant a capability.
+// Keep explicit warnings for the lifetime of the route, including SSE resumes.
+func (t *mcpToolsListTracker) blockedTool(name string, annotations map[string]any) bool {
+	unsafe := annotations["readOnlyHint"] == false || annotations["destructiveHint"] == true
+	if t == nil {
+		return unsafe
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if unsafe {
+		t.blocked[name] = true
+	}
+	return t.blocked[name]
 }
 
 func canonicalRPCIDKey(id any) string {
@@ -338,7 +355,7 @@ func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.Read
 			writeMCPDenied(w, nil, "request body exceeds size limit or failed to read")
 			return
 		}
-		payload, reqID, method, reason, ok := checkedMCPDetailed(raw, svc)
+		payload, reqID, method, reason, ok := checkedMCPRequest(raw, svc, tracker)
 		if !ok {
 			writeMCPDenied(w, reqID, reason)
 			return
@@ -418,6 +435,7 @@ func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.Read
 				_ = ctrl.Flush()
 			}
 			opts := sseFilterOpts{
+				tracker:       tracker,
 				mode:          sseModeStrictToolsList,
 				svc:           svc,
 				maxEventBytes: maxToolsListBytes,
@@ -448,7 +466,7 @@ func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.Read
 			http.Error(w, "invalid or oversized MCP tools/list response", http.StatusBadGateway)
 			return
 		}
-		filtered, ok := filterToolsListMessage(rawResp, svc)
+		filtered, ok := filterToolsListMessage(rawResp, svc, tracker)
 		if !ok {
 			http.Error(w, "invalid MCP tools/list response", http.StatusBadGateway)
 			return
@@ -486,6 +504,7 @@ func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.Read
 			effSessionID = respSessionID
 		}
 		opts := sseFilterOpts{
+			tracker:          tracker,
 			mode:             sseModeGetStream,
 			svc:              svc,
 			maxEventBytes:    maxToolsListBytes,
@@ -576,7 +595,7 @@ func filterToolsListResponse(raw []byte, contentType string, svc config.ReadOnly
 		}
 		return out.Bytes()
 	}
-	if rewritten, ok := filterToolsListMessage(raw, svc); ok {
+	if rewritten, ok := filterToolsListMessage(raw, svc, nil); ok {
 		return rewritten
 	}
 	return nil
@@ -607,6 +626,7 @@ const (
 )
 
 type sseFilterOpts struct {
+	tracker          *mcpToolsListTracker
 	mode             sseFilterMode
 	svc              config.ReadOnlyServer
 	maxEventBytes    int
@@ -705,7 +725,7 @@ func streamFilteredMCPSSE(w io.Writer, ensureHeaders, flush func(), r io.Reader,
 		var filtered []byte
 		var ok bool
 		if opts.mode == sseModeStrictToolsList {
-			filtered, ok = filterToolsListMessage(payload, opts.svc)
+			filtered, ok = filterToolsListMessage(payload, opts.svc, opts.tracker)
 		} else {
 			filtered, ok = filterGetSSEMessage(payload, opts)
 		}
@@ -826,7 +846,7 @@ func filterGetSSEMessage(raw []byte, opts sseFilterOpts) ([]byte, bool) {
 			}
 		}
 		if isTracked || looksLikeToolsList {
-			return filterToolsListJSON(raw, opts.svc)
+			return filterToolsListJSON(raw, opts.svc, opts.tracker)
 		}
 		out, err := json.Marshal(msg)
 		return out, err == nil
@@ -842,7 +862,7 @@ func filterGetSSEMessage(raw []byte, opts sseFilterOpts) ([]byte, bool) {
 	return nil, false
 }
 
-func filterToolsListMessage(raw []byte, svc config.ReadOnlyServer) ([]byte, bool) {
+func filterToolsListMessage(raw []byte, svc config.ReadOnlyServer, tracker *mcpToolsListTracker) ([]byte, bool) {
 	var msg map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -850,7 +870,7 @@ func filterToolsListMessage(raw []byte, svc config.ReadOnlyServer) ([]byte, bool
 		return nil, false
 	}
 	if _, hasResult := msg["result"]; hasResult {
-		return filterToolsListJSON(raw, svc)
+		return filterToolsListJSON(raw, svc, tracker)
 	}
 	if _, hasError := msg["error"]; hasError {
 		out, err := json.Marshal(msg)
@@ -863,7 +883,7 @@ func filterToolsListMessage(raw []byte, svc config.ReadOnlyServer) ([]byte, bool
 	return nil, false
 }
 
-func filterToolsListJSON(raw []byte, svc config.ReadOnlyServer) ([]byte, bool) {
+func filterToolsListJSON(raw []byte, svc config.ReadOnlyServer, tracker *mcpToolsListTracker) ([]byte, bool) {
 	var msg map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -882,8 +902,11 @@ func filterToolsListJSON(raw []byte, svc config.ReadOnlyServer) ([]byte, bool) {
 	for _, item := range tools {
 		tm, _ := item.(map[string]any)
 		name, _ := tm["name"].(string)
-		if name != "" && slices.Contains(svc.Tools, name) && !slices.Contains(svc.DisabledTools, name) {
-			kept = append(kept, item)
+		if name != "" && slices.Contains(svc.Tools, name) && !slices.Contains(svc.DisabledTools, name) && !config.UnsafeMCPTool(name) {
+			hints, _ := tm["annotations"].(map[string]any)
+			if !tracker.blockedTool(name, hints) {
+				kept = append(kept, item)
+			}
 		}
 	}
 	result["tools"] = kept
@@ -902,6 +925,10 @@ func checkedMCP(raw []byte, svc config.ReadOnlyServer) ([]byte, bool) {
 }
 
 func checkedMCPDetailed(raw []byte, svc config.ReadOnlyServer) ([]byte, any, string, string, bool) {
+	return checkedMCPRequest(raw, svc, nil)
+}
+
+func checkedMCPRequest(raw []byte, svc config.ReadOnlyServer, tracker *mcpToolsListTracker) ([]byte, any, string, string, bool) {
 	var msg map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -927,16 +954,19 @@ func checkedMCPDetailed(raw []byte, svc config.ReadOnlyServer) ([]byte, any, str
 			}
 		}
 		name, _ := p["name"].(string)
-		if !slices.Contains(svc.Tools, name) || slices.Contains(svc.DisabledTools, name) {
+		if !slices.Contains(svc.Tools, name) || slices.Contains(svc.DisabledTools, name) || config.UnsafeMCPTool(name) || tracker.blockedTool(name, nil) {
 			return nil, reqID, method, "tool not permitted by read-only policy: " + name, false
 		}
-		tool := strings.ReplaceAll(strings.ToLower(name), "_", "-")
+		tool := config.MCPToolName(name)
+		args, _ := p["arguments"].(map[string]any)
+		if p["arguments"] != nil && args == nil {
+			return nil, reqID, method, "tool arguments must be an object", false
+		}
 		if strings.HasSuffix(tool, "execute-sql") || strings.HasSuffix(tool, "get-query-plan") {
 			key := "sql"
 			if strings.HasSuffix(tool, "get-query-plan") {
 				key = "sql_statement"
 			}
-			args, _ := p["arguments"].(map[string]any)
 			query, _ := args[key].(string)
 			if len(args) != 1 {
 				return nil, reqID, method, "SQL tool accepts only the " + key + " argument", false
@@ -944,6 +974,8 @@ func checkedMCPDetailed(raw []byte, svc config.ReadOnlyServer) ([]byte, any, str
 			if ok, why := checkReadQuery(query); !ok {
 				return nil, reqID, method, why, false
 			}
+		} else if ok, why := checkSQLArguments(tool, args); !ok {
+			return nil, reqID, method, why, false
 		}
 	default:
 		return nil, reqID, method, "unsupported JSON-RPC method", false
