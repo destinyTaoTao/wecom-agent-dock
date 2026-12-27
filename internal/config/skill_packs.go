@@ -22,6 +22,7 @@ type skillPack struct {
 	Version int `yaml:"version"`
 	Skills  map[string]struct {
 		CodeSHA256 string                  `yaml:"code_sha256"`
+		Journal    string                  `yaml:"journal"`
 		Actions    map[string]TrustedQuery `yaml:"actions"`
 	} `yaml:"skills"`
 }
@@ -81,7 +82,7 @@ func (c *Config) ImportSkillPack(path string) error {
 			if _, found := merged[name]; found || q.Skill != "" || q.CodeSHA256 != "" || len(merged) >= 128 {
 				return errors.New("duplicate action, redundant skill/code_sha256 or more than 128 actions")
 			}
-			q.Skill, q.CodeSHA256 = skill, def.CodeSHA256
+			q.Skill, q.CodeSHA256, q.Journal = skill, def.CodeSHA256, def.Journal
 			merged[name] = q
 		}
 	}
@@ -107,6 +108,7 @@ type QueryParam struct {
 var (
 	codeHash      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	adapterScript = regexp.MustCompile(`^adapters/[A-Za-z0-9_-]+/scripts/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py$`)
+	journalPath   = regexp.MustCompile(`^(state|references)/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md$`)
 	packField     = regexp.MustCompile(`\{([a-z][a-z0-9_]{0,31})\}`)
 	packFlag      = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9-]{0,40}$`)
 	packName      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,126}$`)
@@ -139,6 +141,9 @@ func (p QueryParam) accepts(v string) bool {
 }
 
 func (q TrustedQuery) validatePackAction() error {
+	if q.Journal != "" && (!journalPath.MatchString(q.Journal) || !filepath.IsLocal(filepath.FromSlash(q.Journal)) || len(q.Journal) > 128) {
+		return errors.New("journal requires a fixed relative Markdown path under state/ or references/")
+	}
 	if !codeHash.MatchString(q.CodeSHA256) || len(q.Params) > 24 {
 		return errors.New("invalid code_sha256 or too many parameters")
 	}

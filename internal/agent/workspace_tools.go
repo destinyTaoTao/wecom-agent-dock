@@ -27,6 +27,7 @@ const (
 // A warm process may span many messages, but its file capability lasts
 // exactly one SendTurn. Expose a read-only snapshot to concurrent MCP calls.
 type turnFiles struct {
+	journal        journalProofs
 	tables         *tableScope
 	larkIdentity   string
 	receipts       queryReceipts

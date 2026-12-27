@@ -11,6 +11,7 @@ import (
 const samplePack = `version: 1
 skills:
   diagnose:
+    journal: state/learning/notes.md
     code_sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     actions:
       logs:
@@ -47,7 +48,7 @@ func TestSkillPackImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := c.TrustedQueries["logs"]
-	if len(c.TrustedQueries) != 2 || q.Skill != "diagnose" || !c.TrustedQueries["detail"].AdminOnly || q.CodeSHA256 != strings.Repeat("a", 64) {
+	if len(c.TrustedQueries) != 2 || q.Journal != "state/learning/notes.md" || q.Skill != "diagnose" || !c.TrustedQueries["detail"].AdminOnly || q.CodeSHA256 != strings.Repeat("a", 64) {
 		t.Fatal("incomplete pack")
 	}
 	in := map[string]string{"env": "test1", "pod": "app-01"}
@@ -83,6 +84,9 @@ func TestSkillPackImport(t *testing.T) {
 	}
 	for _, s := range []string{
 		samplePack + "\n---\nversion: 1", strings.Replace(samplePack, "version: 1", "version: 2", 1),
+		strings.Replace(samplePack, "state/learning/notes.md", "../SKILL.md", 1),
+		strings.Replace(samplePack, "state/learning/notes.md", "scripts/notes.py", 1),
+		strings.Replace(samplePack, "state/learning/notes.md", "state/../sample.md", 1),
 		strings.Replace(samplePack, "code_sha256", "unknown", 1), strings.Replace(samplePack, "aaaa", "xx", 1),
 		strings.Replace(samplePack, "--level", "-x; --next", 1), strings.Replace(samplePack, "type: name", "type: trace", 1),
 		strings.Replace(samplePack, "adapters/logs", "adapters/..", 1), strings.Replace(samplePack, "values: [test1, test2]", "values: []", 1),

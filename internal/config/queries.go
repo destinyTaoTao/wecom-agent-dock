@@ -19,6 +19,7 @@ type TrustedQuery struct {
 	CodeSHA256   string                `yaml:"code_sha256"`
 	Params       map[string]QueryParam `yaml:"params"`
 	AdminOnly    bool                  `yaml:"admin_only"`
+	Journal      string                `yaml:"-"`
 	ReportStatus bool                  `yaml:"report_status"`
 	OutputJSON   bool                  `yaml:"output_json"`
 }
@@ -63,7 +64,7 @@ func (q TrustedQuery) Validate() error {
 	if q.CodeSHA256 != "" {
 		return q.validatePackAction()
 	}
-	if len(q.Params) != 0 || q.OutputJSON || q.ReportStatus {
+	if len(q.Params) != 0 || q.OutputJSON || q.ReportStatus || q.Journal != "" {
 		return errors.New("config: typed parameters and output_json require code_sha256")
 	}
 	for _, arg := range q.Args {

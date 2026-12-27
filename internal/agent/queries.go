@@ -42,6 +42,7 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 			}
 		}
 	}
+	journals := map[string]journalBinding{}
 	scopes := queryScopes(r.ReadOnlyMCP)
 	for name, q := range r.TrustedQueries {
 		dir := visible[q.Skill]
@@ -53,6 +54,10 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 			continue
 		}
 		tool := "query_" + name
+		journal, canLearn := r.journalBinding(dir, tool, q, params)
+		if canLearn {
+			journals[tool] = journal
+		}
 		tools[tool] = localTool{
 			description: "Read-only entry for " + q.Skill + " (" + q.Script + "). " + q.Description,
 			required:    q.Fields(), optional: q.OptionalFields(), params: params,
@@ -68,9 +73,15 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 				if producers[name] {
 					record = turn.receipts.begin(receiptKey(name, q, values))
 				}
+				if canLearn {
+					turn.journal.observe(tool, "")
+				}
 				text, err := runSkillQuery(ctx, id, tool, dir, q, values, drop)
 				if turn != active.active.Load() {
 					return "", fs.ErrPermission
+				}
+				if err == nil && canLearn {
+					turn.journal.observe(tool, text)
 				}
 				if err == nil && record != nil {
 					record(text)
@@ -79,6 +90,7 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 			},
 		}
 	}
+	addJournalTools(tools, active, id, drop, journals)
 }
 
 func skillCommand(dir string, q config.TrustedQuery, values map[string]string) (string, []string, error) {
@@ -260,6 +272,11 @@ func queryWarnings(cfg *config.Config, checkScopes bool) []string {
 		if _, err := skillEntry(dir, q); err != nil {
 			warns = append(warns, "查询 "+name+" 的脚本不可用，请核对路径。")
 			continue
+		}
+		if q.Journal != "" {
+			if _, e := skillEntry(dir, config.TrustedQuery{Script: journalScript}); e != nil {
+				warns = append(warns, "技能 "+q.Skill+" 缺少独立的 knowledge_store.py，个人笔记不可用。")
+			}
 		}
 		if q.CodeSHA256 != "" {
 			if _, ok := hashes[dir]; !ok {

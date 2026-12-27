@@ -19,6 +19,7 @@ import (
 const localServer = "dock_read"
 
 type localTool struct {
+	localState         bool
 	description        string
 	params             map[string]config.QueryParam
 	required, optional []string
@@ -62,7 +63,7 @@ func (t localTool) schema(name string) map[string]any {
 	}
 	return map[string]any{"name": name, "description": t.description,
 		"inputSchema": map[string]any{"type": "object", "properties": props, "required": append([]string{}, t.required...), "additionalProperties": false},
-		"annotations": map[string]bool{"readOnlyHint": true, "destructiveHint": false}}
+		"annotations": map[string]bool{"readOnlyHint": !t.localState, "destructiveHint": false}}
 }
 
 func (tools localTools) serve(w http.ResponseWriter, req *http.Request, svc config.ReadOnlyServer) {
