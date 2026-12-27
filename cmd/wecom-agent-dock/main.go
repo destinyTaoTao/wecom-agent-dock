@@ -231,7 +231,7 @@ func cmdCheck(args []string) int {
 			fmt.Printf("[MISS] Agent %-8s 不可用: %s\n", c.Name, c.Error)
 		}
 	}
-	for _, warn := range agent.QueryWarnings(cfg) {
+	for _, warn := range append(agent.ScopedWarnings(cfg, available), agent.QueryWarnings(cfg)...) {
 		fmt.Println("[WARN]", warn)
 	}
 	if warn := windowsCodexIsolationWarning(runtime.GOOS, cfg, available); warn != "" {
@@ -249,7 +249,7 @@ func cmdCheck(args []string) int {
 			return 1
 		}
 	}
-	fmt.Printf("结果：检测到 %d/%d 个可用 Agent CLI。\n", len(available), len(checks))
+	fmt.Printf("结果：%d/%d 个 Agent CLI 通过本机检查。尚未验证企微连接、模型登录和外部工具权限。\n", len(available), len(checks))
 	return 0
 }
 

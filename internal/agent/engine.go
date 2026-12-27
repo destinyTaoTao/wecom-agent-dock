@@ -153,10 +153,12 @@ func (e *Engine) snapshot() []Adapter {
 
 func (e *Engine) CheckAll(ctx context.Context) []CheckStatus {
 	list := e.snapshot()
-	out := make([]CheckStatus, 0, len(list))
-	for _, a := range list {
-		out = append(out, a.Check(ctx))
+	out := make([]CheckStatus, len(list))
+	var wg sync.WaitGroup
+	for i, a := range list {
+		wg.Go(func() { out[i] = a.Check(ctx) })
 	}
+	wg.Wait()
 	return out
 }
 

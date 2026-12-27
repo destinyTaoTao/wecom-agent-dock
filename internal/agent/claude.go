@@ -61,7 +61,8 @@ func (a *ClaudeAdapter) Capabilities() Capabilities {
 }
 
 func (a *ClaudeAdapter) Check(ctx context.Context) CheckStatus {
-	return CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	st := CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	return checkFlags(ctx, st, "", "--tools", "--strict-mcp-config", "--setting-sources", "--restricted", "--disable-slash-commands", "--permission-prompts", "--exclude-dynamic-system-prompt-sections")
 }
 
 func (a *ClaudeAdapter) effectiveModel(req TurnRequest) string {

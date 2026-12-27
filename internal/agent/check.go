@@ -1,0 +1,97 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+)
+
+// Verify the actual CLI surface, including the separate resume subcommand.
+// Never start a model or relax a missing safety flag for older binaries.
+func checkFlags(ctx context.Context, st CheckStatus, command string, flags ...string) CheckStatus {
+	if !st.Available {
+		return st
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	args := append(strings.Fields(command), "--help")
+	text, err := runBoundedLookup(ctx, st.Binary, "", args, nil, nil)
+	if err != nil {
+		st.Available = false
+		st.Error = "无法读取 " + strings.Join(args, " ") + "，请检查 CLI 安装与版本。"
+		return st
+	}
+	words := strings.Fields(text)
+	for _, flag := range flags {
+		if !slices.Contains(words, flag) {
+			st.Available = false
+			st.Error = "CLI 帮助中缺少 " + strings.TrimSpace(command+" "+flag) + "，请核对版本。"
+			break
+		}
+	}
+	return st
+}
+
+// ScopedWarnings checks only local artifacts. Keychain credentials and
+// remote model entitlements cannot be confirmed by a filesystem probe.
+func ScopedWarnings(cfg *config.Config, available map[string]bool) []string {
+	user, err := os.UserHomeDir()
+	if err != nil {
+		return []string{"无法定位用户主目录，请确认服务的运行账号。"}
+	}
+	has := func(path string) bool {
+		st, e := os.Stat(path)
+		return e == nil && st.Mode().IsRegular() && st.Size() > 0
+	}
+	var warnings []string
+	needLinks := false
+	if available["codex"] {
+		root := cfg.Agents.Codex.CodexHome
+		if root == "" {
+			root = filepath.Join(user, ".codex")
+		}
+		login := has(filepath.Join(root, "auth.json"))
+		needLinks = login || cfg.IsTrustedGroupMode()
+		if !login && os.Getenv("OPENAI_API_KEY") == "" {
+			warnings = append(warnings, "Codex 群聊未检测到 auth.json 或 OPENAI_API_KEY，请用运行账号确认登录。")
+		}
+	}
+	if available["claude"] {
+		login := has(filepath.Join(user, ".claude", ".credentials.json"))
+		needLinks = needLinks || login || cfg.IsTrustedGroupMode()
+		if cfg.Agents.Claude.UseModelSettings {
+			if _, err := readSafeClaudeModelEnv(user, false); err != nil {
+				warnings = append(warnings, "Claude Code 已启用 use_model_settings，但 "+err.Error()+"。使用 CLI 自带登录时可关闭此项。")
+			}
+		} else if !login && os.Getenv("ANTHROPIC_API_KEY") == "" && os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
+			warnings = append(warnings, "Claude Code 未检测到登录文件或认证环境变量。请确认系统钥匙串，使用 settings.json 的模型认证时开启 use_model_settings。")
+		}
+	}
+	if needLinks {
+		if err := checkLinks(cfg.DataDir); err != nil {
+			warnings = append(warnings, err.Error())
+		}
+	}
+	return warnings
+}
+
+func checkLinks(base string) error {
+	dir, err := os.MkdirTemp(base, ".link-check-")
+	if err != nil {
+		return errors.New("无法在数据目录创建临时文件，请检查写入权限。")
+	}
+	defer os.RemoveAll(dir)
+	sub := filepath.Join(dir, "directory")
+	file := filepath.Join(dir, "file")
+	if os.Mkdir(sub, 0700) != nil || os.WriteFile(file, nil, 0600) != nil ||
+		os.Symlink("file", file+"-link") != nil || os.Symlink("directory", sub+"-link") != nil {
+		return errors.New("无法在数据目录建立登录或技能引用，请核对运行账号的文件和目录符号链接权限。")
+	}
+	return nil
+}

@@ -54,7 +54,10 @@ func (a *CodexAdapter) Capabilities() Capabilities {
 }
 
 func (a *CodexAdapter) Check(ctx context.Context) CheckStatus {
-	return CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	st := CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	common := []string{"--strict-config", "--ignore-rules", "--disable", "--json"}
+	st = checkFlags(ctx, st, "exec", append(common, "--no-subagents")...)
+	return checkFlags(ctx, st, "exec resume", common...)
 }
 
 func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
