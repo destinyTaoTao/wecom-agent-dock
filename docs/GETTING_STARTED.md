@@ -448,7 +448,7 @@ wecom-cli auth init
 | 完整构建 | 将 `check` 改为 `all`。项目使用 `CGO_ENABLED=0` 和纯 Go SQLite |
 | 本机 CLI 回环 | 安装两套 CLI，在临时终端设置 `WECOM_AGENT_DOCK_LOOPBACK_SMOKE=1`，执行 `go test -count=1 -run 'TestScopedCLIWithLoopbackProvider\|TestGateway.*InstalledCLIs' ./internal/agent ./internal/bot`。本机模拟模型与企微服务，验证两种 CLI 的五路并发、同人排队、重复回调及线程隔离 |
 | OpenCode 可选回环 | 安装 v2，沿用回环开关，执行 `go test -count=1 -run TestOpenCodeInstalledLoopback ./internal/agent`。验证只开放本地工具，拒绝其他用户的附件，允许读取当前项目 |
-| 真实模型抽测 | 仅在同意消耗额度后，在独立终端设置 `WECOM_AGENT_DOCK_NATIVE_SMOKE=1`，执行 `go test -count=1 -run '^TestNativeSkillAndMCP$' ./internal/agent`。使用本机模型登录、虚构技能和回环 MCP，不向企微发消息 |
+| 真实模型抽测 | 仅在同意消耗额度后，在独立终端设置 `WECOM_AGENT_DOCK_NATIVE_SMOKE=1`，执行 `go test -count=1 -run '^TestNativeSkillAndMCP$' ./internal/agent`。使用本机模型登录、虚构技能、Python、回环 MCP 和模拟飞书 CLI，验证双引擎按技能参考文档完成多步查询和原会话续问。不向企微发消息 |
 | 打包 | Windows 执行 `.\scripts\package.ps1`，macOS 执行 `CGO_ENABLED=0 go run ./scripts` |
 
 打包器从公开文件清单创建副本，再运行检查、测试和跨平台编译。`dist/wecom-agent-dock-版本号/` 包含源码 ZIP、Windows ZIP、两个 macOS tar.gz 和 `SHA256SUMS.txt`。同版本再次打包可用 `-OutputDir` 或 `-out` 指定新父目录。发布前核对许可证、第三方声明、示例与压缩包内容。交叉编译后仍需在目标系统验收。

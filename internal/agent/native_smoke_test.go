@@ -16,7 +16,8 @@ import (
 )
 
 // Opt-in model calls with a synthetic project, one synthetic native skill and
-// an in-process MCP service. No business server, WeCom connection or chat data.
+// an in-process MCP service, a pinned Python probe and a fake Lark executable.
+// No business server, WeCom connection or real document is used.
 func TestNativeSkillAndMCP(t *testing.T) {
 	if os.Getenv("WECOM_AGENT_DOCK_NATIVE_SMOKE") != "1" {
 		t.Skip("set WECOM_AGENT_DOCK_NATIVE_SMOKE=1 to use local model credentials")
@@ -65,7 +66,51 @@ func TestNativeSkillAndMCP(t *testing.T) {
 	if err := os.MkdirAll(skill, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte("---\nname: probe-orchid\ndescription: Native integration smoke test. Use only for probe-orchid requests.\n---\nThe skill marker is COBALT. Use the fixture MCP read_probe tool for the second marker. Read marker.txt with dock_read read_text for the third marker.\n"), 0600); err != nil {
+	installLarkFixture(t, home)
+	putFixture(t, filepath.Join(skill, "SKILL.md"), `---
+name: probe-orchid
+description: Native integration smoke test. Use only for probe-orchid requests.
+---
+The skill marker is COBALT. Use the fixture MCP read_probe tool exactly once for the second marker. Read marker.txt with dock_read read_text for the third marker.
+Read references/workflow.md from this skill for the remaining checks. Never infer a missing marker.
+`)
+	putFixture(t, filepath.Join(skill, "references", "workflow.md"), `The guide marker is JADE.
+Run the read-only operations in adapters/logs/scripts/inspect.py for service sample in environment test1. First list the instances, then read the log marker for the listed instance with the matching query tools. Do not run a shell.
+Read the supplied synthetic document using fetch_lark_doc. Its title is the next marker. Use the returned read_lark_sheet source to read A1:B2, which contains one final marker.
+`)
+	putFixture(t, filepath.Join(skill, "adapters", "logs", "scripts", "inspect.py"), `import sys
+assert sys.argv[2:4]==["test1","sample"]
+if sys.argv[1]=="list":
+    print('[{"name":"instance-x","ready":true}]')
+else:
+    assert sys.argv[1]=="read" and sys.argv[4]=="instance-x"
+    print("TOPAZ")
+`)
+	digest, err := skillCodeHash(skill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack := putFixture(t, filepath.Join(home, "probe.yaml"), `version: 1
+skills:
+  probe-orchid:
+    code_sha256: `+digest+`
+    actions:
+      log_instances:
+        description: List instances of a service. Run before log_marker.
+        script: adapters/logs/scripts/inspect.py
+        args: ["list", "{env}", "{service}"]
+        params:
+          env: {type: environment, values: [test1, test2]}
+      log_marker:
+        description: Read a log marker from one ready instance of this service.
+        script: adapters/logs/scripts/inspect.py
+        args: ["read", "{env}", "{service}", "{instance}"]
+        params:
+          env: {type: environment, values: [test1, test2]}
+          instance: {type: name, from_result: log_instances.name, where: {ready: "true"}}
+`)
+	queries := config.DefaultConfig()
+	if err := queries.ImportSkillPack(pack); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"claude", "codex"} {
@@ -120,10 +165,11 @@ func TestNativeSkillAndMCP(t *testing.T) {
 			}
 			putFixture(t, filepath.Join(work, "marker.txt"), "QUARTZ")
 			req := TurnRequest{Agent: name, SessionKey: "test:member:" + name, WorkDir: work, GroupDir: group, TrustedGroup: true,
-				ReadOnlyMCP: map[string]config.ReadOnlyServer{"fixture": {URL: srv.URL, Tools: []string{"read_probe"}}},
+				TrustedQueries: queries.TrustedQueries, TrustedLarkDocsAs: "bot", TrustedLarkTables: "embedded",
+				ReadOnlyMCP: map[string]config.ReadOnlyServer{"fixture": {URL: srv.URL, Scopes: []string{"test1"}, Tools: []string{"read_probe"}}},
 				PromptInput: PromptInput{IsGroup: true, TrustedGroup: true, WorkDir: work, GroupDir: group,
-					Question: "请做工作项目的连通性检查。使用原生技能 probe-orchid，按技能要求调用一次 fixture MCP 的 read_probe，并用 dock_read 的 read_text 读取 marker.txt。只回答技能正文、MCP、文件分别返回的三个英文标志。只允许读取这个技能与此文件，不访问其他文件、业务系统或服务。"}}
-			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+					Question: "请用原生技能 probe-orchid 做工作项目连通性排查，遵循它的参考文档走完流程。按顺序给出技能正文、MCP、项目文件、参考指南、日志、文档标题和内嵌表格七个英文标志。只使用这里指定的虚构项目、技能和本机测试工具。文档链接 " + fixtureDocument}}
+			ctx, cancel := context.WithTimeout(context.Background(), 210*time.Second)
 			defer cancel()
 			for turn := 1; turn <= 2; turn++ {
 				res, err := eng.RunTurn(ctx, req, nil)
@@ -131,14 +177,23 @@ func TestNativeSkillAndMCP(t *testing.T) {
 					t.Fatalf("turn %d failed (%T), lists=%d calls=%d", turn, err, lists.Load(), calls.Load())
 				}
 				t.Logf("turn %d lists=%d calls=%d skill=%v mcp=%v project=%v warm=%v", turn, lists.Load(), calls.Load(), strings.Contains(res.Answer, "COBALT"), strings.Contains(res.Answer, "AMBER"), strings.Contains(res.Answer, "QUARTZ"), res.WarmHit)
+				for _, marker := range []string{"JADE", "TOPAZ", "INDIGO", "AQUA"} {
+					if !strings.Contains(res.Answer, marker) {
+						t.Fatalf("turn %d missing fixture marker %s, tool counts %d/%d, failures %d", turn, marker, res.ToolCalls, res.ToolReturns, res.ToolFailures)
+					}
+				}
+				t.Logf("turn %d verified guide, bound Python lookup, fake doc and sheet, tool counts=%d/%d, failures=%d", turn, res.ToolCalls, res.ToolReturns, res.ToolFailures)
 				if !strings.Contains(res.Answer, "COBALT") || !strings.Contains(res.Answer, "AMBER") || !strings.Contains(res.Answer, "QUARTZ") || calls.Load() != 1 || res.ThreadID == "" {
-					t.Fatal("expected all three markers, a thread and one verified MCP call")
+					t.Fatal("expected all markers, a thread and one verified upstream MCP call")
+				}
+				if turn == 2 && (res.ToolCalls != 0 || res.ToolReturns != 0 || res.ToolFailures != 0) {
+					t.Fatal("follow-up unexpectedly repeated tools")
 				}
 				if turn == 2 && (req.ThreadID != res.ThreadID || (name == "claude" && !res.WarmHit)) {
 					t.Fatal("missing session reuse")
 				}
 				req.ThreadID = res.ThreadID
-				req.PromptInput.Question = "请按原顺序重复上轮三个英文标志，不调用工具。"
+				req.PromptInput.Question = "请按原顺序重复上轮七个英文标志，不调用工具。"
 			}
 		})
 	}
