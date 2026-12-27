@@ -123,7 +123,7 @@ func TestFinalACKAndReconnect(t *testing.T) {
 	if connections.Load() < 2 {
 		t.Fatal("ambiguous ACK did not reset connection")
 	}
-	confirmed, total, err := c.SendMarkdownConfirmed(ctx, "room", strings.Repeat("答", 1200))
+	confirmed, total, err := c.SendMarkdownConfirmed(ctx, ReplyContext{ChatID: "room", ChatType: "group"}, strings.Repeat("答", 7900), "stream")
 	if err != nil || confirmed != total || total < 2 {
 		t.Fatalf("%d/%d %v", confirmed, total, err)
 	}

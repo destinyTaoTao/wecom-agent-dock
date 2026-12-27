@@ -49,7 +49,7 @@ func (t *timedTransport) ReplyStreamFrame(_ context.Context, rctx ReplyContext, 
 	return nil
 }
 
-func (t *timedTransport) SendMarkdownConfirmed(_ context.Context, _, content string) (int, int, error) {
+func (t *timedTransport) SendMarkdownConfirmed(_ context.Context, _ ReplyContext, content, _ string) (int, int, error) {
 	t.mu.Lock()
 	t.sentMsgs = append(t.sentMsgs, content)
 	t.mu.Unlock()
@@ -243,7 +243,7 @@ func TestStreamResponderRespectsQuotaAndInFlightUpdate(t *testing.T) {
 		t.Fatalf("Finish failed: %v", err)
 	}
 
-	// 2. OutboundPacer still hard-caps progress frames within WeCom's 20/min budget (15 progress + 5 reserved).
+	// 2. OutboundPacer still hard-caps progress frames within a custom 20/min budget (15 progress + 5 reserved).
 	pacer := NewOutboundPacer(20, 900)
 	trQ := &timedTransport{pacer: pacer}
 	cfgQ := StreamConfig{

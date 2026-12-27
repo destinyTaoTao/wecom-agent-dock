@@ -113,7 +113,7 @@ func (f *fakeTransport) ReplyStreamFrame(_ context.Context, _ ReplyContext, stre
 	return nil
 }
 
-func (f *fakeTransport) SendMarkdownConfirmed(_ context.Context, _, content string) (int, int, error) {
+func (f *fakeTransport) SendMarkdownConfirmed(_ context.Context, _ ReplyContext, content, _ string) (int, int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.sentMsgs = append(f.sentMsgs, content)

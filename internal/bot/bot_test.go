@@ -30,7 +30,7 @@ func (m *mockTransport) ReplyStreamFrame(_ context.Context, _ wecom.ReplyContext
 	return nil
 }
 
-func (m *mockTransport) SendMarkdownConfirmed(_ context.Context, _, content string) (int, int, error) {
+func (m *mockTransport) SendMarkdownConfirmed(_ context.Context, _ wecom.ReplyContext, content, _ string) (int, int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.replies = append(m.replies, content)

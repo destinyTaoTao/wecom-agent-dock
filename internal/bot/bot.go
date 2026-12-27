@@ -910,9 +910,13 @@ func (b *Bot) newStreamResponder(ctx context.Context, tr wecom.Transport, msg *w
 	cfg := b.config()
 	progressInterval := time.Duration(cfg.Concurrency.ProgressIntervalSeconds) * time.Second
 	snap := b.sched.Stats(msg.ChatID)
+	window := time.Duration(cfg.Concurrency.BackgroundAfterSeconds) * time.Second
+	if window <= 0 {
+		window = wecom.DefaultStreamWindow
+	}
 	streamCfg := wecom.StreamConfig{
-		StreamWindow:      wecom.DefaultStreamWindow,
-		StreamGraceWindow: wecom.DefaultStreamGraceWindow,
+		StreamWindow:      window,
+		StreamGraceWindow: window + (wecom.DefaultStreamGraceWindow - wecom.DefaultStreamWindow),
 		StreamDetachGuard: wecom.DefaultStreamDetachGuard,
 		ProgressInterval:  progressInterval,
 		MinUpdateSpacing:  wecom.AdaptiveUpdateSpacing(snap.ActiveInChat + 1),
@@ -940,6 +944,12 @@ func (b *Bot) quickReply(ctx context.Context, tr wecom.Transport, rctx wecom.Rep
 	c, cancel := context.WithTimeout(ctx, wecom.DefaultReplyTimeout)
 	defer cancel()
 	content = b.replyText(content, true)
+	if len(wecom.RepairBoldFlanking(wecom.RedactSecrets(content))) > wecom.DefaultMaxStreamBytes {
+		if _, _, err := tr.SendMarkdownConfirmed(c, rctx, content, ""); err != nil {
+			slog.Warn("long command reply failed", "chat_id", rctx.ChatID, "err", err)
+		}
+		return
+	}
 	id := fmt.Sprintf("cmd_%d", time.Now().UnixNano())
 	if err := tr.ReplyStreamFrame(c, rctx, id, content, true, false); err != nil {
 		slog.Warn("quick reply failed", "chat_id", rctx.ChatID, "err", err)

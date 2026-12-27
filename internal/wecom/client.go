@@ -11,7 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 )
@@ -23,7 +22,7 @@ const (
 	wsAckTimeout     = 6 * time.Second
 	wsPartWaitBudget = 90 * time.Second
 	wsReconnectWait  = 20 * time.Second
-	wsChunkMaxBytes  = 2000 - utf8.UTFMax + 1
+	wsChunkMaxBytes  = 20480 // UTF-8 bytes per Markdown or stream content field
 	wsMaxMessageAge  = 10 * time.Minute
 )
 
@@ -79,7 +78,7 @@ func NewClient(opts ClientOptions) *Client {
 		opts:     opts,
 		tails:    make(map[[2]string]chan struct{}),
 		onlineCh: make(chan struct{}),
-		pacer:    NewOutboundPacer(20, 900),
+		pacer:    NewOutboundPacer(0, 0),
 	}
 }
 
@@ -372,10 +371,13 @@ func (c *Client) handleMsgCallback(frame Frame) {
 		}
 	}
 	chatID := strings.TrimSpace(body.ChatID)
+	if body.ChatType != "single" && body.ChatType != "group" || strings.TrimSpace(body.From.UserID) == "" || strings.TrimSpace(body.MsgID) == "" {
+		return
+	}
 	if body.ChatType == "group" && chatID == "" {
 		return
 	}
-	if chatID == "" {
+	if body.ChatType == "single" {
 		chatID = body.From.UserID
 	}
 	rctx := ReplyContext{
@@ -628,12 +630,12 @@ func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, stream
 	if rctx.ReqID == "" || streamID == "" || content == "" {
 		return errors.New("wecom: invalid stream reply parameters")
 	}
-	if finish {
+	if finish && !rctx.statusOnly {
 		if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
 			return err
 		}
 	}
-	if !finish {
+	if !finish || rctx.statusOnly {
 		if !c.Connected() {
 			return errOffline
 		}
@@ -670,9 +672,17 @@ func (c *Client) ReplyText(ctx context.Context, rctx ReplyContext, content strin
 	return c.ReplyStreamFrame(ctx, rctx, c.nextReqID("reply"), content, true, false)
 }
 
-// SendMarkdownConfirmed sends proactive markdown messages via aibot_send_msg,
-// chunked safely under WeCom's 2000-byte limit with per-chunk ACK verification.
-func (c *Client) SendMarkdownConfirmed(ctx context.Context, chatID, content string) (int, int, error) {
+// SendMarkdownConfirmed explicitly addresses the callback's conversation.
+// The last part carries the original feedback ID after a stream detaches.
+func (c *Client) SendMarkdownConfirmed(ctx context.Context, target ReplyContext, content, feedbackID string) (int, int, error) {
+	chatID, kind := target.ChatID, 2
+	switch target.ChatType {
+	case "single":
+		chatID, kind = target.UserID, 1
+	case "group":
+	default:
+		return 0, 0, errors.New("wecom: missing proactive recipient type")
+	}
 	if chatID == "" || content == "" {
 		return 0, 0, errors.New("wecom: invalid proactive send parameters")
 	}
@@ -685,15 +695,18 @@ func (c *Client) SendMarkdownConfirmed(ctx context.Context, chatID, content stri
 			return i, len(parts), err
 		}
 		reqID := c.nextReqID("aibot_send_msg")
+		markdown := map[string]any{"content": part}
+		if i == len(parts)-1 && feedbackID != "" {
+			markdown["feedback"] = map[string]string{"id": feedbackID}
+		}
 		frame := map[string]any{
 			"cmd":     "aibot_send_msg",
 			"headers": map[string]string{"req_id": reqID},
 			"body": map[string]any{
-				"chatid":  chatID,
-				"msgtype": "markdown",
-				"markdown": map[string]string{
-					"content": part,
-				},
+				"chatid":    chatID,
+				"chat_type": kind,
+				"msgtype":   "markdown",
+				"markdown":  markdown,
 			},
 		}
 		partCtx, cancel := context.WithTimeout(ctx, wsPartWaitBudget)

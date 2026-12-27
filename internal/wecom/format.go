@@ -288,7 +288,9 @@ func SplitByBytes(s string, maxBytes int) []string {
 		if openHeader, closeFence, inFence := trailingOpenFence(chunk); inFence && rest != "" {
 			closer := "\n" + closeFence
 			reopen := openHeader + "\n"
-			if len(closer)+len(reopen)+8 < maxBytes {
+			// Repeating a very long fence header could consume the whole
+			// next part and prevent the splitter from ever advancing.
+			if len(reopen) < maxBytes/2 && len(closer)+len(reopen)+8 < maxBytes {
 				if len(chunk)+len(closer) > maxBytes {
 					cut = semanticCut(s, maxBytes-len(closer))
 					chunk = s[:cut]
@@ -297,7 +299,7 @@ func SplitByBytes(s string, maxBytes int) []string {
 					closer = "\n" + closeFence
 					reopen = openHeader + "\n"
 				}
-				if inFence && len(chunk)+len(closer) <= maxBytes {
+				if inFence && len(reopen) < cut && len(chunk)+len(closer) <= maxBytes {
 					chunk = strings.TrimRight(chunk, "\n") + closer
 					rest = reopen + strings.TrimLeft(rest, "\n")
 				}

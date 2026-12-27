@@ -29,6 +29,7 @@ const (
 	DefaultCleanupTmpDays          = 7
 	DefaultCleanupSessDays         = 14
 	DefaultProgressInterval        = 12
+	DefaultBackgroundAfter         = 300
 	DefaultSessionIdleMins         = 120
 	DefaultSessionMaxTurns         = 20
 	DefaultMentionMode             = "always"
@@ -101,6 +102,7 @@ type ConcurrencyConfig struct {
 	TurnTimeoutSeconds      int `yaml:"turn_timeout_seconds"`
 	RateLimitPerMin         int `yaml:"rate_limit_per_min"`
 	ProgressIntervalSeconds int `yaml:"progress_interval_seconds"`
+	BackgroundAfterSeconds  int `yaml:"background_after_seconds"`
 	MaxWarmSessions         int `yaml:"max_warm_sessions"` // LRU warm persistent sessions (0 disables warm pool)
 	WarmIdleMinutes         int `yaml:"warm_idle_minutes"` // idle timeout before reaping a warm session process
 }
@@ -227,6 +229,7 @@ func DefaultConfig() *Config {
 			TurnTimeoutSeconds:      DefaultTurnTimeoutSec,
 			RateLimitPerMin:         DefaultRateLimitPerMin,
 			ProgressIntervalSeconds: DefaultProgressInterval,
+			BackgroundAfterSeconds:  DefaultBackgroundAfter,
 			MaxWarmSessions:         DefaultMaxWarmSessions,
 			WarmIdleMinutes:         DefaultWarmIdleMinutes,
 		},
@@ -380,6 +383,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.Concurrency.ProgressIntervalSeconds <= 0 {
 		c.Concurrency.ProgressIntervalSeconds = DefaultProgressInterval
+	}
+	if c.Concurrency.BackgroundAfterSeconds == 0 {
+		c.Concurrency.BackgroundAfterSeconds = DefaultBackgroundAfter
 	}
 	if c.Concurrency.MaxWarmSessions < 0 {
 		c.Concurrency.MaxWarmSessions = DefaultMaxWarmSessions
@@ -672,6 +678,9 @@ func (c *Config) ValidateForRun() error {
 		if !strings.Contains(pattern, "{name}") || !filepath.IsLocal(pattern) {
 			return errors.New("config: repo_patterns requires relative paths containing {name}")
 		}
+	}
+	if n := c.Concurrency.BackgroundAfterSeconds; n < 0 || n > 540 {
+		return errors.New("config: background_after_seconds 必须在 1~540 秒之间，0 使用默认值")
 	}
 	if c.Concurrency.MergeWindowMS < 0 || c.Concurrency.MergeWindowMS > 3000 {
 		return errors.New("config: merge_window_ms must be 0..3000")

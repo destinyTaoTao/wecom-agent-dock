@@ -104,7 +104,7 @@ default_role: "dev"
 # 非工作内容拦截：true 时群内普通成员问明显与工作无关的闲聊/娱乐问题将不调工具直接一句话礼貌拒绝（管理员不受限）
 work_only: true
 
-# 群回复主动 @提问者 策略：always（默认，每条群最终回复带 <@userid>）| detached（仅超 5 分钟后台回复时 @）| never
+# 群回复主动 @提问者 策略：always（默认，每条群最终回复带 <@userid>）| detached（仅转后台后 @）| never
 mention_mode: "always"
 
 # 回复末尾附加 1 行耗时、引擎与追问提示
@@ -139,6 +139,7 @@ concurrency:
   turn_timeout_seconds: 600   # 排队与执行分别计时（秒，默认各 10 分钟）。排队过期不执行，执行超时回收进程树
   rate_limit_per_min: 6       # 普通成员每分钟最多提问次数（管理员不受限）
   progress_interval_seconds: 12 # 流式进度刷新周期（秒）
+  background_after_seconds: 300 # 多久转到后台继续排查，完成后另发通知。范围 1~540 秒，0 恢复默认值。
   max_warm_sessions: 5        # LRU 热会话池上限（Claude Code 活跃用户复用常驻进程，续聊省 1~2s；0 为关闭）
   warm_idle_minutes: 10       # 热会话空闲自动回收时间（分钟）
 

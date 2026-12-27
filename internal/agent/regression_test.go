@@ -711,7 +711,7 @@ func (w *previewCaptureWire) ReplyStreamFrame(_ context.Context, _ wecom.ReplyCo
 	return nil
 }
 
-func (w *previewCaptureWire) SendMarkdownConfirmed(_ context.Context, _, content string) (int, int, error) {
+func (w *previewCaptureWire) SendMarkdownConfirmed(_ context.Context, _ wecom.ReplyContext, content, _ string) (int, int, error) {
 	clean := wecom.RepairBoldFlanking(wecom.RedactSecrets(content))
 	w.proactive = append(w.proactive, clean)
 	return 1, 1, nil

@@ -16,7 +16,7 @@ import (
 // Transport is the minimal interface StreamResponder needs, making it trivially testable.
 type Transport interface {
 	ReplyStreamFrame(ctx context.Context, rctx ReplyContext, streamID, content string, finish, attachFeedback bool) error
-	SendMarkdownConfirmed(ctx context.Context, chatID, content string) (confirmed, total int, err error)
+	SendMarkdownConfirmed(ctx context.Context, target ReplyContext, content, feedbackID string) (confirmed, total int, err error)
 }
 
 const (
@@ -25,13 +25,13 @@ const (
 	DefaultStreamDetachGuard  = 3 * time.Second
 	DefaultProgressMinSpacing = 2500 * time.Millisecond
 	DefaultFirstStageSpacing  = 1 * time.Second
-	DefaultMaxStreamBytes     = 18000
+	DefaultMaxStreamBytes     = wsChunkMaxBytes
 	DefaultReplyTimeout       = 90 * time.Second
 )
 
 // AdaptiveUpdateSpacing returns the recommended MinUpdateSpacing for a WeCom
 // chat given its current number of concurrently active turns, staying well
-// inside WeCom's 20/min per-chat outbound limit.
+// inside the per-chat outbound limit. The pacer reserves room for final answers.
 func AdaptiveUpdateSpacing(activeInChat int) time.Duration {
 	switch {
 	case activeInChat <= 1:
@@ -53,7 +53,7 @@ type StreamConfig struct {
 	MaxStreamBytes    int
 	EnableFeedback    bool
 	MentionPrefix     string // optional "<@userid> " prefix for group replies
-	MentionDetached   bool   // prepend MentionPrefix on detached (>5m) proactive messages
+	MentionDetached   bool   // prepend MentionPrefix on detached proactive messages
 	MentionInline     bool   // prepend MentionPrefix on inline stream final answers
 }
 
@@ -76,7 +76,7 @@ func defaultStreamConfig(progressInterval time.Duration, enableFeedback bool) St
 // StreamResponder manages one WeCom callback stream lifecycle:
 //   - Emits immediate progress placeholder with feedback_id on frame #1
 //   - Throttles live stage updates within WeCom's outbound quota
-//   - Seals the stream bubble at the 5-minute safe cutoff (before WeCom's 6m expiry)
+//   - Seals the stream bubble at the configured cutoff (within WeCom's 10-minute window)
 //     and delivers late or >18KB answers via ACK-confirmed proactive messages
 type StreamResponder struct {
 	wire                sync.Mutex // serialize progress, timed detach and final ACK on one req_id
@@ -343,7 +343,7 @@ func (s *StreamResponder) resetTimerLocked(delay time.Duration) {
 }
 
 // Finish delivers the final answer, sealing the stream bubble or switching cleanly
-// to ACK-confirmed proactive markdown chunks if detached or >18KB.
+// to ACK-confirmed proactive markdown chunks if detached or over the stream size limit.
 func (s *StreamResponder) Finish(parent context.Context, content string) (deliveredInline bool, err error) {
 	s.wire.Lock()
 	defer s.wire.Unlock()
@@ -389,7 +389,7 @@ func (s *StreamResponder) Finish(parent context.Context, content string) (delive
 			if detached {
 				notice = s.Tag() + "排查已完成，结果另发如下。"
 			}
-			// Best-effort seal: if the callback req_id already expired (e.g. >6m)
+			// Best-effort seal: if the callback req_id already expired
 			// or ACK times out, still deliver the completed answer via aibot_send_msg.
 			sealTimeout := min(DefaultReplyTimeout, 5*time.Second)
 			if elapsed >= s.cfg.StreamGraceWindow {
@@ -437,7 +437,11 @@ func (s *StreamResponder) Finish(parent context.Context, content string) (delive
 func (s *StreamResponder) sendProactive(parent context.Context, out string) error {
 	ctxAll, stop := context.WithTimeout(parent, 3*time.Minute)
 	defer stop()
-	confirmed, total, err := s.transport.SendMarkdownConfirmed(ctxAll, s.rctx.ChatID, out)
+	feedbackID := ""
+	if s.cfg.EnableFeedback {
+		feedbackID = s.streamID
+	}
+	confirmed, total, err := s.transport.SendMarkdownConfirmed(ctxAll, s.rctx, out, feedbackID)
 	if err == nil {
 		return nil
 	}
@@ -448,7 +452,7 @@ func (s *StreamResponder) sendProactive(parent context.Context, out string) erro
 	notice := s.Tag() + fmt.Sprintf("回复共 %d 段，已确认 %d 段，第 %d 段发送未确认。可在 30 分钟内发 /last 重发完整答案。", total, confirmed, confirmed+1)
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultReplyTimeout)
 	defer cancel()
-	_, _, _ = s.transport.SendMarkdownConfirmed(ctx, s.rctx.ChatID, notice)
+	_, _, _ = s.transport.SendMarkdownConfirmed(ctx, s.rctx, notice, "")
 	return wrapped
 }
 

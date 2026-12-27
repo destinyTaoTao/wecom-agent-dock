@@ -37,7 +37,7 @@ func (r *recordingTransport) ReplyStreamFrame(_ context.Context, _ wecom.ReplyCo
 	return nil
 }
 
-func (r *recordingTransport) SendMarkdownConfirmed(_ context.Context, _, content string) (int, int, error) {
+func (r *recordingTransport) SendMarkdownConfirmed(_ context.Context, _ wecom.ReplyContext, content, _ string) (int, int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.finals = append(r.finals, content)

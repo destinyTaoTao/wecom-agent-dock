@@ -51,7 +51,7 @@ func TestStatusTimeoutPreservesConnection(t *testing.T) {
 	if e := c.WaitConnected(ctx, 3*time.Second); e != nil {
 		t.Fatal(e)
 	}
-	sr := NewStreamResponder(ctx, c, ReplyContext{ReqID: "only-lost-ack", ChatID: "a"}, time.Second, true)
+	sr := NewStreamResponder(ctx, c, ReplyContext{ReqID: "only-lost-ack", ChatID: "a", ChatType: "group"}, time.Second, true)
 	sr.Start("working")
 	if e := c.ReplyText(ctx, ReplyContext{ReqID: "other-room", ChatID: "b"}, "ok"); e != nil {
 		t.Fatal(e)

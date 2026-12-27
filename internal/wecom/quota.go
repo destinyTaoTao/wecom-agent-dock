@@ -8,7 +8,8 @@ import (
 )
 
 // OutboundPacer paces outgoing WeCom frames per recipient chat so concurrent
-// users in one group stay within WeCom's 20/min and 900/hour limits.
+// users share WeCom's 30/min and 1000/hour budget across both kinds of replies.
+// https://developer.work.weixin.qq.com/document/path/101463
 type OutboundPacer struct {
 	mu      sync.Mutex
 	perMin  int
@@ -19,10 +20,10 @@ type OutboundPacer struct {
 
 func NewOutboundPacer(perMin, perHour int) *OutboundPacer {
 	if perMin <= 0 {
-		perMin = 20
+		perMin = 30
 	}
 	if perHour <= 0 {
-		perHour = 900
+		perHour = 1000
 	}
 	return &OutboundPacer{
 		perMin:  perMin,

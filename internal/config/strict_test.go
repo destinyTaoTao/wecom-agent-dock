@@ -60,3 +60,18 @@ func TestStrictFieldsFollowAliasesAndPreserveTypedEnv(t *testing.T) {
 		t.Fatal("unknown setting needs a safe source location")
 	}
 }
+
+func TestBackgroundCutoff(t *testing.T) {
+	for _, n := range []int{0, 1, 300, 540, 541, -1} {
+		c := DefaultConfig()
+		c.Bots = []BotConfig{{BotID: "sample", BotSecret: "test"}}
+		c.Concurrency.BackgroundAfterSeconds = n
+		c.ApplyDefaults()
+		if valid := c.ValidateForRun() == nil; valid != (n >= 0 && n <= 540) {
+			t.Fatalf("cutoff %d: valid=%v", n, valid)
+		}
+		if n == 0 && c.Concurrency.BackgroundAfterSeconds != 300 {
+			t.Fatal("default cutoff changed")
+		}
+	}
+}
