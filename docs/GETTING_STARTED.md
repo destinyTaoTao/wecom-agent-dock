@@ -332,6 +332,8 @@ skills:
 - 用 `wecom-agent-dock skills -config config.yaml` 检查本机安装、入口和 MCP 配置。写入主配置前可以加 `-pack private/diagnostics.yaml` 预检。两处重复引用会被拒绝。检查不启动模型、读取企微凭据文件、打开数据库或连接外部服务。
 - 同一个包可列多个技能，动作名全局唯一。工具名是 `query_` 加动作名。`args` 里的占位符必填。带 `flag` 的可选参数只在有值时追加。`values` 限定枚举值，`environment` 还要与本轮路由匹配，没选中环境就不开放该动作。`admin_only` 仅允许管理员在受信群调用，群内回答仍对所有人可见。
 - 参数默认为简单标识符。`name` 只接收英文字母、数字、下划线和连字符，适合服务名。只有这种类型可嵌在固定参数内。`trace` 还接受点、冒号和 `^`，`milliseconds` 用毫秒时间戳，`datetime` 用 `YYYY-MM-DD HH:MM:SS`。需要 `--out` 的脚本可设置 `output_json: true`，由网关分配一次性 JSON 输出文件，读取后清理。
+- 对于先列实例、再查日志的流程，可以给后一步设置 `pod: {type: name, from_result: instances.name, where: {status: Running}}`。`instances` 是同技能、同版本的查询，返回 JSON 数组。后续查询必须带上完全相同的环境、服务等前置参数。目标必须来自同一行，`private_ip` 只接受已查到的内网 IPv4。结果保留在本轮内存中，最多三分钟，重查失败即失效。引用消息、模型记忆和上一轮结果均不能替代这一步。
+- `report_status: true` 可在脚本非零退出时保留预定义的 JSON 状态，如 `needs_selection`、`needs_setup`、`partial`。网关仍标记调用失败，不把报错原文交给模型。
 - 每次调用前重新计算技能目录内脚本及常见可执行文件的摘要。辅助模块增删或升级后会暂停相关调用，复核变更后更新摘要并 `/reload`。Markdown 笔记和缓存变动不要求重新登记。摘要不覆盖解释器、外部依赖、连接配置和系统权限。用专用运行账号和只读服务凭据限制这些资源。
 
 只有一两个简单查询时也可沿用 `trusted_queries`，这种写法默认不锁定代码版本。

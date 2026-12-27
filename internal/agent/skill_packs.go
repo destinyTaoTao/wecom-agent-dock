@@ -166,13 +166,14 @@ func runSkillQuery(ctx context.Context, id [32]byte, tool, dir string, q config.
 			text, err = "", errQueryUnavailable
 		}
 	}()
-	args = append([]string{"-E", "-X", "pycache_prefix=" + filepath.Join(work, "cache")}, args...)
 	output := ""
 	if q.OutputJSON {
 		output = filepath.Join(work, "evidence.json")
-		args = append(args, "--out", output)
+		// Global options must precede argparse subcommands.
+		args = slices.Insert(args, 4, "--out", output)
 	}
-	return lookupProcess(ctx, binary, dir, args, drop, nil, output)
+	args = append([]string{"-E", "-X", "pycache_prefix=" + filepath.Join(work, "cache")}, args...)
+	return lookupProcess(ctx, binary, dir, args, drop, nil, output, q.ReportStatus)
 }
 
 func readEvidence(path string) ([]byte, error) {

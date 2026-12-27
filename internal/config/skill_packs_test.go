@@ -107,3 +107,44 @@ func TestSkillPackImport(t *testing.T) {
 		}
 	}
 }
+
+func TestPackRequiresBoundSource(t *testing.T) {
+	q := TrustedQuery{Skill: "demo", Script: "scripts/read.py", Description: "Read", CodeSHA256: strings.Repeat("a", 64), Args: []string{"--env", "{env}", "--host", "{target}"}, Params: map[string]QueryParam{"target": {Type: "private_ip", FromResult: "list.node"}}}
+	src := q
+	src.Args = []string{"--env", "{env}"}
+	src.Params = nil
+	cfg := Config{TrustedQueries: map[string]TrustedQuery{"logs": q, "list": src}}
+	if e := cfg.validateTrustedQueries(); e != nil {
+		t.Fatal(e)
+	}
+	for _, v := range []string{"127.0.0.1", "0.0.0.0", "::1", "host", "10.1.2.3:22", "169.254.0.1", "203.0.113.1", "10.1.2.3 --flag"} {
+		if _, e := q.Arguments(map[string]string{"env": "test", "target": v}); e == nil {
+			t.Errorf("accepted invalid target %s", v)
+		}
+	}
+	for _, modify := range []func(*TrustedQuery){
+		func(p *TrustedQuery) { p.AdminOnly = true },
+		func(p *TrustedQuery) { p.Skill = "other" },
+		func(p *TrustedQuery) { p.CodeSHA256 = strings.Repeat("b", 64) },
+		func(p *TrustedQuery) { p.Args = []string{"{env}", "{service}"} },
+		func(p *TrustedQuery) { p.Args = nil },
+		func(p *TrustedQuery) { p.Params = map[string]QueryParam{"env": {FromResult: "list.name"}} },
+	} {
+		other := src
+		modify(&other)
+		cfg.TrustedQueries["list"] = other
+		if cfg.validateTrustedQueries() == nil {
+			t.Fatal("accepted invalid discovery source")
+		}
+	}
+	delete(cfg.TrustedQueries, "list")
+	if cfg.validateTrustedQueries() == nil {
+		t.Fatal("missing list")
+	}
+	for _, p := range []QueryParam{{Type: "private_ip"}, {FromResult: "not-a-query"}, {FromResult: "list.name", Flag: "--target"}, {Where: map[string]string{"status": "ok"}}} {
+		q.Params["target"] = p
+		if q.Validate() == nil {
+			t.Fatal("accepted invalid parameter", p)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -96,9 +97,11 @@ func (c *Config) ImportSkillPack(path string) error {
 // Flag is only for optional named arguments. Required values replace an
 // explicit placeholder. No parameter can supply an option or an executable.
 type QueryParam struct {
-	Type   string   `yaml:"type"`
-	Values []string `yaml:"values"`
-	Flag   string   `yaml:"flag"`
+	Type       string            `yaml:"type"`
+	Values     []string          `yaml:"values"`
+	Flag       string            `yaml:"flag"`
+	FromResult string            `yaml:"from_result"`
+	Where      map[string]string `yaml:"where"`
 }
 
 var (
@@ -123,6 +126,9 @@ func (p QueryParam) accepts(v string) bool {
 		return packName.MatchString(v)
 	case "trace":
 		return traceID.MatchString(v)
+	case "private_ip":
+		ip, e := netip.ParseAddr(v)
+		return e == nil && ip.Is4() && ip.IsPrivate()
 	case "milliseconds":
 		return millis.MatchString(v)
 	case "datetime":
@@ -157,8 +163,21 @@ func (q TrustedQuery) validatePackAction() error {
 		used[arg] = true
 	}
 	for k, p := range q.Params {
-		if !queryName.MatchString(k) || !slices.Contains([]string{"", "id", "environment", "name", "trace", "milliseconds", "datetime"}, p.Type) || len(p.Values) > 100 {
+		if !queryName.MatchString(k) || !slices.Contains([]string{"", "id", "environment", "name", "trace", "milliseconds", "datetime", "private_ip"}, p.Type) || len(p.Values) > 100 {
 			return errParam
+		}
+		if p.FromResult != "" {
+			source, field, ok := strings.Cut(p.FromResult, ".")
+			if !ok || !queryName.MatchString(source) || !queryName.MatchString(field) || p.Flag != "" || len(p.Where) > 8 {
+				return errParam
+			}
+			for field, want := range p.Where {
+				if !queryName.MatchString(field) || !queryValue.MatchString(want) {
+					return errParam
+				}
+			}
+		} else if p.Type == "private_ip" || len(p.Where) > 0 {
+			return errors.New("private_ip and where require a verified from_result field")
 		}
 		if p.Type == "environment" && (len(p.Values) == 0 || p.Flag != "") {
 			return errors.New("environment requires explicit values and a required argument")
@@ -203,4 +222,26 @@ func (q TrustedQuery) packArguments(values map[string]string) ([]string, error) 
 		}
 	}
 	return args, nil
+}
+
+// Match all of the producer's required parameters. A result cannot be moved
+// between skills, versions, users, or environments. Keep the lookup one hop.
+func (c *Config) validateSources(q TrustedQuery) error {
+	required := q.Fields()
+	for _, p := range q.Params {
+		if p.FromResult == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(p.FromResult, ".")
+		src, ok := c.TrustedQueries[name]
+		if !ok || src.Skill != q.Skill || src.CodeSHA256 != q.CodeSHA256 || src.AdminOnly && !q.AdminOnly || len(src.OptionalFields()) != 0 || len(src.Fields()) == 0 {
+			return errors.New("from_result requires a matching lookup in the same pinned skill")
+		}
+		for _, field := range src.Fields() {
+			if !slices.Contains(required, field) || src.Params[field].FromResult != "" || q.Params[field].FromResult != "" {
+				return errors.New("from_result requires all original input fields without chaining")
+			}
+		}
+	}
+	return nil
 }

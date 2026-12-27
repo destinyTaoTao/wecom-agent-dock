@@ -22,9 +22,9 @@ func TestPackUsesOriginalSkillAndPerTurnPermission(t *testing.T) {
 	putFixture(t, filepath.Join(code, "read.py"), `import sys, json
 from helper import value
 from pathlib import Path
-assert sys.argv[1:5]==["--env","test1","--id","APP-7"]
-assert sys.argv[5]=="--out"
-out=Path(sys.argv[6])
+assert sys.argv[3:]==["--env","test1","--id","APP-7"]
+assert sys.argv[1]=="--out"
+out=Path(sys.argv[2])
 assert not out.exists() and Path.cwd() not in out.parents
 out.write_text(json.dumps({"result": value, "password":"never-echo-this"}))
 Path("cache.txt").write_text(str(out))

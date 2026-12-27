@@ -12,14 +12,15 @@ import (
 // TrustedQuery is an administrator-reviewed entry point into a local skill.
 // The gateway never evaluates a shell command.
 type TrustedQuery struct {
-	Skill       string                `yaml:"skill"`
-	Script      string                `yaml:"script"`
-	Description string                `yaml:"description"`
-	Args        []string              `yaml:"args"`
-	CodeSHA256  string                `yaml:"code_sha256"`
-	Params      map[string]QueryParam `yaml:"params"`
-	AdminOnly   bool                  `yaml:"admin_only"`
-	OutputJSON  bool                  `yaml:"output_json"`
+	Skill        string                `yaml:"skill"`
+	Script       string                `yaml:"script"`
+	Description  string                `yaml:"description"`
+	Args         []string              `yaml:"args"`
+	CodeSHA256   string                `yaml:"code_sha256"`
+	Params       map[string]QueryParam `yaml:"params"`
+	AdminOnly    bool                  `yaml:"admin_only"`
+	ReportStatus bool                  `yaml:"report_status"`
+	OutputJSON   bool                  `yaml:"output_json"`
 }
 
 var (
@@ -62,7 +63,7 @@ func (q TrustedQuery) Validate() error {
 	if q.CodeSHA256 != "" {
 		return q.validatePackAction()
 	}
-	if len(q.Params) != 0 || q.OutputJSON {
+	if len(q.Params) != 0 || q.OutputJSON || q.ReportStatus {
 		return errors.New("config: typed parameters and output_json require code_sha256")
 	}
 	for _, arg := range q.Args {
@@ -109,6 +110,9 @@ func (c *Config) validateTrustedQueries() error {
 			return errors.New("config: invalid trusted_queries name")
 		}
 		if err := q.Validate(); err != nil {
+			return err
+		}
+		if err := c.validateSources(q); err != nil {
 			return err
 		}
 		if SkillExcluded(q.Skill, c.TrustedSkillExcludePrefixes) || MatchSkillPattern(q.Skill, c.PrivilegedSkills) {

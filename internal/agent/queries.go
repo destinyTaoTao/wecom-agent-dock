@@ -107,6 +107,14 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 			},
 		}
 	}
+	producers := map[string]bool{}
+	for _, query := range r.TrustedQueries {
+		for _, p := range query.Params {
+			if name, _, ok := strings.Cut(p.FromResult, "."); ok {
+				producers[name] = true
+			}
+		}
+	}
 	scopes := queryScopes(r.ReadOnlyMCP)
 	for name, q := range r.TrustedQueries {
 		dir := visible[q.Skill]
@@ -122,10 +130,25 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 			description: "Read-only entry for " + q.Skill + " (" + q.Script + "). " + q.Description,
 			required:    q.Fields(), optional: q.OptionalFields(), params: params,
 			run: func(ctx context.Context, values map[string]string) (string, error) {
-				if !active.active.Load().allowsQuery(q, values) {
+				turn := active.active.Load()
+				if !turn.allowsQuery(q, values) {
 					return "", fs.ErrPermission
 				}
-				return runSkillQuery(ctx, id, tool, dir, q, values, drop)
+				if err := turn.receipts.require(r.TrustedQueries, q, values); err != nil {
+					return "", err
+				}
+				var record func(string)
+				if producers[name] {
+					record = turn.receipts.begin(receiptKey(name, q, values))
+				}
+				text, err := runSkillQuery(ctx, id, tool, dir, q, values, drop)
+				if turn != active.active.Load() {
+					return "", fs.ErrPermission
+				}
+				if err == nil && record != nil {
+					record(text)
+				}
+				return text, err
 			},
 		}
 	}
@@ -175,10 +198,10 @@ func auditLookup(id [32]byte, tool string, err *error) func() {
 }
 
 func runBoundedLookup(ctx context.Context, binary, dir string, args, drop []string, env map[string]string) (string, error) {
-	return lookupProcess(ctx, binary, dir, args, drop, env, "")
+	return lookupProcess(ctx, binary, dir, args, drop, env, "", false)
 }
 
-func lookupProcess(ctx context.Context, binary, dir string, args, drop []string, env map[string]string, output string) (string, error) {
+func lookupProcess(ctx context.Context, binary, dir string, args, drop []string, env map[string]string, output string, reportStatus bool) (string, error) {
 	exe, prefix, err := ResolveCommand(binary)
 	if err != nil || runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(exe), ".exe") {
 		return "", errQueryUnavailable
@@ -199,6 +222,9 @@ func lookupProcess(ctx context.Context, binary, dir string, args, drop []string,
 		return "", ctx.Err()
 	}
 	if err != nil {
+		if reportStatus && !out.over {
+			return "", incompleteQueryStatus(out.buf.Bytes())
+		}
 		return "", errQueryUnavailable
 	}
 	if out.over {
