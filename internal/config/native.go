@@ -14,6 +14,9 @@ const (
 func (m NativeMode) Valid() bool { return m == Native || m == NativeFull }
 
 func (c *Config) NativeGroupMode() NativeMode {
+	if c == nil {
+		return ""
+	}
 	m := NativeMode(strings.ToLower(strings.TrimSpace(c.GroupMode)))
 	if m.Valid() {
 		return m
@@ -24,4 +27,16 @@ func (c *Config) NativeGroupMode() NativeMode {
 // Disclosure remains a separate opt-in via access.raw_roles.
 func (c *Config) GroupAllowsOriginal() bool {
 	return c.IsTrustedGroupMode() || c.NativeGroupMode() != ""
+}
+
+// Notice is shown when granting group access. "native" can be as powerful
+// as native-full if the local CLI already allows unattended writes.
+func (m NativeMode) Notice() string {
+	switch m {
+	case Native:
+		return "原生模式（native）直接使用运行账号的技能、MCP 和共享记忆。权限跟随本机 CLI，可能写入本地和远端。"
+	case NativeFull:
+		return "原生全权限（native-full）直接使用运行账号的技能、MCP 和共享记忆。群成员可触发本地及远端写入。"
+	}
+	return ""
 }

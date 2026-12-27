@@ -278,6 +278,10 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return "⚠️ 为避免误操作，管理指令请直接发送文字，不要使用语音、引用或附件消息（`/pin` 与 `/doc` 除外）。"
 	}
 
+	if isGroup && b.config().NativeGroupMode() != "" && (cmd.name == "/grant" || cmd.name == "/grants" || cmd.name == "/revoke") {
+		return "本群由 CLI 直接加载本机技能，技能委派在原生模式下不生效。管理员可用 /allow、/deny 或 /off 管理提问权限。"
+	}
+
 	// Commands that do not mutate per-room group config transactions must never
 	// queue behind room.mu (especially /stop, /help, /status, /pair).
 	switch cmd.name {
@@ -389,6 +393,10 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	} else {
 		out.WriteString("**私聊怎么问**\n直接发问题、截图或文件。可以接着上次的话题问。\n")
 	}
+	mode := b.config().NativeGroupMode()
+	if isGroup && mode != "" {
+		out.WriteString("⚠️ " + mode.Notice() + "\n")
+	}
 	out.WriteString("\n**追问和进度**\n")
 	out.WriteString("- `新问题 <问题>` 换话题，`/reset` 清空自己的会话\n")
 	out.WriteString("- `/stop` 停止自己的任务，`/last` 重发最近答案，`/continue` 续接未完成的排查\n")
@@ -413,7 +421,9 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("- `/on` 开群，`/off` 关群，`/allow <userid|all>` 或 `/deny <userid>` 调整名单\n")
 		out.WriteString("- `/reset [@人|all]` 重置会话，`/stop all` 停止本群任务\n")
 		out.WriteString("\n**授权与接管**（仅限文字直发）\n")
-		out.WriteString("- `/grant <技能> [30m|2h|1d|on] [@user]` 授权，`/revoke <技能|all> [@user]` 撤销，`/grants` 查看\n")
+		if mode == "" {
+			out.WriteString("- `/grant <技能> [30m|2h|1d|on] [@user]` 授权，`/revoke <技能|all> [@user]` 撤销，`/grants` 查看\n")
+		}
 		out.WriteString("- 开启 admin_group_takeover 后，`/exec <指令>` 执行一次，`/takeover [分钟|status|off]` 限时接管。结果全群可见。\n")
 	} else {
 		out.WriteString("\n**私聊管理**\n- `/member <userid> dev|qa|pm|member|clear` 设置成员角色，`/auth contact` 在本机授权通讯录\n")
@@ -487,6 +497,10 @@ func (b *Bot) handleToggleCommand(msg *wecom.IncomingMessage, enable bool) strin
 	if _, err := b.ws.EnsureGroupLayout(msg.ChatID); err != nil {
 		return "操作失败：" + err.Error()
 	}
+	mode := b.config().NativeGroupMode()
+	if enable && msg.ChatType == "group" && mode != "" && !b.engine.Capabilities(b.effectiveAgent(g, msg.BotName)).SupportsNativeGroup {
+		return "当前引擎不支持原生群模式，请先用 /agent 切换。"
+	}
 	g.Enabled = enable
 	if !enable {
 		g.Epoch++
@@ -499,7 +513,11 @@ func (b *Bot) handleToggleCommand(msg *wecom.IncomingMessage, enable bool) strin
 		b.cancelRoom(msg.ChatID)
 	}
 	if enable {
-		return "✅ 已开启本群成员提问权限。成员现在可直接 `@我` 提问。"
+		reply := "✅ 已开启本群成员提问权限。成员现在可直接 `@我` 提问。"
+		if mode != "" && msg.ChatType == "group" {
+			reply += "\n⚠️ " + mode.Notice()
+		}
+		return reply
 	}
 	return "🔒 已关闭本群普通成员提问权限（已取消本群在途任务并退出接管模式，管理员仍可使用）。"
 }
@@ -608,17 +626,31 @@ func (b *Bot) handleAgentCommand(msg *wecom.IncomingMessage, arg string) string 
 	if err != nil {
 		return "读取群配置失败：" + err.Error()
 	}
+	native := msg.ChatType == "group" && b.config().NativeGroupMode() != ""
 	describe := func() string {
 		name := b.effectiveAgent(g, msg.BotName)
 		profile := agent.ResolveProfile(b.config().Agents, name, g.Model, g.Effort)
 		return fmt.Sprintf("`%s`（%s）", name, profile.Label())
 	}
 	if strings.TrimSpace(arg) == "" {
-		return fmt.Sprintf("🤖 当前 AI 引擎 %s\n可选 %s\n`/agent <引擎> [模型] [推理强度]`，`/agent default` 跟随配置。", describe(), strings.Join(b.engine.Names(), " / "))
+		names := b.engine.Names()
+		if native {
+			names = slices.DeleteFunc(names, func(name string) bool { return !b.engine.Capabilities(name).SupportsNativeGroup })
+		}
+		return fmt.Sprintf("🤖 当前 AI 引擎 %s\n可选 %s\n`/agent <引擎> [模型] [推理强度]`，`/agent default` 跟随配置。", describe(), strings.Join(names, " / "))
 	}
 	next, err := b.engine.ParseSelection(arg)
 	if err != nil {
 		return "❌ " + err.Error()
+	}
+	if native {
+		name := next.Agent
+		if name == "" {
+			name = b.effectiveAgent(nil, msg.BotName)
+		}
+		if !b.engine.Capabilities(name).SupportsNativeGroup {
+			return "该引擎不支持原生群模式。发 /agent 查看可用引擎。"
+		}
 	}
 	if next.Agent == g.Agent && next.Model == g.Model && next.Effort == g.Effort {
 		return "当前已使用 " + describe() + "，会话未变。"
@@ -656,10 +688,15 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 	if err != nil {
 		return "读取群配置失败：" + err.Error()
 	}
+	cfg := b.config()
+	native := msg.ChatType == "group" && cfg.NativeGroupMode() != ""
 	arg = strings.TrimSpace(arg)
 	if arg == "" {
 		if g.DefaultEnv == "" {
 			return "🌐 当前群未设置默认测试环境（按提问关键词或 CONTEXT.md 自动匹配）。\n设置方式：`/env <环境名>`，清空发 `/env clear`。"
+		}
+		if native {
+			return fmt.Sprintf("🌐 本群默认环境为 %s。每轮作为提示传给 CLI，实际连接由本机技能和 MCP 决定。", strings.ToUpper(g.DefaultEnv))
 		}
 		return fmt.Sprintf("🌐 当前群默认测试环境：`%s`（提问未写环境时将按配置挂载对应的只读 MCP）。\n切换发 `/env <环境名>`，清空发 `/env clear`。", strings.ToUpper(g.DefaultEnv))
 	}
@@ -671,13 +708,22 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 		}
 		return "✅ 已清空本群默认环境，恢复按提问关键词自动匹配。"
 	}
-	norm := environmentKey(b.config(), arg)
+	norm := environmentKey(cfg, arg)
+	if native && norm == "" {
+		norm = nativeEnvironmentName(arg)
+		if norm == "" {
+			return "请填写一个环境名，例如 /env staging 或 /env SIT3。"
+		}
+	}
 	if norm == "" {
 		return "无效环境。请填写 read_only_mcp.scopes 中的环境名、别名或 SIT 编号。清空发 `/env clear`。"
 	}
 	g.DefaultEnv = norm
 	if err := b.store.UpsertGroup(g); err != nil {
 		return "保存默认环境失败：" + err.Error()
+	}
+	if native {
+		return fmt.Sprintf("✅ 本群默认环境已设为 %s。下轮起作为排查提示，实际连接由 CLI 决定。", strings.ToUpper(norm))
 	}
 	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`（未指定环境时按配置挂载对应的只读 MCP，下轮提问生效）。", strings.ToUpper(norm))
 }
@@ -881,12 +927,22 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 	if g != nil && g.DefaultEnv != "" {
 		out.WriteString(fmt.Sprintf("- 默认环境：`%s`\n", strings.ToUpper(g.DefaultEnv)))
 	}
-	if isAdmin || msg.ChatType != "group" {
-		modeLabel := "严格只读隔离"
-		if cfg.IsTrustedGroupMode() {
-			modeLabel = "公司内部可信（放开日志/Disconf/只读SQL）"
+	mode := cfg.NativeGroupMode()
+	if mode != "" && msg.ChatType == "group" {
+		out.WriteString("- ⚠️ " + mode.Notice() + "\n")
+		if !b.engine.Capabilities(effAgent).SupportsNativeGroup {
+			out.WriteString("- 当前引擎不支持原生群模式，请管理员用 /agent 切换。\n")
 		}
-		out.WriteString(fmt.Sprintf("- 群安全模式：%s\n", modeLabel))
+	} else if isAdmin && msg.ChatType == "group" {
+		label := "严格只读隔离"
+		if cfg.IsTrustedGroupMode() {
+			label = "可信群（受控工具和授权技能）"
+		}
+		out.WriteString("- 群安全模式：" + label + "\n")
+	} else if !isAdmin && msg.ChatType != "group" {
+		out.WriteString("- 私聊权限模式：受限\n")
+	}
+	if isAdmin {
 		out.WriteString(fmt.Sprintf("- 工作目录：`%s`\n", b.resolveGroupWorkDir(g)))
 	} else if g != nil && g.RepoAlias != "" {
 		out.WriteString(fmt.Sprintf("- 绑定项目：`%s`\n", g.RepoAlias))
@@ -919,7 +975,7 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 	docs, _ := b.ws.ListDocs(msg.ChatID)
 	faqCount := countFAQEntries(b.ws.ReadFAQ(msg.ChatID))
 	out.WriteString(fmt.Sprintf("- 群资料库：归档文档 %d 份（`/doc`）| FAQ %d 条（`/faq`）\n", len(docs), faqCount))
-	if msg.ChatType == "group" {
+	if msg.ChatType == "group" && mode == "" {
 		if grantSummary := b.formatGrantSummaryForStatus(cfg, msg.ChatID, msg.UserID, isAdmin); grantSummary != "" {
 			out.WriteString(fmt.Sprintf("- 技能委派：%s\n", grantSummary))
 		} else if isAdmin && len(cfg.DelegableSkills) > 0 {

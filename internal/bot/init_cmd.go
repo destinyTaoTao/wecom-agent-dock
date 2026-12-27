@@ -260,6 +260,19 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		}
 	}
 
+	mode := cfg.NativeGroupMode()
+	if msg.ChatType != "group" {
+		mode = ""
+	}
+	if mode != "" && spec.agentRaw != "" {
+		name := selection.Agent
+		if name == "" {
+			name = b.effectiveAgent(nil, msg.BotName)
+		}
+		if !b.engine.Capabilities(name).SupportsNativeGroup {
+			return "该引擎不支持原生群模式，请用 /agent 查看可用引擎。未修改群配置。"
+		}
+	}
 	resolvedProjects := make([]initProjectEntry, 0, len(spec.projects))
 	seenRepo := make(map[string]int, len(spec.projects))
 	for _, p := range spec.projects {
@@ -288,6 +301,8 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 			detectedEnv = key
 		} else if single := detectSingleEnvironment(cfg, spec.envRaw); single != "" {
 			detectedEnv = single
+		} else if mode != "" && !spec.legacy && nativeEnvironmentName(spec.envRaw) != "" {
+			detectedEnv = nativeEnvironmentName(spec.envRaw)
 		} else if !spec.legacy || len(extractExplicitEnvTargets(spec.envRaw)) > 1 || len(selectScopedMCP(cfg, spec.envRaw)) > 0 {
 			return "❌ 无法确定唯一环境。请填写一个已配置的环境名或 SIT 编号，清空用 clear。未修改群配置。"
 		}
@@ -350,6 +365,10 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	if err != nil {
 		room.mu.Unlock()
 		return "初始化失败：" + err.Error()
+	}
+	if mode != "" && spec.agentRaw == "" && !b.engine.Capabilities(b.effectiveAgent(g, msg.BotName)).SupportsNativeGroup {
+		room.mu.Unlock()
+		return "当前引擎不支持原生群模式，请用 /agent 切换。未修改群配置。"
 	}
 	if spec.bare && (g.RepoOriginPath != "" || b.ws.ReadContext(msg.ChatID) != "") {
 		reply := b.handleToggleCommand(msg, true)
@@ -426,6 +445,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 
 	var summary strings.Builder
 	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
+	if mode != "" {
+		summary.WriteString("⚠️ " + mode.Notice() + "\n")
+	}
 	agentLabel := fmt.Sprintf("`%s`（%s）", effAgent, effModel)
 	fmt.Fprintf(&summary, "- 引擎：%s | 视角：`%s`\n", agentLabel, role)
 	if len(bound) == 0 {

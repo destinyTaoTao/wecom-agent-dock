@@ -167,6 +167,9 @@ func (b *Bot) ReloadConfig() (string, error) {
 	if err := fresh.ValidateForRun(); err != nil {
 		return "", err
 	}
+	if err := b.engine.ValidateGroupDefaults(fresh); err != nil {
+		return "", err
+	}
 	nextPairedAdmins, err := b.loadPairedAdmins()
 	if err != nil {
 		return "", err
@@ -327,10 +330,13 @@ func (b *Bot) ReloadConfig() (string, error) {
 		"✅ **配置热重载完成**（已清理空闲热会话，下轮提问立即生效）\n"+
 			"- 默认引擎：`%s` | 群模式：`%s`\n"+
 			"- %s\n"+
-			"- 仓库别名：%d 个 | 只读 MCP：%d 个 | 技能：%d 个",
+			"- 仓库别名：%d 个 | 受控 MCP：%d 个 | 受控参考技能：%d 个",
 		fresh.DefaultAgent, fresh.GroupMode, strings.Join(models, " | "),
 		len(fresh.Repos), len(fresh.ReadOnlyMCP), len(fresh.ReadOnlySkills),
 	)
+	if mode := fresh.NativeGroupMode(); mode != "" {
+		notes = append(notes, mode.Notice())
+	}
 	if len(notes) > 0 {
 		summary += "\n- 提示：" + strings.Join(notes, "；")
 	}
@@ -360,6 +366,9 @@ func (b *Bot) loadPairedAdmins() (map[string]bool, error) {
 }
 
 func New(cfg *config.Config, st *store.Store, wsMgr *workspace.Manager, eng *agent.Engine) (*Bot, error) {
+	if err := eng.ValidateGroupDefaults(cfg); err != nil {
+		return nil, err
+	}
 	b := &Bot{
 		cfg:                cfg,
 		credentialFilter:   credentialFilter(cfg, nil),

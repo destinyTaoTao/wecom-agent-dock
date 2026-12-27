@@ -175,6 +175,18 @@ func environmentKey(cfg *config.Config, raw string) string {
 	return numberedEnvironment(environmentText(cfg, low))
 }
 
+// A native environment label is context, not an MCP route. Accept a single
+// name only in explicit /env or structured /init fields, never as a legacy
+// positional argument (where a branch or repository name is equally valid).
+var nativeEnv = regexp.MustCompile(`^[\p{L}0-9][\p{L}0-9._-]{0,31}$`)
+
+func nativeEnvironmentName(raw string) string {
+	if nativeEnv.MatchString(strings.TrimSpace(raw)) && len(extractExplicitEnvTargets(raw)) <= 1 {
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+	return ""
+}
+
 func numberedEnvironment(raw string) string {
 	n := strings.Replace(strings.ToLower(raw), "sit-", "sit", 1)
 	n = strings.Replace(n, "测试", "sit", 1)

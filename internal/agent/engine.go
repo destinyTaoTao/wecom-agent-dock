@@ -69,6 +69,21 @@ func (e *Engine) Names() []string {
 	return slices.Clone(e.order)
 }
 
+// ValidateGroupDefaults uses adapter declarations, including newly registered
+// adapters. A missing native path must never silently switch to another policy.
+func (e *Engine) ValidateGroupDefaults(cfg *config.Config) error {
+	if cfg.NativeGroupMode() == "" {
+		return nil
+	}
+	for _, bot := range cfg.Bots {
+		name := override(bot.DefaultAgent, cfg.DefaultAgent)
+		if !e.Capabilities(name).SupportsNativeGroup {
+			return fmt.Errorf("默认引擎 %s 不支持本机原生群模式，请更改 default_agent", name)
+		}
+	}
+	return nil
+}
+
 func (e *Engine) DisplayName(name string) string {
 	if a, err := e.Get(name); err == nil {
 		return a.DisplayName()

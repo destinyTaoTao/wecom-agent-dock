@@ -140,3 +140,35 @@ func TestNativeModeChangeFencesActiveQueuedAndCachedTurns(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeCommandsReportActualPolicy(t *testing.T) {
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+		c.GroupMode = "native-full"
+		c.ReadOnlyMCP = nil
+		c.DelegableSkills = []string{"demo"}
+	})
+	for i, tc := range []struct{ who, text, want string }{
+		{"admin1", "/init", "native-full"},
+		{"admin1", "/env staging-eu", "STAGING-EU"},
+		{"admin1", "/env SIT3-SIT5", "请填写一个环境名"},
+		{"admin1", "/env", "STAGING-EU"},
+		{"alice", "/status", "native-full"},
+		{"admin1", "/help", "原生"},
+		{"admin1", "/grant demo", "不生效"},
+		{"admin1", "/grants", "不生效"},
+		{"admin1", "/agent opencode", "不支持"},
+		{"admin1", "/init 引擎：opencode", "不支持"},
+		{"admin1", "/agent", "claude"},
+		{"admin1", "/off", "关闭"},
+		{"admin1", "/on", "native-full"},
+	} {
+		sendMsg(b, tr, "demo", "group", tc.who, string(rune('a'+i)), tc.text, "")
+		got := tr.latest()
+		if !strings.Contains(got, tc.want) || strings.Contains(got, "严格只读隔离") || strings.Contains(got, "挂载对应的只读 MCP") || strings.Contains(got, "/grant <技能>") {
+			t.Errorf("%s: expected %s, got %.120s", tc.text, tc.want, got)
+		}
+	}
+	if len(a.snapshotCalls()) > 0 {
+		t.Fatal("a policy command reached the model")
+	}
+}
