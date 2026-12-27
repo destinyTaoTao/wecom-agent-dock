@@ -671,7 +671,7 @@ func TestThreeTierSkillsMirrorAddDirAndCodexPermissions(t *testing.T) {
 		t.Fatalf("expected parent skills root when no filtering rules apply, got %v", addDirsUnfiltered)
 	}
 
-	// Phase 5: When mirrored skill count exceeds 120, --add-dir falls back to parent roots.
+	// Phase 5: large catalogs keep the same per-directory policy as small ones.
 	for i := 0; i < 122; i++ {
 		dir := filepath.Join(skillsRoot, fmt.Sprintf("bulk-skill-%03d", i))
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -683,8 +683,13 @@ func TestThreeTierSkillsMirrorAddDirAndCodexPermissions(t *testing.T) {
 	}
 	InvalidateLiveSkillCache()
 	addDirsBulk := extractAddDirs(cl.buildBaseArgs(baseReq, "", true))
-	if !containsNormPath(addDirsBulk, skillsRoot) {
-		t.Fatalf("expected parent root fallback when mirrored skills > 120, got %d dirs", len(addDirsBulk))
+	if containsNormPath(addDirsBulk, skillsRoot) || containsNormPath(addDirsBulk, filepath.Join(skillsRoot, "ops-ci-deploy")) {
+		t.Fatal("large skill catalog exposed a hidden skill or the entire parent directory")
+	}
+	for i := 0; i < 122; i++ {
+		if !containsNormPath(addDirsBulk, filepath.Join(skillsRoot, fmt.Sprintf("bulk-skill-%03d", i))) {
+			t.Fatalf("missing allowed bulk skill %d", i)
+		}
 	}
 }
 

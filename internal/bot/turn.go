@@ -512,7 +512,11 @@ func (b *Bot) executeTurn(
 		dropEnvVars = mergeDropEnvVars(historicalDropEnvVars, cfg.TrustedDropEnvVars)
 		groupFallback := contextMD + "\n" + g.Branch
 		var names []string
-		for name := range cfg.ReadOnlySkills {
+		visible := agent.VisibleReferenceDirs(cfg, trustedGroup, grantedSkills)
+		if _, ok := visible[previous.Skill]; !ok {
+			previous.Skill = ""
+		}
+		for name := range visible {
 			names = append(names, name)
 		}
 		sort.Strings(names)
@@ -531,7 +535,7 @@ func (b *Bot) executeTurn(
 		raw, _ := json.Marshal(route)
 		curHash += "\n" + string(raw)
 		if name != "" {
-			if content, err := loadTurnSkill(cfg.DataDir, name, trustedGroup); err == nil {
+			if content, err := loadTurnSkill(visible[name]); err == nil {
 				currentSkill = content
 				log.Info("skill loaded", "skill", name)
 			} else {
@@ -541,7 +545,8 @@ func (b *Bot) executeTurn(
 			}
 		}
 		for _, name := range names {
-			dir, skillFile := resolveTurnSkillPath(cfg.DataDir, name, trustedGroup)
+			dir := visible[name]
+			skillFile := filepath.Join(dir, "SKILL.md")
 			skillDirs = append(skillDirs, dir)
 			fmt.Fprintf(&index, "- %s: %s\n", cfg.ReadOnlySkills[name], skillFile)
 		}
@@ -946,44 +951,17 @@ func matchTriggerRules(qLower string, rules []string) bool {
 	return false
 }
 
-func resolveTurnSkillPath(dataDir, name string, trustedGroup bool) (string, string) {
-	if trustedGroup {
-		if user, err := os.UserHomeDir(); err == nil && user != "" {
-			for _, base := range []string{
-				filepath.Join(user, ".agents", "skills"),
-				filepath.Join(user, ".codex", "skills"),
-				filepath.Join(user, ".claude", "skills"),
-			} {
-				dir := filepath.Join(base, name)
-				cand := filepath.Join(dir, "SKILL.md")
-				if info, statErr := os.Stat(cand); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
-					return dir, cand
-				}
-			}
-		}
-	}
-	dir := filepath.Join(dataDir, "skills", name)
-	return dir, filepath.Join(dir, "SKILL.md")
-}
-
-func loadTurnSkill(dataDir, name string, trustedGroup bool) (string, error) {
+func loadTurnSkill(dir string) (string, error) {
 	const maxBytes = 24 * 1024
-	if trustedGroup {
-		_, cand := resolveTurnSkillPath(dataDir, name, true)
-		if !strings.HasPrefix(strings.ToLower(filepath.Clean(cand)), strings.ToLower(filepath.Clean(filepath.Join(dataDir, "skills")))) {
-			if info, statErr := os.Stat(cand); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxBytes {
-				if raw, rerr := os.ReadFile(cand); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 {
-					return cand + "\n" + string(raw), nil
-				}
-			}
-		}
+	if dir == "" {
+		return "", errors.New("unavailable reference skill")
 	}
-	root, err := os.OpenRoot(filepath.Join(dataDir, "skills"))
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return "", err
 	}
 	defer root.Close()
-	rel := filepath.Join(name, "SKILL.md")
+	rel := "SKILL.md"
 	file, err := root.Open(rel)
 	if err != nil {
 		return "", err
@@ -993,5 +971,5 @@ func loadTurnSkill(dataDir, name string, trustedGroup bool) (string, error) {
 	if err != nil || len(raw) > maxBytes || len(strings.TrimSpace(string(raw))) == 0 {
 		return "", errors.New("invalid skill content")
 	}
-	return filepath.Join(dataDir, "skills", rel) + "\n" + string(raw), nil
+	return filepath.Join(dir, rel) + "\n" + string(raw), nil
 }

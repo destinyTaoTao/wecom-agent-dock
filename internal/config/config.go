@@ -472,6 +472,19 @@ func MatchSkillPattern(name string, patterns []string) bool {
 	return false
 }
 
+// SkillExcluded supports both the original bare prefixes and documented
+// trailing stars. An exclusion always takes precedence over a grant.
+func SkillExcluded(name string, prefixes []string) bool {
+	name = strings.ToLower(name)
+	for _, raw := range prefixes {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if p != "" && strings.HasPrefix(name, strings.TrimSuffix(p, "*")) {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidEnvVarName reports whether name is a valid environment variable identifier.
 func ValidEnvVarName(name string) bool {
 	return validEnvVarNamePattern.MatchString(name)
@@ -597,6 +610,11 @@ func (c *Config) ValidateForRun() error {
 	}
 	if c.AdminTakeoverMaxMinutes < 1 || c.AdminTakeoverMaxMinutes > 60 {
 		return errors.New("config: admin_takeover_max_minutes must be 1..60")
+	}
+	for _, prefix := range c.TrustedSkillExcludePrefixes {
+		if prefix != "*" && !ValidSkillPattern(prefix) {
+			return fmt.Errorf("config: invalid trusted_skill_exclude_prefixes entry %q", prefix)
+		}
 	}
 	for _, pat := range c.PrivilegedSkills {
 		if !ValidSkillPattern(pat) {

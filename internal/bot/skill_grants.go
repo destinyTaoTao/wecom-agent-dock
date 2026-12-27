@@ -4,14 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
@@ -222,25 +221,11 @@ func (b *Bot) onSkillGrantExpired(tk skillGrantTimerKey, seq uint64, g skillGran
 		"chat", tk.chatID, "user", tk.userID, "skill", g.Skill)
 }
 
-func skillExcludedByPrefixes(skill string, excludePrefixes []string) bool {
-	if skill == "" || len(excludePrefixes) == 0 {
-		return false
-	}
-	low := strings.ToLower(skill)
-	for _, p := range excludePrefixes {
-		p = strings.ToLower(strings.TrimSpace(p))
-		if p != "" && strings.HasPrefix(low, p) {
-			return true
-		}
-	}
-	return false
-}
-
 func isSkillDelegableUnderConfig(cfg *config.Config, skill string) bool {
 	if cfg == nil || skill == "" {
 		return false
 	}
-	if skillExcludedByPrefixes(skill, cfg.TrustedSkillExcludePrefixes) {
+	if config.SkillExcluded(skill, cfg.TrustedSkillExcludePrefixes) {
 		return false
 	}
 	if config.MatchSkillPattern(skill, cfg.PrivilegedSkills) {
@@ -303,50 +288,6 @@ func (b *Bot) effectiveChatGrants(cfg *config.Config, chatID string) []skillGran
 		return strings.Compare(a.UserID, b.UserID)
 	})
 	return out
-}
-
-// localSkillExists checks whether skill exists in any live local skill directory
-// scanned by agent/policy.go (~/.agents/skills, codex_home/skills or ~/.codex/skills, ~/.claude/skills)
-// and contains a regular SKILL.md file.
-func localSkillExists(cfg *config.Config, skill string) (string, bool) {
-	if skill == "" || strings.HasPrefix(skill, ".") || strings.Contains(skill, "..") || strings.ContainsAny(skill, `/\*`) {
-		return "", false
-	}
-	user, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(user) == "" {
-		return "", false
-	}
-	sources := []string{filepath.Join(user, ".agents", "skills")}
-	if cfg != nil && strings.TrimSpace(cfg.Agents.Codex.CodexHome) != "" {
-		sources = append(sources, filepath.Join(cfg.Agents.Codex.CodexHome, "skills"))
-	} else {
-		sources = append(sources, filepath.Join(user, ".codex", "skills"))
-	}
-	sources = append(sources, filepath.Join(user, ".claude", "skills"))
-
-	for _, srcRoot := range sources {
-		entries, err := os.ReadDir(srcRoot)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			name := entry.Name()
-			if !strings.EqualFold(name, skill) {
-				continue
-			}
-			cand := filepath.Join(srcRoot, name)
-			resolved, err := filepath.EvalSymlinks(cand)
-			if err != nil {
-				continue
-			}
-			info, err := os.Stat(filepath.Join(resolved, "SKILL.md"))
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			return name, true
-		}
-	}
-	return "", false
 }
 
 func parseGrantDurationSpec(raw string) (dur time.Duration, permanent bool, ok bool, errMsg string) {
@@ -439,7 +380,7 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 	}
 
 	cfg := b.config()
-	if skillExcludedByPrefixes(rawSkill, cfg.TrustedSkillExcludePrefixes) {
+	if config.SkillExcluded(rawSkill, cfg.TrustedSkillExcludePrefixes) {
 		return fmt.Sprintf("🔒 技能 `%s` 命中永久排除前缀（`trusted_skill_exclude_prefixes`），禁止委派。", rawSkill)
 	}
 	if config.MatchSkillPattern(rawSkill, cfg.PrivilegedSkills) {
@@ -448,7 +389,7 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 	if !config.MatchSkillPattern(rawSkill, cfg.DelegableSkills) {
 		return fmt.Sprintf("🔒 技能 `%s` 未配置在 `delegable_skills` 白名单中，无法委派。", rawSkill)
 	}
-	canonicalSkill, exists := localSkillExists(cfg, rawSkill)
+	canonicalSkill, exists := agent.DelegableSkill(cfg, rawSkill)
 	if !exists {
 		return fmt.Sprintf("❌ 本机技能目录中未找到 `%s`（需包含 `SKILL.md`），请先确认已安装。", rawSkill)
 	}
