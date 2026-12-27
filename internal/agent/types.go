@@ -52,6 +52,7 @@ type EventFunc func(Event)
 type ProgressFunc func(stage string)
 
 type TokenUsage struct {
+	Cumulative   bool // True when the CLI reports running totals for the thread.
 	InputTokens  int64
 	OutputTokens int64
 	CachedTokens int64

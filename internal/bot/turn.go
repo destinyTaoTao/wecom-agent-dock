@@ -690,6 +690,7 @@ func (b *Bot) executeTurn(
 	execDuration := time.Since(execStartedAt)
 	audit.Details.EngineMS = execDuration.Milliseconds()
 	audit.DurationMS = time.Since(startedAt).Milliseconds()
+	var next *store.Session
 	if res != nil {
 		audit.Details.WarmHit = res.WarmHit
 		audit.Details.ToolCalls = res.ToolCalls
@@ -701,8 +702,7 @@ func (b *Bot) executeTurn(
 		if res.Model != "" {
 			audit.Model = b.replyText(res.Model, false)
 		}
-		audit.InputTokens = res.Usage.InputTokens
-		audit.OutputTokens = res.Usage.OutputTokens
+		next = sessionAfterTurn(sess, res, audit, curHash)
 	}
 	notice := b.contactNotice(cfg)
 	if res != nil && res.Grant.Valid() && cfg.Access.WeComCLI != "" && sameAccess() && turnCtx.Err() == nil {
@@ -727,11 +727,7 @@ func (b *Bot) executeTurn(
 		if res != nil && res.ThreadID != "" && !errors.Is(runErr, agent.ErrStaleSession) {
 			room.mu.Lock()
 			if _, ok := valid(); ok {
-				count := int64(1)
-				if sess != nil && sess.ThreadID == res.ThreadID {
-					count += sess.TurnCount
-				}
-				canContinue = b.store.SaveSession(&store.Session{ChatID: msg.ChatID, UserID: msg.UserID, Agent: sessionAgent, ThreadID: res.ThreadID, ContextHash: curHash, TurnCount: count}) == nil
+				canContinue = b.store.SaveSession(next) == nil
 			}
 			room.mu.Unlock()
 		}
@@ -787,19 +783,7 @@ func (b *Bot) executeTurn(
 		return
 	}
 	if res.ThreadID != "" {
-		nextCount := int64(1)
-		if sess != nil && sess.ThreadID == res.ThreadID {
-			nextCount = sess.TurnCount + 1
-		}
-		err = b.store.SaveSession(&store.Session{
-			ChatID:       msg.ChatID,
-			UserID:       msg.UserID,
-			Agent:        sessionAgent,
-			ThreadID:     res.ThreadID,
-			ContextHash:  curHash,
-			TurnCount:    nextCount,
-			LastActiveAt: time.Now().Unix(),
-		})
+		err = b.store.SaveSession(next)
 	}
 
 	if err != nil {
@@ -902,8 +886,8 @@ func (b *Bot) executeTurn(
 				"warm_hit", res.WarmHit,
 				"inline", inline,
 				"duration_ms", audit.DurationMS,
-				"in_tok", res.Usage.InputTokens,
-				"out_tok", res.Usage.OutputTokens,
+				"in_tok", audit.InputTokens,
+				"out_tok", audit.OutputTokens,
 			)
 		} else {
 			log.Info("turn completed",
@@ -911,8 +895,8 @@ func (b *Bot) executeTurn(
 				"warm_hit", res.WarmHit,
 				"inline", inline,
 				"duration_ms", audit.DurationMS,
-				"in_tok", res.Usage.InputTokens,
-				"out_tok", res.Usage.OutputTokens,
+				"in_tok", audit.InputTokens,
+				"out_tok", audit.OutputTokens,
 			)
 		}
 	}
@@ -1036,4 +1020,27 @@ func loadTurnSkill(dir string) (string, error) {
 		return "", errors.New("invalid skill content")
 	}
 	return filepath.Join(dir, rel) + "\n" + string(raw), nil
+}
+
+// Persist the meter alongside the thread. A resumed CLI can report cumulative
+// usage, while others report only this turn. Missing reports on interrupted
+// turns must not zero the last known counter and charge the thread twice.
+func sessionAfterTurn(prev *store.Session, result *agent.TurnResult, audit *store.AuditLog, hash string) *store.Session {
+	next := &store.Session{ChatID: audit.ChatID, UserID: audit.UserID, Agent: audit.Agent,
+		ThreadID: result.ThreadID, ContextHash: hash, TurnCount: 1}
+	if prev != nil && result.ThreadID != "" && prev.ThreadID == result.ThreadID {
+		next.TurnCount += prev.TurnCount
+		next.ReportedInput, next.ReportedOutput = prev.ReportedInput, prev.ReportedOutput
+	}
+	u := result.Usage
+	audit.InputTokens, audit.OutputTokens = max(0, u.InputTokens), max(0, u.OutputTokens)
+	if u.Cumulative && (audit.InputTokens != 0 || audit.OutputTokens != 0) {
+		// A reset of either counter starts a fresh meter.
+		if u.InputTokens >= next.ReportedInput && u.OutputTokens >= next.ReportedOutput {
+			audit.InputTokens -= next.ReportedInput
+			audit.OutputTokens -= next.ReportedOutput
+		}
+		next.ReportedInput, next.ReportedOutput = max(0, u.InputTokens), max(0, u.OutputTokens)
+	}
+	return next
 }

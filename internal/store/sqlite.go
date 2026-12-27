@@ -47,14 +47,15 @@ type Group struct {
 }
 
 type Session struct {
-	SessionKey   string
-	ChatID       string
-	UserID       string
-	Agent        string
-	ThreadID     string
-	ContextHash  string
-	TurnCount    int64
-	LastActiveAt int64
+	SessionKey                    string
+	ChatID                        string
+	UserID                        string
+	Agent                         string
+	ThreadID                      string
+	ContextHash                   string
+	TurnCount                     int64
+	LastActiveAt                  int64
+	ReportedInput, ReportedOutput int64 // Last cumulative CLI snapshot for this thread.
 }
 
 // AuditDetails stores bounded operational evidence, never tool arguments,
@@ -193,6 +194,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	thread_id      TEXT NOT NULL,
 	context_hash   TEXT NOT NULL DEFAULT '',
 	turn_count     INTEGER NOT NULL DEFAULT 0,
+	reported_input INTEGER NOT NULL DEFAULT 0,
+	reported_output INTEGER NOT NULL DEFAULT 0,
 	last_active_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_chat_user ON sessions(chat_id, user_id);
@@ -294,6 +297,12 @@ func Open(dbPath string) (*Store, error) {
 		if err := ensureColumn(db, "group_options", col, "TEXT NOT NULL DEFAULT ''"); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("migrate group_options.%s: %w", col, err)
+		}
+	}
+	for _, col := range []string{"reported_input", "reported_output"} {
+		if err := ensureColumn(db, "sessions", col, "INTEGER NOT NULL DEFAULT 0"); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate sessions.%s: %w", col, err)
 		}
 	}
 	if err := ensureColumn(db, "audit_logs", "details", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
@@ -556,12 +565,12 @@ func SessionKey(chatID, userID, agent string) string {
 func (s *Store) GetSession(chatID, userID, agent string) (*Session, error) {
 	key := SessionKey(chatID, userID, agent)
 	row := s.db.QueryRow(`
-		SELECT session_key, chat_id, user_id, agent, thread_id, context_hash, turn_count, last_active_at
+		SELECT session_key, chat_id, user_id, agent, thread_id, context_hash, turn_count, last_active_at, reported_input, reported_output
 		FROM sessions WHERE session_key = ? AND chat_id=? AND user_id=? AND agent=?`, key, chatID, userID, agent)
 	var sess Session
 	err := row.Scan(
 		&sess.SessionKey, &sess.ChatID, &sess.UserID, &sess.Agent,
-		&sess.ThreadID, &sess.ContextHash, &sess.TurnCount, &sess.LastActiveAt,
+		&sess.ThreadID, &sess.ContextHash, &sess.TurnCount, &sess.LastActiveAt, &sess.ReportedInput, &sess.ReportedOutput,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -582,15 +591,17 @@ func (s *Store) SaveSession(sess *Session) error {
 		sess.LastActiveAt = time.Now().Unix()
 	}
 	_, err := s.db.Exec(`
-		INSERT INTO sessions (session_key, chat_id, user_id, agent, thread_id, context_hash, turn_count, last_active_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO sessions (session_key, chat_id, user_id, agent, thread_id, context_hash, turn_count, last_active_at, reported_input, reported_output)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_key) DO UPDATE SET
 			thread_id=excluded.thread_id,
 			context_hash=excluded.context_hash,
 			turn_count=excluded.turn_count,
+			reported_input=excluded.reported_input,
+			reported_output=excluded.reported_output,
 			last_active_at=excluded.last_active_at`,
 		sess.SessionKey, sess.ChatID, sess.UserID, sess.Agent,
-		sess.ThreadID, sess.ContextHash, sess.TurnCount, sess.LastActiveAt,
+		sess.ThreadID, sess.ContextHash, sess.TurnCount, sess.LastActiveAt, sess.ReportedInput, sess.ReportedOutput,
 	)
 	return err
 }

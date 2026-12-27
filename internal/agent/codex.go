@@ -261,9 +261,14 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 		case "turn.completed":
 			completed = true
 			if usage, ok := evt["usage"].(map[string]any); ok {
-				res.Usage.InputTokens += jsonInt64(usage["input_tokens"])
-				res.Usage.OutputTokens += jsonInt64(usage["output_tokens"])
-				res.Usage.CachedTokens += jsonInt64(usage["cached_input_tokens"])
+				// exec resume reports the thread total, including earlier turns.
+				// Keep the latest snapshot even if multiple completions arrive.
+				res.Usage = TokenUsage{
+					Cumulative:   true,
+					InputTokens:  jsonInt64(usage["input_tokens"]),
+					OutputTokens: jsonInt64(usage["output_tokens"]),
+					CachedTokens: jsonInt64(usage["cached_input_tokens"]),
+				}
 			}
 		case "turn.failed":
 			msg := ""

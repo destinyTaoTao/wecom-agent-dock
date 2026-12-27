@@ -40,7 +40,7 @@ func TestParseCodexJSONL(t *testing.T) {
 	if res.Answer != "根因已定位在 CouponService.java:88" {
 		t.Fatalf("unexpected answer: %q", res.Answer)
 	}
-	if res.Usage.InputTokens != 1500 || res.Usage.OutputTokens != 260 || res.Usage.CachedTokens != 400 {
+	if !res.Usage.Cumulative || res.Usage.InputTokens != 1500 || res.Usage.OutputTokens != 260 || res.Usage.CachedTokens != 400 {
 		t.Fatalf("unexpected usage: %+v", res.Usage)
 	}
 	if len(res.Tools) != 2 || res.Tools[1] != "toolbox-sit3.activity-execute-sql" {
