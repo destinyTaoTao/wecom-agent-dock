@@ -120,7 +120,14 @@ func (b *Bot) resolveProject(cfg *config.Config, alias string) (string, error) {
 }
 
 func (s projectSnapshot) readPaths(cfg *config.Config) []string {
-	paths := slices.Clone(s.Paths)
+	// The scan TTL avoids directory enumeration. It must not extend a read
+	// grant to a path that has stopped being a checkout in the meantime.
+	var paths []string
+	for _, path := range s.Paths {
+		if workspace.IsDiscoveredProject(s.Roots, cfg.DataDir, path) {
+			paths = append(paths, path)
+		}
+	}
 	// Explicitly configured non-Git projects inside the selected root
 	// remain usable. An alias outside it requires a deliberate binding.
 	if cfg.ProjectRoot != "" {

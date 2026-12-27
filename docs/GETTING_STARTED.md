@@ -129,7 +129,7 @@ bot_secret: "替换为 Secret"
 
 ### 自动发现与手动绑定
 
-`project_root` 留空时，程序从主目录下的 `projects`、`project`、`code`、`workspace`、`repos`、`src`、`source/repos` 和 `go/src` 查找 Git 仓库。Windows 也会查看本地固定磁盘根下常用的开发目录。不会遍历整块磁盘或整个用户主目录。单次扫描最多 4 层、3,000 个目录、40,000 个条目、512 个项目。索引保存在本机 SQLite，通常复用 10 分钟。扫描不拉取代码。
+`project_root` 留空时，程序从主目录下的 `projects`、`project`、`code`、`workspace`、`repos`、`src`、`source/repos` 和 `go/src` 查找 Git 仓库。Windows 也会查看本地固定磁盘根下常用的开发目录。不会遍历整块磁盘或整个用户主目录。单次扫描最多 4 层、3,000 个目录、40,000 个条目、512 个项目。索引保存在本机 SQLite，通常复用 10 分钟。扫描不拉取代码。未绑定项目的群每轮会复核发现的仓库，实际可读范围变化后会开启新会话，旧范围下的答案不能用 `/last` 补发。
 
 - 管理员用 `/project scan` 刷新索引，`/project search orders` 查名称。结果会发到当前会话，项目名敏感时请在管理员私聊中操作。
 - 新群直接 `/init` 后，Codex 和 Claude Code 可查发现的仓库，以及显式根目录中由 `repos` 登记的项目。根目录中的其他文件不会因此获得读取权限。普通成员私聊不继承群的自动发现范围。

@@ -128,3 +128,46 @@ func TestUnconfiguredRootUsesOnlyDetectedProjectsAndSupportsDocumentOnly(t *test
 		t.Fatal("accepted private group directory")
 	}
 }
+
+func TestDiscoveredAccessExpiresBeforeIndexRefresh(t *testing.T) {
+	for _, refresh := range []bool{false, true} {
+		name := "cached"
+		if refresh {
+			name = "refreshed"
+		}
+		t.Run(name, func(t *testing.T) {
+			b, a, tr := fixture(t)
+			root := t.TempDir()
+			b.cfg.ProjectRoot = root
+			repo := filepath.Join(root, "orders")
+			marker := filepath.Join(repo, ".git")
+			if err := os.MkdirAll(marker, 0700); err != nil {
+				t.Fatal(err)
+			}
+			dispatch(b, tr, "init", "owner", "/init")
+			dispatch(b, tr, "question", "member", "查询订单")
+			if len(a.calls) != 1 || !slices.Contains(a.calls[0].ExtraDirs, repo) {
+				t.Fatal("setup did not grant project")
+			}
+			dispatch(b, tr, "allow", "member", "/last")
+			if !strings.Contains(tr.latest(), "OrderService") {
+				t.Fatal("unchanged scope should allow /last")
+			}
+			// The folder is still on disk but is no longer a Git project.
+			if err := os.Remove(marker); err != nil {
+				t.Fatal(err)
+			}
+			if refresh {
+				dispatch(b, tr, "rescan", "owner", "/project scan")
+			}
+			dispatch(b, tr, "deny", "member", "/last")
+			if strings.Contains(tr.latest(), "OrderService") || len(a.calls) != 1 {
+				t.Error("recovered an answer from a stale project grant")
+			}
+			dispatch(b, tr, "next", "member", "查询群资料")
+			if len(a.calls) != 2 || slices.Contains(a.calls[1].ExtraDirs, repo) || slices.Contains(a.calls[1].PromptInput.ProjectNames, repo) || a.calls[1].ThreadID != "" {
+				t.Error("a stale discovery entry preserved file access or the old thread")
+			}
+		})
+	}
+}

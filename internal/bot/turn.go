@@ -197,12 +197,20 @@ func (b *Bot) executeTurn(
 	replyText := func(text string) string {
 		return b.replyText(text, access.raw && sameAccess() && b.IsAdmin(msg.UserID) == isAdmin && slotCtx.Err() == nil)
 	}
+	// Use the same validated project set for answer recovery, thread reuse
+	// and this turn's tools. A cached name is not a filesystem permission.
+	unbound := g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == ""
+	var discovered []string
+	if unbound && scopedTurn && msg.ChatType == "group" && caps.SupportsScopedMCP {
+		snapshot, _ := b.catalog(cfg, false)
+		discovered = snapshot.readPaths(cfg)
+	}
 	// A delivery retry may survive a model-only reload but must not cross a
 	// grant, group binding, administrator or tool-policy boundary.
 	scopeBytes, err := json.Marshal([]any{
 		policy, msg.ChatType, isAdmin, adminElevated, authorizationID, trustedGroup,
 		caps.SupportsScopedMCP, caps.SupportsTrustedGroup, sortedStringsCopy(grantedSkills),
-		g.DefaultEnv, g.RepoOriginPath, g.WorktreePath, g.Branch, g.Projects, g.RelatedDirs,
+		g.DefaultEnv, g.RepoOriginPath, g.WorktreePath, g.Branch, g.Projects, g.RelatedDirs, discovered,
 	})
 	if err != nil {
 		finish("error", "无法核验当前会话的权限范围。")
@@ -435,7 +443,6 @@ func (b *Bot) executeTurn(
 	// Discovery is only for unbound rooms. An explicit binding keeps its
 	// existing, narrower path set even when the index contains other repos.
 	var projectNames []string
-	unbound := g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == ""
 	promptRoot := cfg.ProjectRoot
 	if scopedTurn {
 		// A scan location is not a read grant. The private group directory is
@@ -445,13 +452,14 @@ func (b *Bot) executeTurn(
 			workDir = groupDir
 		}
 	}
-	if unbound && (!scopedTurn || msg.ChatType == "group" && caps.SupportsScopedMCP) {
-		snapshot, _ := b.catalog(cfg, false)
-		paths := snapshot.readPaths(cfg)
-		projectNames = projectHints(paths, msg.Text+"\n"+contextMD)
+	if unbound {
 		if scopedTurn {
-			extraDirs = append(extraDirs, paths...)
+			extraDirs = append(extraDirs, discovered...)
+		} else {
+			snapshot, _ := b.catalog(cfg, false)
+			discovered = snapshot.readPaths(cfg)
 		}
+		projectNames = projectHints(discovered, msg.Text+"\n"+contextMD)
 	}
 
 	// Step B: Smart session lookup (idle TTL + turn-cap rotation).
