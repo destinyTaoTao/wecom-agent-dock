@@ -153,6 +153,7 @@ func (b *Bot) executeTurn(
 	}
 
 	turnCtx, cancel := context.WithTimeout(slotCtx, timeout)
+	stream.BindProgress(turnCtx)
 	log = log.With("queue_ms", waited.Milliseconds())
 	log.Info("turn started", "agent", effAgent)
 	if waited >= time.Second {
@@ -218,7 +219,7 @@ func (b *Bot) executeTurn(
 			return
 		}
 		if cached.Scope == answerScope && cached.Answer != "" && (cached.Pending || recoverCmd == "/last") {
-			_, err = stream.Finish(slotCtx, "（重发最近一次完整答案，部分内容可能已送达）\n"+replyText(cached.Answer))
+			_, err = stream.FinishAnswer(slotCtx, "（重发最近一次完整答案，部分内容可能已送达）\n"+replyText(cached.Answer), true)
 			if err == nil {
 				room.mu.Lock()
 				if _, ok := valid(); ok {
@@ -606,7 +607,7 @@ func (b *Bot) executeTurn(
 		StateDirs:            cfg.TrustedStateDirs,
 		OnPreview: func(s string) {
 			if turnCtx.Err() == nil && sameAccess() {
-				stream.UpdatePreview(replyText(s))
+				stream.UpdatePreview(completedPreview(replyText(s)))
 			}
 		},
 		NoReplay:   resumeOnly,
@@ -795,9 +796,12 @@ func (b *Bot) executeTurn(
 		cleanAnswer += "\n\n> " + evidenceLine
 	}
 	cleanAnswer = replyText(cleanAnswer)
+	recoverable := false
 	if elevatedMode != "exec" {
 		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, recoveryKey, store.Recovery{Answer: cleanAnswer, Pending: true, Scope: answerScope}); err != nil {
 			log.Warn("cannot cache answer for recovery")
+		} else {
+			recoverable = true
 		}
 	}
 	room.mu.Unlock()
@@ -840,7 +844,7 @@ func (b *Bot) executeTurn(
 	}
 
 	deliveryStart := time.Now()
-	inline, finishErr := stream.Finish(slotCtx, deliverText)
+	inline, finishErr := stream.FinishAnswer(slotCtx, deliverText, recoverable)
 	audit.Details.DeliveryMS = time.Since(deliveryStart).Milliseconds()
 	audit.DurationMS = time.Since(startedAt).Milliseconds()
 	if finishErr != nil {
@@ -862,7 +866,9 @@ func (b *Bot) executeTurn(
 		if _, ok := valid(); !ok {
 			return
 		}
-		_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
+		if recoverable {
+			_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, recoveryKey)
+		}
 		if !adminElevated {
 			_ = b.store.SaveRecentReply(&store.RecentReply{
 				StreamID:  stream.StreamID(),

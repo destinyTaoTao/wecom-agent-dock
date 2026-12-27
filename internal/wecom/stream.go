@@ -141,6 +141,15 @@ func (s *StreamResponder) Start(initialStage string) {
 	s.sendProgressNow()
 }
 
+// BindProgress changes queued progress to the admitted turn's lifetime.
+// Revocation and timeout must also suppress already buffered previews. The
+// final cancellation notice uses its own context.
+func (s *StreamResponder) BindProgress(ctx context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.runCtx = ctx
+}
+
 // UpdateStage updates the live status label; pushes immediately if spacing allows,
 // otherwise schedules the timer right at the next allowed slot.
 func (s *StreamResponder) UpdateStage(stage string) {
@@ -236,11 +245,12 @@ func (s *StreamResponder) sendProgressNow() {
 		s.mu.Unlock()
 		return
 	}
+	progressCtx := s.runCtx
 	untilDetach := time.Until(s.started.Add(s.cfg.StreamWindow))
 	if untilDetach <= 0 {
 		s.detached = true
 		s.mu.Unlock()
-		c, cancel := context.WithTimeout(s.runCtx, 25*time.Second)
+		c, cancel := context.WithTimeout(progressCtx, 25*time.Second)
 		defer cancel()
 		notice := s.Tag() + "已转后台继续处理，完成后会在这里通知你。发送 `/stop` 可取消。"
 		if err := s.seal(c, notice); err != nil {
@@ -271,7 +281,7 @@ func (s *StreamResponder) sendProgressNow() {
 	s.sending = true
 	s.mu.Unlock()
 
-	c, cancel := context.WithTimeout(s.runCtx, 8*time.Second)
+	c, cancel := context.WithTimeout(progressCtx, 8*time.Second)
 	err := s.transport.ReplyStreamFrame(c, s.rctx, s.streamID, label, false, attachFB)
 	cancel()
 
@@ -297,7 +307,7 @@ func (s *StreamResponder) sendProgressNow() {
 			s.firstUpdateConsumed = true
 			s.firstUpdatePending = false
 		}
-		if errors.Is(err, ErrAckTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, ErrAckTimeout) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			// A late ACK for this progress frame could collide with a later
 			// inline final frame on the same req_id. Switch this turn's final
 			// delivery to proactive aibot_send_msg (fresh unique req_id)
@@ -350,6 +360,12 @@ func (s *StreamResponder) resetTimerLocked(delay time.Duration) {
 // Finish delivers the final answer, sealing the stream bubble or switching cleanly
 // to ACK-confirmed proactive markdown chunks if detached or over the stream size limit.
 func (s *StreamResponder) Finish(parent context.Context, content string) (deliveredInline bool, err error) {
+	return s.FinishAnswer(parent, content, false)
+}
+
+// FinishAnswer only advertises /last when the caller has verified an actual
+// cached answer. One-shot operations and failed cache writes cannot be replayed.
+func (s *StreamResponder) FinishAnswer(parent context.Context, content string, recoverable bool) (deliveredInline bool, err error) {
 	s.wire.Lock()
 	defer s.wire.Unlock()
 	s.mu.Lock()
@@ -413,7 +429,7 @@ func (s *StreamResponder) Finish(parent context.Context, content string) (delive
 			}
 			cancel()
 		}
-		return false, s.sendFinalMarkdown(parent, content, detached)
+		return false, s.sendFinalMarkdown(parent, content, detached, recoverable)
 	}
 
 	ctx, cancel := context.WithTimeout(parent, DefaultReplyTimeout)
@@ -429,14 +445,14 @@ func (s *StreamResponder) Finish(parent context.Context, content string) (delive
 			s.detached = true
 			s.streamClosed = true
 			s.mu.Unlock()
-			return false, s.sendFinalMarkdown(parent, content, true)
+			return false, s.sendFinalMarkdown(parent, content, true, recoverable)
 		}
 		return false, err
 	}
 	return true, nil
 }
 
-func (s *StreamResponder) sendFinalMarkdown(parent context.Context, out string, detached bool) error {
+func (s *StreamResponder) sendFinalMarkdown(parent context.Context, out string, detached, recoverable bool) error {
 	if detached {
 		prefix := s.Tag()
 		if s.cfg.MentionDetached && s.cfg.MentionPrefix != "" {
@@ -446,10 +462,10 @@ func (s *StreamResponder) sendFinalMarkdown(parent context.Context, out string, 
 	} else if s.cfg.MentionInline && s.cfg.MentionPrefix != "" {
 		out = prependMention(s.cfg.MentionPrefix, out)
 	}
-	return s.sendProactive(parent, out)
+	return s.sendProactive(parent, out, recoverable)
 }
 
-func (s *StreamResponder) sendProactive(parent context.Context, out string) error {
+func (s *StreamResponder) sendProactive(parent context.Context, out string, recoverable bool) error {
 	ctxAll, stop := context.WithTimeout(parent, 3*time.Minute)
 	defer stop()
 	feedbackID := ""
@@ -464,7 +480,15 @@ func (s *StreamResponder) sendProactive(parent context.Context, out string) erro
 	if parent.Err() != nil || errors.Is(err, context.Canceled) || total == 0 {
 		return wrapped
 	}
-	notice := s.Tag() + fmt.Sprintf("回复共 %d 段，已确认 %d 段，第 %d 段发送未确认。可在 30 分钟内发 /last 重发完整答案。", total, confirmed, confirmed+1)
+	notice := s.Tag() + fmt.Sprintf("回复共 %d 段，已确认 %d 段，第 %d 段发送未确认。", total, confirmed, confirmed+1)
+	if recoverable {
+		notice += "可在 30 分钟内发 /last 重发完整答案。"
+	} else {
+		notice += "请先核实处理结果，避免重复执行。"
+	}
+	if s.cfg.MentionDetached {
+		notice = prependMention(s.cfg.MentionPrefix, notice)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultReplyTimeout)
 	defer cancel()
 	_, _, _ = s.transport.SendMarkdownConfirmed(ctx, s.rctx, notice, "")

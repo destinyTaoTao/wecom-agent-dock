@@ -115,6 +115,8 @@ bot_secret: "替换为 Secret"
 | `turn_timeout_seconds` | 600 | 排队和执行分开计时。排队过期不执行，执行超时停止进程 |
 | `max_warm_sessions` / `warm_idle_minutes` | 5 / 10 | Claude Code 常驻会话数量和空闲回收时间，数量设为 0 即关闭 |
 
+回答生成期间，机器人会显示当前步骤。预览按完整行或中文句子更新，暂不展示还没写完的字段。只有成功缓存的答案才会在分段发送失败时提示补发。
+
 长任务若需运行 30 分钟，把 `turn_timeout_seconds` 调为 `1800`。转后台只改变通知方式，不延长执行时限。超过流式时限或内容过长时使用主动消息，长文按字节分段。默认 `mention_mode: always`，可设 `detached` 只在后台完成时提醒，或 `never` 关闭提醒。客户端实际提醒效果需在目标群验证。[企微流式回复与频率限制](https://developer.work.weixin.qq.com/document/path/101463)
 
 ### 反馈和复盘

@@ -4,6 +4,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
@@ -56,4 +57,16 @@ func (b *Bot) replyText(text string, original bool) string {
 		text = filter.Replace(text)
 	}
 	return wecom.ReplyText(text, original)
+}
+
+// The last delta may end halfway through a phone number, email or bare
+// credential. Only publish completed sentences/lines of the redacted text.
+// Stage updates remain live even for single-line answers.
+func completedPreview(s string) string {
+	i := strings.LastIndexAny(s, "。！？\r\n")
+	if i < 0 {
+		return ""
+	}
+	_, size := utf8.DecodeRuneInString(s[i:])
+	return strings.TrimSpace(s[:i+size])
 }
