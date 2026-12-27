@@ -95,7 +95,10 @@ func cmdRun(args []string) int {
 	}
 	defer st.Close()
 
-	if recovered, err := st.RecoverAbortedRuns(); err == nil && recovered > 0 {
+	if recovered, err := st.RecoverAbortedRuns(); err != nil {
+		slog.Error("cannot reconcile interrupted requests", "err", err)
+		return 1
+	} else if recovered > 0 {
 		slog.Warn("recovered stale running audit logs from previous exit", "count", recovered)
 	}
 

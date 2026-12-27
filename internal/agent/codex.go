@@ -198,6 +198,7 @@ func (a *CodexAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Eve
 func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*TurnResult, error) {
 	res := &TurnResult{ThreadID: initialThreadID}
 	var finalMsgs []string
+	calls := make(map[string]bool)
 	var completed bool
 	var turnErr error
 
@@ -217,7 +218,7 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 				it, _ := item["type"].(string)
 				if it != "agent_message" && it != "message" && it != "reasoning" && it != "tool_call" {
 					finalMsgs = finalMsgs[:0]
-					recordCodexTool(res, item, it)
+					recordCodexTool(res, item, it, calls, kind == "item.completed")
 					if emit != nil {
 						emit(Event{Kind: EventStage, Stage: codexStageFromItem(item)})
 					}
@@ -251,7 +252,7 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 						emit(Event{Kind: EventStage, Stage: "💭 正在分析推理并整理结论"})
 					}
 				default:
-					recordCodexTool(res, item, it)
+					recordCodexTool(res, item, it, calls, kind == "item.completed")
 					if emit != nil && (it == "web_search" || it == "mcp_tool_call" || it == "mcp_tool") {
 						emit(Event{Kind: EventStage, Stage: codexStageFromItem(item)})
 					}
@@ -390,7 +391,7 @@ func jsonInt64(v any) int64 {
 	}
 }
 
-func recordCodexTool(r *TurnResult, item map[string]any, kind string) {
+func recordCodexTool(r *TurnResult, item map[string]any, kind string, calls map[string]bool, terminal bool) {
 	switch kind {
 	case "mcp_tool_call", "mcp_tool":
 		server, _ := item["server"].(string)
@@ -403,5 +404,31 @@ func recordCodexTool(r *TurnResult, item map[string]any, kind string) {
 	case "function_call":
 		name, _ := item["name"].(string)
 		r.recordTool(name)
+	default:
+		return
+	}
+	id, _ := item["id"].(string)
+	if id == "" || len(id) > 256 {
+		return
+	}
+	done, seen := calls[id]
+	if done {
+		return
+	}
+	if !seen {
+		r.ToolCalls++
+		calls[id] = false
+	}
+	if !terminal {
+		return
+	}
+	calls[id] = true
+	result, _ := item["result"].(map[string]any)
+	status, _ := item["status"].(string)
+	switch {
+	case status == "failed" || status == "error" || item["error"] != nil || result["isError"] == true || result["is_error"] == true || jsonInt64(item["exit_code"]) != 0:
+		r.ToolFailures++
+	case status == "completed" || status == "success" || result != nil || item["exit_code"] != nil:
+		r.ToolReturns++
 	}
 }

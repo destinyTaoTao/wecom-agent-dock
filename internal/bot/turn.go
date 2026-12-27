@@ -47,7 +47,7 @@ func (b *Bot) executeTurn(
 		if !isAdmin || !b.IsAdmin(msg.UserID) || msg.ChatType != "group" || !cfg.AdminGroupTakeover || msg.FromVoice || msg.HasQuote || msg.HasMedia() {
 			audit.Status = "rejected"
 			audit.DurationMS = time.Since(startedAt).Milliseconds()
-			_ = b.store.InsertAudit(audit)
+			b.recordAudit(audit)
 			_, _ = stream.Finish(context.Background(), "🔒 管理员接管权限校验未通过，本次高权执行已中止。")
 			return
 		}
@@ -63,6 +63,7 @@ func (b *Bot) executeTurn(
 	}
 	caps := b.engine.Capabilities(effAgent)
 	profile := agent.ResolveProfile(cfg.Agents, effAgent, g.Model, g.Effort)
+	audit.Details.Effort = profile.Effort
 	scopedTurn := (msg.ChatType == "group" && !adminElevated) || !isAdmin
 	trustedGroup := !adminElevated && cfg.IsTrustedGroupMode() && msg.ChatType == "group" && caps.SupportsTrustedGroup
 
@@ -89,7 +90,7 @@ func (b *Bot) executeTurn(
 	finish := func(status, text string) {
 		audit.Status = status
 		audit.DurationMS = time.Since(startedAt).Milliseconds()
-		_ = b.store.InsertAudit(audit)
+		b.recordAudit(audit)
 		_, _ = stream.Finish(context.Background(), text)
 	}
 	valid := func() (*store.Group, bool) {
@@ -133,6 +134,7 @@ func (b *Bot) executeTurn(
 	// Keep stale requests from starting, but give an admitted turn its full
 	// execution budget. The WeCom stream window still starts on receipt.
 	waited := time.Since(startedAt)
+	audit.Details.QueueMS = waited.Milliseconds()
 	if waited >= timeout {
 		finish("timeout", "排队等待超时，尚未调用模型，请稍后重试。")
 		return
@@ -215,7 +217,7 @@ func (b *Bot) executeTurn(
 			if err != nil {
 				audit.Status = "delivery_unknown"
 			}
-			_ = b.store.InsertAudit(audit)
+			b.recordAudit(audit)
 			return
 		}
 		if recoverCmd == "/last" {
@@ -684,14 +686,29 @@ func (b *Bot) executeTurn(
 	})
 	release()
 	execDuration := time.Since(execStartedAt)
-	audit.DurationMS = execDuration.Milliseconds()
+	audit.Details.EngineMS = execDuration.Milliseconds()
+	audit.DurationMS = time.Since(startedAt).Milliseconds()
+	if res != nil {
+		audit.Details.WarmHit = res.WarmHit
+		audit.Details.ToolCalls = res.ToolCalls
+		audit.Details.ToolReturns = res.ToolReturns
+		audit.Details.ToolFailures = res.ToolFailures
+		for _, tool := range res.Tools {
+			audit.Details.Tools = append(audit.Details.Tools, b.replyText(tool, false))
+		}
+		if res.Model != "" {
+			audit.Model = b.replyText(res.Model, false)
+		}
+		audit.InputTokens = res.Usage.InputTokens
+		audit.OutputTokens = res.Usage.OutputTokens
+	}
 	notice := b.contactNotice(cfg)
 	if res != nil && res.Grant.Valid() && cfg.Access.WeComCLI != "" && sameAccess() && turnCtx.Err() == nil {
 		b.grants.remember(msg.BotName, res.GrantService, res.Grant)
 		notice = "\n\n企微 " + res.GrantService + " 权限不足，请管理员私聊机器人发送 /auth。"
 	}
 	if res != nil && res.ToolCalls > 0 {
-		log.Info("tool results", "agent", effAgent, "tools", res.Tools, "calls", res.ToolCalls, "returned", res.ToolReturns, "failed", res.ToolFailures, "unconfirmed", res.ToolCalls-res.ToolReturns-res.ToolFailures)
+		log.Info("tool results", "agent", effAgent, "tools", audit.Details.Tools, "calls", res.ToolCalls, "returned", res.ToolReturns, "failed", res.ToolFailures, "unconfirmed", res.ToolCalls-res.ToolReturns-res.ToolFailures)
 	}
 	if errors.Is(context.Cause(turnCtx), errExpiredGrant) {
 		b.engine.EvictSession(sessionKey)
@@ -750,7 +767,7 @@ func (b *Bot) executeTurn(
 		if adminElevated {
 			reply = "🛡️ [管理员接管模式] " + reply
 		}
-		_ = b.store.InsertAudit(audit)
+		b.recordAudit(audit)
 		_, _ = stream.Finish(context.Background(), reply)
 		if adminElevated {
 			slog.Warn("admin group elevated turn failed", "chat", msg.ChatID, "user", msg.UserID, "agent", sessionAgent, "mode", elevatedMode, "status", audit.Status, "duration_ms", audit.DurationMS, "err", audit.ErrorMsg)
@@ -837,7 +854,10 @@ func (b *Bot) executeTurn(
 		deliverText = cleanAnswer + sep + "🛡️ [管理员接管模式]"
 	}
 
+	deliveryStart := time.Now()
 	inline, finishErr := stream.Finish(slotCtx, deliverText)
+	audit.Details.DeliveryMS = time.Since(deliveryStart).Milliseconds()
+	audit.DurationMS = time.Since(startedAt).Milliseconds()
 	if finishErr != nil {
 		log.Error("deliver final reply failed", "err", b.replyText(finishErr.Error(), false))
 		audit.Status = "delivery_unknown"
@@ -848,11 +868,8 @@ func (b *Bot) executeTurn(
 	} else {
 		audit.Status = "ok"
 	}
-	audit.Model = res.Model
-	audit.InputTokens = res.Usage.InputTokens
-	audit.OutputTokens = res.Usage.OutputTokens
 	audit.ReplyPreview = truncateForLog(wecom.MaskBusiness(cleanAnswer), 300)
-	_ = b.store.InsertAudit(audit)
+	b.recordAudit(audit)
 
 	if finishErr == nil {
 		room.mu.Lock()

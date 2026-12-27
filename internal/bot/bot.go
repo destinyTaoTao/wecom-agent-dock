@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
@@ -31,6 +32,7 @@ type botRuntimeConfig struct {
 }
 
 type Bot struct {
+	auditFailures      atomic.Uint64
 	reloadMu           sync.Mutex
 	accessChecks       map[*activeAccess]struct{} // guarded by cfgMu
 	cfgMu              sync.RWMutex
@@ -501,7 +503,8 @@ func (b *Bot) StatusSnapshot() map[string]any {
 			"queued_global": snap.QueuedGlobal,
 			"max_global":    cfg.Concurrency.MaxGlobal,
 		},
-		"warm_pool": b.engine.PoolStats(),
+		"warm_pool":            b.engine.PoolStats(),
+		"audit_write_failures": b.auditFailures.Load(),
 	}
 	if sum, err := b.store.QueryStats(time.Now().AddDate(0, 0, -7)); err == nil {
 		out["stats_7d"] = sum
@@ -599,6 +602,15 @@ func (b *Bot) HandleFeedback(ev *wecom.FeedbackEvent) {
 	}
 }
 
+func (b *Bot) recordAudit(a *store.AuditLog) bool {
+	if err := b.store.InsertAudit(a); err != nil {
+		b.auditFailures.Add(1)
+		slog.Error("audit write failed", "trace", shortTraceID(a.MsgID), "status", a.Status, "err", b.replyText(err.Error(), false))
+		return false
+	}
+	return true
+}
+
 // HandleMessage is the 4-layer inbound pipeline:
 //  1. SQLite idempotent dedup
 //  2. Zero-token command interceptor + access control
@@ -612,16 +624,26 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	traceID := shortTraceID(msg.MsgID)
 	log := slog.With("trace", traceID, "bot", msg.BotName, "chat", msg.ChatID, "user", msg.UserID)
 
-	first, err := b.store.MarkMessageSeen(msg.MsgID, time.Now())
+	receipt := &store.AuditLog{BotName: msg.BotName, ChatID: msg.ChatID, UserID: msg.UserID, MsgID: msg.MsgID, Status: "declined"}
+	first, err := b.store.BeginMessage(receipt)
 	if err != nil {
-		log.Warn("dedup check failed", "err", err)
-		b.quickReply(ctx, tr, msg.ReplyCtx, "消息去重异常，请稍后重试。")
+		b.auditFailures.Add(1)
+		log.Error("cannot record callback", "err", b.replyText(err.Error(), false))
+		b.quickReply(ctx, tr, msg.ReplyCtx, "消息去重或审计暂不可用，未执行操作，请稍后重试。")
 		return
 	} else if !first {
 		log.Debug("duplicate message ignored")
 		return
 	}
 
+	// Pre-admission replies (permission checks, missing setup, oversized
+	// input) intentionally retain no user-controlled prompt or reply body.
+	handled := false
+	defer func() {
+		if !handled {
+			b.recordAudit(receipt)
+		}
+	}()
 	isAdmin := b.IsAdmin(msg.UserID)
 	isGroup := msg.ChatType == "group"
 
@@ -644,7 +666,8 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		if !validExec {
 			msg.Admitted()
 			b.quickReply(ctx, tr, msg.ReplyCtx, rejectReply)
-			_ = b.store.InsertAudit(&store.AuditLog{
+			handled = true
+			b.recordAudit(&store.AuditLog{
 				BotName:      msg.BotName,
 				ChatID:       msg.ChatID,
 				UserID:       msg.UserID,
@@ -677,7 +700,8 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			reply = b.replyText(reply, original && cfg == b.config() && b.IsAdmin(msg.UserID) == isAdmin)
 		}
 		b.quickReply(ctx, tr, msg.ReplyCtx, reply)
-		_ = b.store.InsertAudit(&store.AuditLog{
+		handled = true
+		b.recordAudit(&store.AuditLog{
 			BotName:      msg.BotName,
 			ChatID:       msg.ChatID,
 			UserID:       msg.UserID,
@@ -701,7 +725,8 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			rejectReply := "⚠️ 当前处于管理员接管模式，高权执行仅限文字直发，已拒绝语音、引用或附件消息。如需普通排查请先发送 `/takeover off`。"
 			msg.Admitted()
 			b.quickReply(ctx, tr, msg.ReplyCtx, rejectReply)
-			_ = b.store.InsertAudit(&store.AuditLog{
+			handled = true
+			b.recordAudit(&store.AuditLog{
 				BotName:      msg.BotName,
 				ChatID:       msg.ChatID,
 				UserID:       msg.UserID,
@@ -803,7 +828,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}
 
 	capturedEpoch := g.Epoch
-	var admitted bool
+	var admitted, recorded bool
 	var batch *pendingMedia
 
 	var authorizationID string
@@ -815,6 +840,8 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 
 	cfg := b.config()
 	queueTimeout := time.Duration(cfg.Concurrency.TurnTimeoutSeconds) * time.Second
+	handled = true
+	audit.Details.StreamID = stream.StreamID()
 	schedErr := b.sched.SubmitWithQueueTimeout(ctx, msg.ChatID, msg.UserID, isAdmin, queueTimeout,
 		func(pos int) {
 			admitted = true
@@ -826,7 +853,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			if pos > 0 {
 				log.Info("turn queued", "agent", auditAgent, "position", pos)
 			}
-			_ = b.store.InsertAudit(audit)
+			recorded = b.recordAudit(audit)
 			if pos > 0 {
 				stream.Start("已排队，轮到你时会自动处理。发 `/stop` 可取消。")
 			} else {
@@ -834,6 +861,13 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			}
 		},
 		func(slotCtx context.Context) {
+			if !recorded {
+				audit.Status = "error"
+				audit.ErrorMsg = "admission audit unavailable"
+				b.recordAudit(audit)
+				_, _ = stream.Finish(context.Background(), "审计暂不可用，未调用模型，请稍后重试。")
+				return
+			}
 			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode, authorizationID)
 		},
 	)
@@ -863,7 +897,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			userMsg = "❌ 任务调度失败：" + schedErr.Error()
 		}
 		audit.DurationMS = time.Since(startedAt).Milliseconds()
-		_ = b.store.InsertAudit(audit)
+		b.recordAudit(audit)
 		if admitted {
 			_, _ = stream.Finish(context.Background(), userMsg)
 		} else {

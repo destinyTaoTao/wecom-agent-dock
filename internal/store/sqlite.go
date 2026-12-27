@@ -56,7 +56,23 @@ type Session struct {
 	LastActiveAt int64
 }
 
+// AuditDetails stores bounded operational evidence, never tool arguments,
+// credentials, raw tool results or CLI session identifiers.
+type AuditDetails struct {
+	StreamID     string   `json:"stream_id,omitempty"`
+	Effort       string   `json:"effort,omitempty"`
+	QueueMS      int64    `json:"queue_ms,omitempty"`
+	EngineMS     int64    `json:"engine_ms,omitempty"`
+	DeliveryMS   int64    `json:"delivery_ms,omitempty"`
+	Tools        []string `json:"tools,omitempty"`
+	ToolCalls    int      `json:"tool_calls,omitempty"`
+	ToolReturns  int      `json:"tool_returns,omitempty"`
+	ToolFailures int      `json:"tool_failures,omitempty"`
+	WarmHit      bool     `json:"warm_hit,omitempty"`
+}
+
 type AuditLog struct {
+	Details      AuditDetails
 	ID           int64
 	BotName      string
 	ChatID       string
@@ -196,6 +212,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	duration_ms   INTEGER NOT NULL DEFAULT 0,
 	input_tokens  INTEGER NOT NULL DEFAULT 0,
 	output_tokens INTEGER NOT NULL DEFAULT 0,
+	details TEXT NOT NULL DEFAULT '{}',
 	created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
@@ -278,6 +295,10 @@ func Open(dbPath string) (*Store, error) {
 			return nil, fmt.Errorf("migrate group_options.%s: %w", col, err)
 		}
 	}
+	if err := ensureColumn(db, "audit_logs", "details", "TEXT NOT NULL DEFAULT '{}'"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate audit_logs.details: %w", err)
+	}
 	return &Store{db: db}, nil
 }
 
@@ -316,6 +337,37 @@ func (s *Store) Close() error {
 // --- Dedup ---
 
 // MarkMessageSeen atomically inserts msgid and returns true if this is the first time seeing it.
+// BeginMessage atomically claims a callback and writes a minimal receipt.
+// Never acknowledge the dedup key alone if the audit table is unavailable.
+func (s *Store) BeginMessage(a *AuditLog) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if a.CreatedAt == 0 {
+		a.CreatedAt = time.Now().Unix()
+	}
+	result, err := tx.Exec(`INSERT OR IGNORE INTO message_dedup(msgid,created_at) VALUES(?,?)`, a.MsgID, a.CreatedAt)
+	if err != nil {
+		return false, err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	// A delayed retry can arrive after the short dedup cache was pruned.
+	result, err = tx.Exec(`INSERT INTO audit_logs(bot_name,chat_id,user_id,msgid,status,created_at)
+		VALUES(?,?,?,?,'received',?) ON CONFLICT(msgid) DO NOTHING`, a.BotName, a.ChatID, a.UserID, a.MsgID, a.CreatedAt)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, tx.Commit()
+}
+
 func (s *Store) MarkMessageSeen(msgID string, now time.Time) (bool, error) {
 	if strings.TrimSpace(msgID) == "" {
 		return true, nil
@@ -602,11 +654,15 @@ func (s *Store) InsertAudit(log *AuditLog) error {
 	if log.CreatedAt == 0 {
 		log.CreatedAt = time.Now().Unix()
 	}
-	_, err := s.db.Exec(`
+	details, err := json.Marshal(log.Details)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
 		INSERT INTO audit_logs (
 			bot_name, chat_id, user_id, msgid, agent, model, prompt,
-			reply_preview, status, error_msg, duration_ms, input_tokens, output_tokens, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			reply_preview, status, error_msg, duration_ms, input_tokens, output_tokens, created_at,details
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?)
 		ON CONFLICT(msgid) DO UPDATE SET
 			agent=excluded.agent,
  model=excluded.model,
@@ -616,20 +672,20 @@ func (s *Store) InsertAudit(log *AuditLog) error {
 			error_msg=excluded.error_msg,
 			duration_ms=excluded.duration_ms,
 			input_tokens=excluded.input_tokens,
-			output_tokens=excluded.output_tokens`,
+			output_tokens=excluded.output_tokens, details=excluded.details`,
 		log.BotName, log.ChatID, log.UserID, log.MsgID, log.Agent, log.Model, log.Prompt,
-		log.ReplyPreview, log.Status, log.ErrorMsg, log.DurationMS, log.InputTokens, log.OutputTokens, log.CreatedAt,
+		log.ReplyPreview, log.Status, log.ErrorMsg, log.DurationMS, log.InputTokens, log.OutputTokens, log.CreatedAt, string(details),
 	)
 	return err
 }
 
-// RecoverAbortedRuns marks stale "running" audit rows left over from a previous
+// RecoverAbortedRuns marks unfinished receipts and tasks left over from a previous
 // crash or forced shutdown as "aborted" so statistics stay accurate.
 func (s *Store) RecoverAbortedRuns() (int64, error) {
 	res, err := s.db.Exec(`
 		UPDATE audit_logs
 		SET status = 'aborted', error_msg = CASE WHEN error_msg = '' THEN 'process restarted mid-turn' ELSE error_msg END
-		WHERE status = 'running'`)
+		WHERE status IN ('running','received')`)
 	if err != nil {
 		return 0, err
 	}
@@ -768,7 +824,7 @@ func (s *Store) QueryStats(since time.Time) (*StatsSummary, error) {
 			COUNT(DISTINCT chat_id),
 			COUNT(DISTINCT user_id)
 		FROM audit_logs
-		WHERE created_at >= ? AND status != 'command'`, sinceUnix)
+		WHERE created_at >= ? AND status NOT IN ('command','received','declined')`, sinceUnix)
 	if err := row.Scan(
 		&st.TotalRequests, &st.SuccessCount, &st.ErrorCount, &st.TimeoutCount, &st.AvgDurationMS,
 		&st.InputTokens, &st.OutputTokens, &st.ActiveGroups, &st.ActiveUsers,
@@ -780,7 +836,7 @@ func (s *Store) QueryStats(since time.Time) (*StatsSummary, error) {
 	rows, err := s.db.Query(`
 		SELECT agent, status, duration_ms, input_tokens, output_tokens
 		FROM audit_logs
-		WHERE created_at >= ? AND status != 'command'`, sinceUnix)
+		WHERE created_at >= ? AND status NOT IN ('command','received','declined')`, sinceUnix)
 	if err != nil {
 		return nil, err
 	}
