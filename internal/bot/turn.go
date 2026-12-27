@@ -398,6 +398,7 @@ func (b *Bot) executeTurn(
 		protectedSeen[key] = struct{}{}
 		protectedDirs = append(protectedDirs, p)
 	}
+	addProtected(cfg.ProjectRoot)
 	addProtected(g.RepoOriginPath)
 	for _, p := range projects(g) {
 		addProtected(p.Repo)
@@ -416,20 +417,21 @@ func (b *Bot) executeTurn(
 	// existing, narrower path set even when the index contains other repos.
 	var projectNames []string
 	unbound := g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == ""
-	if unbound && (msg.ChatType == "group" || isAdmin) {
-		snapshot, _ := b.catalog(cfg, false)
-		projectNames = snapshot.hints(cfg, msg.Text+"\n"+contextMD)
-		if cfg.ProjectRoot == "" {
-			// Implicit roots are search locations, never file grants. Only
-			// discovered Git projects may be opened by the structured tools.
-			if scopedTurn && caps.SupportsScopedMCP {
-				extraDirs = append(extraDirs, snapshot.Paths...)
-			} else if scopedTurn {
-				projectNames = nil
-			}
-		} else if scopedTurn && caps.UseGroupDirWhenUnbound {
-			extraDirs = append(extraDirs, workDir)
+	promptRoot := cfg.ProjectRoot
+	if scopedTurn {
+		// A scan location is not a read grant. The private group directory is
+		// the neutral working directory when no repo was explicitly bound.
+		promptRoot = ""
+		if unbound {
 			workDir = groupDir
+		}
+	}
+	if unbound && (!scopedTurn || msg.ChatType == "group" && caps.SupportsScopedMCP) {
+		snapshot, _ := b.catalog(cfg, false)
+		paths := snapshot.readPaths(cfg)
+		projectNames = projectHints(paths, msg.Text+"\n"+contextMD)
+		if scopedTurn {
+			extraDirs = append(extraDirs, paths...)
 		}
 	}
 
@@ -640,7 +642,7 @@ func (b *Bot) executeTurn(
 			ContextChanged:   contextChanged,
 			GroupDir:         groupDir,
 			WorkDir:          workDir,
-			ProjectRoot:      cfg.ProjectRoot,
+			ProjectRoot:      promptRoot,
 			RepoAlias:        g.RepoAlias,
 			Branch:           g.Branch,
 			Revisions:        refs,

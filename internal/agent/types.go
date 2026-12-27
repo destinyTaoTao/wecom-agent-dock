@@ -18,13 +18,12 @@ var ErrOutcomeUnknown = errors.New("执行结果未确认，请先核对工具�
 // Capabilities declares what an Agent CLI adapter natively supports so upper
 // layers (bot/prompt composer) never branch on concrete CLI names.
 type Capabilities struct {
-	UseGroupDirWhenUnbound bool // Limit implicit file searches to the room. Project reads require an explicit path.
-	NativeSystemPrompt     bool // supports dedicated system-prompt flag/file
-	NativeImages           bool // accepts image paths via CLI flags (--image / --file)
-	NativeFiles            bool // accepts file paths via CLI flags (--file)
-	PersistentSession      bool // supports long-lived bidirectional session reuse
-	SupportsScopedMCP      bool // mounts controlled read-only MCP via loopback mcp_guard in scoped turns
-	SupportsTrustedGroup   bool // supports trusted-group local troubleshooting skills/tools in group chats
+	NativeSystemPrompt   bool // supports dedicated system-prompt flag/file
+	NativeImages         bool // accepts image paths via CLI flags (--image / --file)
+	NativeFiles          bool // accepts file paths via CLI flags (--file)
+	PersistentSession    bool // supports long-lived bidirectional session reuse
+	SupportsScopedMCP    bool // mounts controlled read-only MCP via loopback mcp_guard in scoped turns
+	SupportsTrustedGroup bool // supports trusted-group local troubleshooting skills/tools in group chats
 }
 
 type EventKind string

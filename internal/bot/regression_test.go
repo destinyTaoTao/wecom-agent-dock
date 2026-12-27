@@ -433,7 +433,7 @@ func TestUnboundGroupAvoidsImplicitRootScans(t *testing.T) {
 		t.Fatal("missing first turn")
 	}
 	r := a.calls[0]
-	if r.WorkDir != r.GroupDir || !slices.Contains(r.ExtraDirs, root) || !strings.Contains(r.UserPrompt, "orders") || !strings.Contains(r.UserPrompt, root) {
+	if r.WorkDir != r.GroupDir || !slices.Equal(r.ExtraDirs, []string{project}) || !strings.Contains(r.UserPrompt, "orders") || !strings.Contains(r.UserPrompt, root) {
 		t.Fatal("implicit search still starts in project root or explicit access lost")
 	}
 	dispatch(b, tr, "3", "owner", "/dir orders")

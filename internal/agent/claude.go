@@ -51,13 +51,12 @@ func (a *ClaudeAdapter) DisplayName() string { return "Claude Code" }
 
 func (a *ClaudeAdapter) Capabilities() Capabilities {
 	return Capabilities{
-		UseGroupDirWhenUnbound: true,
-		NativeSystemPrompt:     true,
-		NativeImages:           false, // Claude reads staged local images via native Read tool
-		NativeFiles:            false,
-		PersistentSession:      true,
-		SupportsScopedMCP:      true,
-		SupportsTrustedGroup:   true,
+		NativeSystemPrompt:   true,
+		NativeImages:         false, // Scoped turns use dock_read for this message’s images.
+		NativeFiles:          false,
+		PersistentSession:    true,
+		SupportsScopedMCP:    true,
+		SupportsTrustedGroup: true,
 	}
 }
 

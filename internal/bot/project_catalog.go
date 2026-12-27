@@ -119,22 +119,26 @@ func (b *Bot) resolveProject(cfg *config.Config, alias string) (string, error) {
 	return found, nil
 }
 
-// Keep the visible list short. Projects explicitly named in a question or
-// the group's notes take priority without changing the session's read scope.
-func (s projectSnapshot) hints(cfg *config.Config, text string) []string {
+func (s projectSnapshot) readPaths(cfg *config.Config) []string {
 	paths := slices.Clone(s.Paths)
 	// Explicitly configured non-Git projects inside the selected root
 	// remain usable. An alias outside it requires a deliberate binding.
 	if cfg.ProjectRoot != "" {
 		for _, p := range cfg.Repos {
 			if rel, e := filepath.Rel(cfg.ProjectRoot, p); e == nil && filepath.IsLocal(rel) && !slices.Contains(paths, p) {
-				if st, err := os.Stat(p); err == nil && st.IsDir() {
+				if st, err := os.Stat(p); err == nil && st.IsDir() && safeProjectDir(cfg, p) {
 					paths = append(paths, p)
 				}
 			}
 		}
 		slices.Sort(paths)
 	}
+	return paths
+}
+
+// Keep the visible list short. Projects explicitly named in a question or
+// the group's notes take priority without changing the session's read scope.
+func projectHints(paths []string, text string) []string {
 	low := strings.ToLower(text)
 	var first, rest []string
 	for _, p := range paths {

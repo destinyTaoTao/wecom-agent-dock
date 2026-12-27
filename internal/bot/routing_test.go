@@ -129,6 +129,9 @@ func TestRoutingDM(t *testing.T) {
 	if a.calls[0].TrustedGroup {
 		t.Error("ordinary DM was marked trusted group")
 	}
+	if r := a.calls[0]; r.WorkDir != r.GroupDir || len(r.ExtraDirs) != 0 || r.PromptInput.ProjectRoot != "" || len(r.PromptInput.ProjectNames) != 0 {
+		t.Error("ordinary DM inherited unbound group project discovery")
+	}
 }
 
 func TestRouteDoesNotRestoreRemovedAccess(t *testing.T) {

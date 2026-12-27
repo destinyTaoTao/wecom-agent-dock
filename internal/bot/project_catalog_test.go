@@ -30,6 +30,10 @@ func TestCatalogPersistenceAmbiguityAndBinding(t *testing.T) {
 	if len(a.calls) != 1 || !strings.Contains(a.calls[0].UserPrompt, other) || !strings.Contains(a.calls[0].UserPrompt, orders) {
 		t.Fatal("unbound adapter lacks project hints")
 	}
+	r := a.calls[0]
+	if r.WorkDir != r.GroupDir || !slices.Contains(r.ExtraDirs, other) || !slices.Contains(r.ExtraDirs, orders) || slices.Contains(r.ExtraDirs, root) {
+		t.Error("grant project roots for source and history, never the parent scan directory")
+	}
 	raw, err := b.store.GetKV(catalogKey)
 	var snapshot projectSnapshot
 	if err != nil || json.Unmarshal([]byte(raw), &snapshot) != nil || len(snapshot.Paths) != 4 {

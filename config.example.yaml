@@ -5,8 +5,9 @@
 # 数据与状态目录（存放 bot.db、各群 CONTEXT.md / FAQ.md / docs / worktree / tmp）
 data_dir: "~/.wecom-agent-dock"
 
-# 推荐填写专用项目根目录，例如 "~/projects"。无绑定的群可读取此目录内的项目。
-# 留空会从常见开发目录发现 Git 仓库。只需文档问答时可指定一个空目录。
+# 这里是扫描起点，例如 "~/projects"。留空会从常见开发目录发现 Git 仓库。
+# 未绑定的群能查询发现的仓库及此目录内 repos 显式列出的项目。普通私聊不继承该范围。
+# 只需文档问答时指定一个空目录。需要隔离不同团队时，请在开群前用 /init 直接绑定。
 project_root: ""
 # 先匹配 repos 别名，再检查根目录直属子目录和以下相对布局。
 repo_patterns: []
