@@ -1,115 +1,106 @@
-![WeCom Agent Dock — 一艘驶向三个终端的引航船](docs/assets/cover.webp)
+![WeCom Agent Dock](docs/assets/cover.webp)
 
 # WeCom Agent Dock
 
-**在企业微信里 @ 一下，就能让电脑上的 Claude Code、Codex 或 OpenCode 帮你查代码、读截图、排查问题。** 群里可以直接追问，也可以引用先前的回复继续讨论。
+在企业微信群里 @ 机器人，让运行在自己电脑上的 **Codex 或 Claude Code** 查代码、核对需求、排查故障。网关主动连接企业微信，无需开放公网端口。
 
-A self-hosted WeCom gateway for local AI coding agents, skills and read-only MCP tools.
+管理员给群绑定项目、分支和环境。成员共享这些背景，各自续聊。默认可同时处理 5 个问题，同一人在同一群里连续发问会按顺序执行。
 
-[快速开始](#快速开始) · [接入与配置指南](docs/GETTING_STARTED.md) · [配置模板](config.example.yaml) · [权限与数据边界](#权限与数据边界) · [MIT](LICENSE)
+[快速开始](#快速开始) · [群里怎么用](#群里怎么用) · [权限边界](#权限边界) · [接入与运维指南](docs/GETTING_STARTED.md) · [完整配置](config.example.yaml)
 
-## 在群里怎么用
+## 群里怎么用
 
-管理员在群内 @ 机器人发送 `/init orders main`，或发 `/init 模板` 获取结构化多行卡片一次绑定多仓库、环境、迭代与背景。之后成员就可以发截图、归档文档或描述问题。下图是一段虚构对话，演示一次带上下文的追问。
+比如测试同事在群里提到下单超时。引用那条消息再 @ 机器人，就能把原话带进自己的会话。
 
-![模拟群聊。先排查订单提交超时，再确认重试是否会重复创建订单。](docs/assets/conversation.svg)
+![对话示意。机器人先询问请求号，收到补充后结合代码和测试环境日志给出判断。](docs/assets/conversation.svg)
 
-| 想做什么 | 在企微里发送 |
+上例使用虚构数据，查日志需先接入只读工具。机器人能用的是企微推送给它的消息、引用内容和它保存的问答。**无法通过智能机器人长连接补拉整群历史。** 重要决定可以引用原消息，交给管理员归档。[企微消息说明](https://developer.work.weixin.qq.com/document/path/100719)
+
+| 想做什么 | 在群内 @ 机器人后发送 |
 | --- | --- |
-| 绑定项目并开群（支持单行或结构化多行） | 管理员发 `/init orders main` 或 `/init 模板` |
-| 看自己的角色、权限来源和原文展示状态 | `/whoami` |
-| 确认当前项目、分支、文档、委派与引擎 | `/status` |
-| 取消当前任务，或换一个话题 | `/stop` 或 `新问题 帮我看这段报错` |
-| 补发最近的答案，或继续未完的排查 | `/last` 或 `/continue` |
-| 切换引擎、设置默认查询环境、归档群文档 | 管理员发 `/claude`、`/codex`、`/opencode`、`/env stage` 或带文件 `/doc 名称` |
-| 群内按需临时委派技能（`trusted` 模式） | 管理员发 `/grant <技能> [30m\|2h\|1d\|on] [@人]`、`/revoke`、`/grants` |
-| 群内管理员显式接管（需在配置主动开启） | 管理员文字直发 `/exec <指令>` 或 `/takeover [分钟\|status\|off]` |
-| 核对通讯录权限 | 管理员私聊 `/auth contact`。需要扫码时二维码只在运行电脑上显示 |
+| 继续问，或换个话题 | 直接追问，或发 `新问题 帮我看支付回调` |
+| 查项目、环境、权限 | `/status`、`/whoami` |
+| 停止、补发、续查 | `/stop` 停止本人的任务，`/last` 补发最近答案，`/continue` 续接未完成的排查 |
+| 看资料、给反馈 | `/doc`、`/faq`、`/反馈 有用`、`/反馈 有误` |
+| 管理员开群 | `/init orders main` 绑定单个项目，`/init 模板` 填写多项目、迭代和背景 |
+| 管理员切换引擎 | `/agent claude`、`/agent codex gpt-6.2-sol high`、`/agent default` |
+| 管理员维护群知识 | 引用文字发 `/doc 保存 验收规则`。用 `/复盘` 看反馈，核实后收录到 FAQ |
 
-每位成员在每个群、每个引擎中拥有独立会话。群内公开问答可以通过引用或相同业务单号关联。绑定多个仓库时，机器人可对照各自的分支快照；通过 `/doc` 归档到群 `docs/` 的文档也会自动纳入上下文感知，保留文件位置和排查依据。
+排查时会更新当前阶段，比如“📄 正在读取飞书文档”。默认 5 分钟仍未完成就转后台，完成后在原会话通知提问人。排队和执行各有 10 分钟时限。发 `/help` 可查看当前身份的命令。
 
 ## 快速开始
 
-准备好支持 **WebSocket 长连接** 的企业微信智能机器人、一个已在本机登录的 Agent CLI（使用 Claude Code 建议 **2.1.x 及以上**版本，以完整支持受限与免弹窗参数），以及 Git 和 Go 1.26.3 或兼容版本。只做普通问答时，可以先跳过通讯录、技能和 MCP。
+### 1. 创建企业微信智能机器人
 
-### 1. 克隆并构建
+在企业微信客户端打开 **工作台 → 智能机器人 → 创建机器人 → 手动创建**。选 **API模式创建**，连接方式选 **使用长连接**。先把可见范围限制到试用成员。[查看企微官方截图](https://open.work.weixin.qq.com/help2/pc/cat?doc_id=21677)
+
+![创建机器人、配置长连接、复制 Bot ID 和 Secret、设置可见范围并保存的步骤](docs/assets/wecom-setup.svg)
+
+### 2. 准备本机程序
+
+在运行账号下安装并登录一种 CLI，先在终端确认能正常提问。有对应平台发行包时，按[选包与校验](docs/GETTING_STARTED.md#首次启动)解压即可。从源码构建需要 Git 和 Go 1.26.3 或兼容工具链。
 
 ```sh
 git clone https://github.com/destinyTaoTao/wecom-agent-dock.git
 cd wecom-agent-dock
 ```
 
-**Windows PowerShell**
+Windows 在 PowerShell 执行下面的命令。macOS 执行 `sh scripts/build.sh all`。使用平台包时跳过编译，直接生成配置。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Action all
-.\wecom-agent-dock.exe init-config
 ```
-
-**macOS 终端**
-
-```sh
-sh scripts/build.sh all
-./wecom-agent-dock init-config
-```
-
-### 2. 编辑本机配置
-
-在生成的 `config.yaml` 中把 `default_agent` 设为已登录的 `claude`、`codex` 或 `opencode`，把 `project_root` 指向本机已有的项目目录。机器人凭据可以用模板中的环境变量，也可以把模板的 `bots` 整段替换为下面的配置。
-
-```yaml
-bots:
-  - name: dock
-    credentials_file: "~/.wecom-agent-dock/secrets/primary.yaml"
-```
-
-凭据文件只包含 `bot_id` 和 `bot_secret`，保存在仓库外。参考[文件格式与首次配对](docs/GETTING_STARTED.md#首次启动)。不要把个人令牌、内部网址、真实群聊或配置文件提交到 Git。
-
-### 3. 自检并启动
-
-| 平台 | 检查配置和 CLI | 前台运行 |
-| --- | --- | --- |
-| Windows | `.\wecom-agent-dock.exe check` | `.\wecom-agent-dock.exe run` |
-| macOS | `./wecom-agent-dock check` | `./wecom-agent-dock run` |
-
-首次启动时，如果没有配置管理员，请**私聊机器人**发送控制台显示的 `/pair 六位码`。再到测试群 @ 机器人发送 `/init`，用 `/status` 查看群配置。最后发一个普通问题验证模型确实能回答。`check` 只做本机自检。
-
-## 工作原理
-
-![企业微信通过长连接访问本机网关。网关按身份与会话调度 Agent，Agent 访问项目快照、模型服务与获准的只读工具。](docs/assets/architecture.svg)
-
-网关使用 Go 和纯 Go SQLite。它主动连接企业微信，无需公网回调服务。模型请求仍会发送到本机 CLI 配置的服务商，外部工具只在配置和授权范围内使用。
-
-| 群聊能力 | Claude Code | Codex | OpenCode |
-| --- | --- | --- | --- |
-| 续接会话 | 支持，另有常驻进程池 | 支持 | 支持 |
-| 截图和文件 | 通过 Read 读取 | 原生图片和本地文件 | 原生图片和文件 |
-| 受控 HTTP MCP | 支持 | 支持 | 未接入 |
-| trusted 群本机技能镜像 | 支持 | 支持 | 保持受限 |
-
-## 权限与数据边界
-
-- **谁能提问**由私聊策略、群开关和名单决定。管理员身份只来自配置或配对。`/role qa` 只切换回答视角。
-- **管理员原生权限与群内接管**：管理员私聊默认保留本机完整技能、原生 MCP（Claude 默认不自动注入 `read_only_mcp`）与 Auto-Memory，具体写入能力由各自权限配置（如 Claude `permission_mode`、Codex `sandbox_mode`）显式控制。群内接管（`admin_group_takeover`）默认关闭；主动开启后，仅管理员可通过文字直发 `/exec` 一次性接管或 `/takeover` 限时接管，并强制与普通群会话及共享工作树隔离、不向群员扩散、全程走凭据脱敏与审计。
-- **能调用什么**由群模式和引擎能力决定。默认 `restricted`。在 Windows 上，Codex 受限于 `unelevated` 沙箱不支持路径级 `deny-read`，`restricted` 模式虽保持只读并关闭联网，但仍无法屏蔽运行账号本身可读的本机文件，请使用专用低权限账号并配合 NTFS ACL 隔离敏感目录与凭据。`trusted` 允许授权群成员使用本机技能，并支持三级技能权限收敛（`trusted_skill_exclude_prefixes` 永久排除 > `privileged_skills` 仅管理员 > `delegable_skills` 按群/按人 `/grant` 临时放开并到期自动收回，放行后原汁原味执行）。请配合 `trusted_drop_env_vars`、可信团队、专用系统账号和只读数据源使用。
-- **回复给谁看**取决于发送位置。`access.raw_roles` 默认为空，常见个人字段会打码。按角色启用原文后，符合条件的提问产生的群回复对**全群**可见。凭据与模型 API Key 过滤独立执行。请先用虚构数据验收。
-- **本地保存什么**包括群文档、会话索引、审计、附件和短期答案恢复。受控会话内置常见云/凭据/Agent 隐私目录禁区与禁读红线；仍应将运行目录和数据目录放在 Git 工作区外，单独设置访问权限。
-
-[配置职位映射与扫码授权](docs/GETTING_STARTED.md#通讯录和扫码) · [接入技能和 MCP](docs/GETTING_STARTED.md#技能和工具) · [Windows / macOS 日常运维与自启](docs/GETTING_STARTED.md#日常运维)
-
-## 开发与扩展
-
-`internal/wecom` 收发消息，`internal/bot` 处理命令、授权和环境路由，`internal/agent` 管理 CLI、进程与工具代理。`internal/workspace` 维护独立 Git 工作树。`internal/scheduler` 管理并发和取消。
-
-增加新引擎时，在 `internal/agent` 实现 `Adapter`，在 `NewEngine` 注册，并在 `internal/config` 增加配置与别名。用 `Capabilities` 声明实际支持的功能。补充输出解析、超时、取消和权限测试后执行下面的检查。
 
 | 操作 | Windows PowerShell | macOS 终端 |
 | --- | --- | --- |
-| 静态检查与测试 | `.\scripts\build.ps1 -Action check` | `sh scripts/build.sh check` |
-| 生成源码与三个平台的发行包 | `.\scripts\package.ps1` | `CGO_ENABLED=0 go run ./scripts` |
+| 首次生成配置 | `.\wecom-agent-dock.exe init-config` | `./wecom-agent-dock init-config` |
+| 配置完成后自检 | `.\wecom-agent-dock.exe check` | `./wecom-agent-dock check` |
+| 前台启动 | `.\wecom-agent-dock.exe run` | `./wecom-agent-dock run` |
 
-支持构建 Windows x64、macOS Apple Silicon 和 Intel 版本。Windows 和 Linux 已运行离线测试。macOS 两种架构已交叉编译，首次部署请按[验收清单](docs/GETTING_STARTED.md#验收清单)核对本机 CLI 和图形授权窗口。
+### 3. 填好配置，再自检和启动
 
-## 许可证
+只编辑生成的 `config.yaml`。首次使用先确认这三项。
 
-本项目采用 [MIT License](LICENSE)。依赖的版权声明和许可条款见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。本项目独立开发，与企业微信和所接入的 Agent 厂商无隶属关系。
+- 把上图的两个**凭据**设为运行进程的环境变量，或按[凭据文件示例](docs/GETTING_STARTED.md#凭据和首次配对)将密钥单独保存在仓库外。
+- 默认**引擎**为 `codex`，模型 `gpt-6.2-sol`，推理强度 `high`。账号不支持该组合时，将 `agents.codex.model` 和 `effort` 都设成 `""`，或把 `default_agent` 改为 `claude`。
+- 用 `project_root` 限制**项目扫描范围**。留空时自动发现常用开发目录下的 Git 项目。群未绑定项目时可查询发现的仓库。试用时建议指向一个只含演示项目的目录。
+
+> **从旧开发版升级请使用新的 `data_dir`，重新配对和开群。**
+
+按表格执行 `check` 和 `run`。`check` 只检查本机。首次运行没有管理员时，**私聊**机器人发送控制台给出的 `/pair 六位码`。确认 `/whoami` 显示管理员后，把机器人加入内部测试群。
+
+### 4. 验证一次问答
+
+管理员在群里 @ 机器人发送 `/init 模板`，替换示例后整段发送。也可以用 `/init` 直接开群，或按下面的写法只绑定指定仓库。
+
+```text
+/init
+项目：orders@main，payments@release/1.0
+环境：SIT3
+迭代：订单重试和支付回调联调
+背景：重点核对重复下单、支付超时和退款规则。
+```
+
+发 `/status` 核对项目和分支，再问“订单创建入口在哪个文件？请给出方法名和依据”。接着问“它在哪里判断重复请求？”核对两次答案与仓库是否一致。
+
+## 权限边界
+
+![普通群聊从企微长连接到本机网关、Agent 适配器、只读工具和外部模型服务的路径](docs/assets/architecture.svg)
+
+| 会话 | 能使用什么 |
+| --- | --- |
+| 默认群聊 `restricted`、普通成员私聊 | Codex 和 Claude Code 使用限定范围的文件读取、搜索、Git 历史及配置的只读 MCP |
+| 已授权的 `trusted` 群成员 | 额外加载允许的原生技能。可单独接入飞书文档和管理员审查过的查询脚本 |
+| 管理员私聊 | 使用本机 CLI 的技能、MCP 和配置的权限模式。群内原生接管需另外开启，默认关闭 |
+
+普通群聊不开放通用 Shell、构建、改库、改代码或 Git 推送入口。网关保留获准技能的原文件。需要执行脚本的技能要登记具体只读入口。**脚本以运行账号执行，数据源也必须使用只读账号。** 建议单独建立低权限系统账号，避免将个人凭据交给群聊。
+
+群回复所有成员可见，`access.raw_roles` 默认为空。模型会接收本次问题和用到的上下文，接入前请确认代码和数据的使用范围。[技能、飞书与 MCP](docs/GETTING_STARTED.md#技能和工具) · [权限和存储](docs/GETTING_STARTED.md#权限与数据边界) · [上线验收](docs/GETTING_STARTED.md#验收清单)
+
+## 开发和扩展
+
+网关使用 Go 和 SQLite。`internal/wecom` 处理长连接及流式回复，`internal/bot` 管理授权和上下文，`internal/scheduler` 控制并发，`internal/workspace` 管理群文件与独立工作树。
+
+新引擎通过 `internal/agent` 的 `Adapter` 接入。注册时声明能力，补齐配置、事件解析、权限、续聊和取消测试。现有 OpenCode 适配器的群聊功能较少，暂未接入受控 MCP。[适配与验证](docs/GETTING_STARTED.md#开发验证)
+
+本项目独立开发，与企业微信和所接入的 Agent 厂商无隶属关系。[MIT](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.txt)

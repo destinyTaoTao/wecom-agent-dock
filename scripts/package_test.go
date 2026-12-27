@@ -25,7 +25,7 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 			t.Fatal("private files selected")
 		}
 	}
-	for _, f := range []string{"README.md", "docs/GETTING_STARTED.md", "docs/assets/cover.webp", "docs/assets/architecture.svg", "docs/assets/conversation.svg", "LICENSE", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh", "config.example.yaml", "internal/bot/authorization_darwin.go", "scripts/package.go"} {
+	for _, f := range []string{"README.md", "docs/GETTING_STARTED.md", "docs/assets/cover.webp", "docs/assets/wecom-setup.svg", "docs/assets/architecture.svg", "docs/assets/conversation.svg", "LICENSE", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh", "config.example.yaml", "internal/bot/authorization_darwin.go", "scripts/package.go"} {
 		if !slices.Contains(files, f) {
 			t.Fatal("missing", f)
 		}

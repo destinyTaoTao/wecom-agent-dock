@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" width="960" height="426" viewBox="0 0 960 426">
+  <title id="title">企业微信长连接机器人的创建步骤与本机配置对应关系</title>
+  <desc id="desc">从工作台打开智能机器人，选择创建机器人、手动创建、API模式创建。连接方式选择使用长连接。把自动生成的 Bot ID 和 Secret 分别保存到本机的两个环境变量，设置可见范围并保存。</desc>
+  <style>
+    text{font:18px "Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#12334b}
+    .title{font-size:23px;font-weight:700}.h{font-weight:650}.meta{font-size:16px;fill:#466078}
+    .no{font-size:17px;font-weight:650;fill:#fff;text-anchor:middle}
+    .value{font:600 18px Consolas,"SFMono-Regular",monospace;fill:#055850}
+    .choice{fill:#1454a7;font-weight:650}
+  </style>
+  <rect x=".75" y=".75" width="958.5" height="424.5" rx="16" fill="#fff" stroke="#c5d4e2" stroke-width="1.5"/>
+  <path fill="#f0f6fc" d="M1 17Q1 1 17 1H943Q959 1 959 17V68H1Z"/>
+  <text x="32" y="43" class="title">企业微信智能机器人</text>
+  <text x="923" y="41" class="meta" text-anchor="end">客户端操作示意</text>
+  <path d="M48 109V381" stroke="#cddff1" stroke-width="2"/>
+  <g fill="#215fae">
+    <circle cx="48" cy="111" r="16"/><circle cx="48" cy="184" r="16"/>
+    <circle cx="48" cy="268" r="16"/><circle cx="48" cy="380" r="16"/>
+  </g>
+  <g class="no">
+    <text class="no" x="48" y="117">1</text><text class="no" x="48" y="190">2</text>
+    <text class="no" x="48" y="274">3</text><text class="no" x="48" y="386">4</text>
+  </g>
+  <text class="h" x="85" y="117">打开创建页</text>
+  <text x="245" y="117">工作台</text><text x="370" y="117">智能机器人</text><text x="538" y="117">创建机器人</text><text class="choice" x="707" y="117">手动创建</text>
+  <path d="M328 105l6 6-6 6m168-12 6 6-6 6m169-12 6 6-6 6" stroke="#7894ac" stroke-width="2" fill="none" stroke-linecap="round"/>
+  <path d="M85 148H925M85 221H925M85 342H925" stroke="#dce5ee"/>
+  <text class="h" x="85" y="190">选择模式</text>
+  <rect x="234" y="163" width="151" height="42" rx="7" fill="#e9f3ff"/>
+  <text class="choice" x="247" y="190">API模式创建</text>
+  <text x="456" y="190">连接方式</text>
+  <circle cx="572" cy="184" r="9" stroke="#2164b6" stroke-width="2.5" fill="#fff"/>
+  <circle cx="572" cy="184" r="4.5" fill="#2164b6"/>
+  <text class="choice" x="594" y="190">使用长连接</text>
+  <text class="h" x="85" y="274">复制凭据</text>
+  <text class="meta" x="85" y="306">页面自动生成</text>
+  <rect x="234" y="235" width="691" height="93" rx="9" fill="#f1f8f7"/>
+  <text x="251" y="271" class="h">Bot ID</text><text x="251" y="308" class="h">Secret</text>
+  <path d="M344 264h52m-6-6 6 6-6 6m-46 31h52m-6-6 6 6-6 6" fill="none" stroke="#5a908d" stroke-width="2"/>
+  <text class="value" x="420" y="271">WECOM_BOT_ID</text>
+  <text class="value" x="420" y="308">WECOM_BOT_SECRET</text>
+  <text class="meta" x="701" y="289">保存到本机环境变量</text>
+  <text class="h" x="85" y="386">保存机器人</text>
+  <text x="245" y="386">设置可见范围，直接保存。API 模式暂不支持预览与调试。</text>
+</svg>

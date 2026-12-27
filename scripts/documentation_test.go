@@ -1,0 +1,145 @@
+package main
+
+import (
+	"bytes"
+	"encoding/xml"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+)
+
+func TestPublishedDocumentation(t *testing.T) {
+	t.Chdir("..")
+	for _, doc := range []string{"README.md", "docs/GETTING_STARTED.md"} {
+		raw, err := os.ReadFile(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range regexp.MustCompile(`\]\(([^)\s]+)\)`).FindAllSubmatch(raw, -1) {
+			ref := string(m[1])
+			if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://127.0.0.1:") {
+				continue
+			}
+			file, anchor, _ := strings.Cut(ref, "#")
+			if file == "" {
+				file = doc
+			} else {
+				file = path.Join(path.Dir(doc), file)
+			}
+			if !slices.Contains(common, file) && file != "LICENSE" && file != "THIRD_PARTY_NOTICES.txt" {
+				t.Errorf("%s links outside the platform package: %s", doc, ref)
+				continue
+			}
+			if anchor != "" {
+				content, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for line := range strings.SplitSeq(string(content), "\n") {
+					if strings.HasPrefix(line, "#") && strings.TrimSpace(strings.TrimLeft(line, "#")) == anchor {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("%s: unknown anchor %s", doc, ref)
+				}
+			}
+		}
+	}
+	for _, file := range common {
+		if path.Ext(file) != ".svg" {
+			continue
+		}
+		t.Run(path.Base(file), func(t *testing.T) {
+			raw, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dec := xml.NewDecoder(bytes.NewReader(raw))
+			seen := map[string]bool{}
+			for {
+				tok, err := dec.Token()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if el, ok := tok.(xml.StartElement); ok {
+					seen[el.Name.Local] = true
+					if el.Name.Local == "script" || el.Name.Local == "foreignObject" {
+						t.Error("unexpected interactive SVG content")
+					}
+					for _, attr := range el.Attr {
+						if attr.Name.Local == "href" && !strings.HasPrefix(attr.Value, "#") {
+							t.Error("external SVG content")
+						}
+					}
+				}
+			}
+			if !seen["svg"] || !seen["title"] || !seen["desc"] {
+				t.Error("diagram missing accessible title or description")
+			}
+		})
+	}
+}
+
+func TestGuideConfigurationExamples(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	t.Setenv("DOCS_MCP_TOKEN", "synthetic-token")
+	raw, err := os.ReadFile("../docs/GETTING_STARTED.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := regexp.MustCompile("(?s)```yaml\\r?\\n(.*?)```").FindAllSubmatch(raw, -1)
+	if len(blocks) < 8 {
+		t.Fatalf("only %d examples found", len(blocks))
+	}
+	file := filepath.Join(home, "config.yaml")
+	if err := os.WriteFile(file, blocks[0][1], 0600); err != nil {
+		t.Fatal(err)
+	}
+	credentials := filepath.Join(home, ".wecom-agent-dock", "secrets", "primary.yaml")
+	if err := os.MkdirAll(filepath.Dir(credentials), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credentials, blocks[1][1], 0600); err != nil {
+		t.Fatal(err)
+	}
+	base, err := config.Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.ValidateForRun(); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(base.DataDir, "skills", "order-guide")
+	if err := os.MkdirAll(skillDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("test guide"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range blocks[2:] {
+		cfg, err := config.Parse(m[1])
+		if err != nil {
+			t.Errorf("example %d: %v", i+3, err)
+			continue
+		}
+		cfg.Bots = base.Bots
+		if err := cfg.ValidateForRun(); err != nil {
+			t.Errorf("example %d: %v", i+3, err)
+		}
+	}
+}

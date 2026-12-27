@@ -28,7 +28,7 @@ type platform struct{ os, arch, ext string }
 var (
 	common = []string{
 		"README.md", "docs/GETTING_STARTED.md", "config.example.yaml",
-		"docs/assets/cover.webp", "docs/assets/conversation.svg", "docs/assets/architecture.svg",
+		"docs/assets/cover.webp", "docs/assets/wecom-setup.svg", "docs/assets/conversation.svg", "docs/assets/architecture.svg",
 	}
 	windowsFiles = []string{"scripts/run.ps1", "scripts/instance-lib.ps1", "scripts/start.cmd", "scripts/stop.cmd", "scripts/stop.ps1", "scripts/install-autostart.ps1"}
 	unixFiles    = []string{"scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
@@ -75,7 +75,8 @@ func release(parent string) error {
 	run := func(t platform, args ...string) (string, error) {
 		cmd := exec.Command("go", args...)
 		cmd.Dir = src
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off", "GOFLAGS=", "GOOS="+t.os, "GOARCH="+t.arch)
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off", "GOFLAGS=", "GOOS="+t.os, "GOARCH="+t.arch,
+			"WECOM_AGENT_DOCK_NATIVE_SMOKE=0", "WECOM_AGENT_DOCK_LIVE_SMOKE=0", "WECOM_AGENT_DOCK_LOOPBACK_SMOKE=0")
 		data, e := cmd.CombinedOutput()
 		if e != nil {
 			return "", fmt.Errorf("go %s for %s/%s failed: %s", args[0], t.os, t.arch, data)
@@ -100,6 +101,15 @@ func release(parent string) error {
 	}
 	if err = writeNotices(src, deps); err != nil {
 		return err
+	}
+	// Exercise the exact public tree on the build host. A successful local
+	// checkout test cannot catch missing files in the package allowlist.
+	host := platform{os: runtime.GOOS, arch: runtime.GOARCH}
+	for _, args := range [][]string{{"vet", "-mod=readonly", "./..."}, {"test", "-mod=readonly", "-count=1", "./..."}} {
+		if _, err := run(host, args...); err != nil {
+			return err
+		}
+		fmt.Printf("Public source go %s passed (%s/%s)\n", args[0], host.os, host.arch)
 	}
 	var assets []string
 	for _, t := range targets {

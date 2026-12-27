@@ -1,67 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="574" viewBox="0 0 1200 574" role="img" aria-labelledby="t d">
-  <title id="t">WeCom Agent Dock 群聊消息与工具调用路径</title>
-  <desc id="d">企业微信与本机网关通过 WebSocket 通信。网关检查权限，保存会话并调度 Agent。Agent 使用项目快照和技能，通过受控代理调用授权的只读工具，模型请求交给所配置的服务商。</desc>
-  <rect width="1200" height="574" rx="26" fill="#f1f6f4"/>
-  <g font-family="Segoe UI, PingFang SC, Microsoft YaHei, Noto Sans CJK SC, sans-serif">
-    <rect x="279" y="33" width="638" height="508" rx="26" fill="#dfede8" stroke="#80b9ae" stroke-width="2" stroke-dasharray="7 7"/>
-    <text x="310" y="83" font-size="25" font-weight="700" fill="#24665f">你的电脑</text>
-    <text x="888" y="83" font-size="22" text-anchor="end" fill="#356965">Windows / macOS</text>
-    <g fill="none" stroke="#397e80" stroke-width="3">
-      <path d="M235 212H304"/>
-      <path d="M304 240H235"/>
-      <path d="M571 214H620"/>
-      <path d="M620 240H571"/>
-      <path d="M437 307V376"/>
-      <path d="M755 307V376"/>
-      <path d="M891 443H961"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="414" viewBox="0 0 960 414" role="img" aria-labelledby="title desc">
+  <title id="title">普通群聊请求的处理路径</title>
+  <desc id="desc">本机网关通过企业微信长连接收发消息，按群和成员检查权限、排队和恢复会话。Codex 或 Claude Code 进程连接其模型服务，通过网关的只读工具访问本地项目、获准的文档和数据源。群背景、会话索引和审计留在本地。</desc>
+  <style>
+    text{font:17px "Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#324e63;text-anchor:middle}
+    .heading{font-size:20px;font-weight:650;fill:#173746}.tag{font-size:16px;fill:#116458;font-weight:650;text-anchor:start}
+    .white{fill:#fff}.mint{fill:#bcf2df}.muted{font-size:15px}
+  </style>
+  <defs>
+    <marker id="arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto-start-reverse"><path d="M0 0l6 3-6 3Z" fill="#527d88"/></marker>
+  </defs>
+  <rect width="960" height="414" rx="16" fill="#f7f9fc"/>
+  <rect x="218" y="17" width="524" height="380" rx="15" fill="#e5f4f0" stroke="#83b5aa" stroke-dasharray="5 4"/>
+  <text x="239" y="49" class="tag">本机 · 普通群聊</text>
+  <g stroke="#527d88" fill="none" stroke-width="2" marker-end="url(#arrow)">
+    <g marker-start="url(#arrow)">
+      <path d="M188 128H238"/><path d="M454 128H506"/><path d="M723 128H772"/>
+      <path d="M345 196V250"/><path d="M616 196V250"/><path d="M723 314H772"/>
     </g>
-    <path d="M893 224H963" fill="none" stroke="#a9572a" stroke-width="3"/>
-    <path fill="#397e80" d="M304 212l-14 -8v16z M235 240l14 -8v16z M620 214l-14 -8v16z M571 240l14 -8v16z M437 376l-8 -14h16z M755 376l-8 -14h16z M961 443l-14 -8v16z"/>
-    <path fill="#a9572a" d="M963 224l-14 -8v16z"/>
-    <g text-anchor="middle">
-      <g transform="translate(24 150)">
-        <rect width="207" height="150" rx="18" fill="#fff" stroke="#aacfc9" stroke-width="2"/>
-        <text x="103.5" y="51" font-size="26" font-weight="700" fill="#092f3a">企业微信</text>
-        <text x="103.5" y="88" font-size="21" fill="#376872">群聊 · 私聊</text>
-        <text x="103.5" y="119" font-size="21" fill="#376872">WebSocket</text>
-      </g>
-      <g transform="translate(308 143)">
-        <rect width="261" height="164" rx="18" fill="#0a3542" stroke="#0a3542" stroke-width="2"/>
-        <text x="130.5" y="58" font-size="26" font-weight="700" fill="#fff8de">本机网关</text>
-        <text x="130.5" y="95" font-size="21" fill="#b9ebdf">身份授权 · 并发调度</text>
-        <text x="130.5" y="126" font-size="21" fill="#b9ebdf">凭据过滤 · 流式回复</text>
-      </g>
-      <g transform="translate(624 143)">
-        <rect width="265" height="164" rx="18" fill="#97e6c4" stroke="#57b691" stroke-width="2"/>
-        <text x="132.5" y="58" font-size="26" font-weight="700" fill="#092f3a">本机 Agent</text>
-        <text x="132.5" y="95" font-size="21" fill="#376872">Claude Code · Codex</text>
-        <text x="132.5" y="126" font-size="21" fill="#376872">OpenCode</text>
-      </g>
-      <g transform="translate(968 150)">
-        <rect width="208" height="150" rx="18" fill="#ffefdb" stroke="#e6aa74" stroke-width="2"/>
-        <text x="104" y="51" font-size="26" font-weight="700" fill="#763f24">模型服务</text>
-        <text x="104" y="88" font-size="21" fill="#874a2f">沿用 CLI 配置</text>
-        <text x="104" y="119" font-size="21" fill="#874a2f">按需发送上下文</text>
-      </g>
-      <g transform="translate(308 380)">
-        <rect width="261" height="130" rx="18" fill="#fff" stroke="#99c3b8" stroke-width="2"/>
-        <text x="130.5" y="41" font-size="26" font-weight="700" fill="#092f3a">本地工作区</text>
-        <text x="130.5" y="78" font-size="21" fill="#376872">项目快照 · 群文档</text>
-        <text x="130.5" y="109" font-size="21" fill="#376872">SQLite · 会话与审计</text>
-      </g>
-      <g transform="translate(624 380)">
-        <rect width="265" height="130" rx="18" fill="#fff" stroke="#99c3b8" stroke-width="2"/>
-        <text x="132.5" y="41" font-size="26" font-weight="700" fill="#092f3a">只读 MCP 代理</text>
-        <text x="132.5" y="78" font-size="21" fill="#376872">环境选择 · 工具名单</text>
-        <text x="132.5" y="109" font-size="21" fill="#376872">上游认证 · 查询校验</text>
-      </g>
-      <g transform="translate(968 380)">
-        <rect width="208" height="130" rx="18" fill="#fff" stroke="#aacfc9" stroke-width="2"/>
-        <text x="104" y="41" font-size="26" font-weight="700" fill="#092f3a">授权数据源</text>
-        <text x="104" y="78" font-size="21" fill="#376872">日志 · 文档</text>
-        <text x="104" y="109" font-size="21" fill="#376872">数据库 · 缓存</text>
-      </g>
-      <text x="595" y="345" font-size="20" fill="#32685d">群聊工具按权限开放</text>
-    </g>
+    <path d="M506 314H454"/>
   </g>
+  <g fill="#fff" stroke="#bccfda">
+    <rect x="18" y="67" width="167" height="125" rx="10"/>
+    <rect x="775" y="67" width="167" height="125" rx="10"/>
+    <rect x="775" y="253" width="167" height="122" rx="10"/>
+    <rect x="241" y="253" width="210" height="122" rx="10"/>
+    <rect x="509" y="253" width="211" height="122" rx="10"/>
+  </g>
+  <rect x="241" y="67" width="210" height="125" rx="10" fill="#103d4b"/>
+  <rect x="509" y="67" width="211" height="125" rx="10" fill="#cbecdf" stroke="#81b9ab"/>
+  <text x="102" y="103" class="heading">企业微信</text>
+  <text x="102" y="137">@ 提问与引用</text>
+  <text x="102" y="166">进度与答复</text>
+  <text x="346" y="103" class="heading white">本机网关</text>
+  <text x="346" y="137" class="mint">身份校验 · 排队</text>
+  <text x="346" y="166" class="mint">会话续接 · 脱敏</text>
+  <text x="615" y="103" class="heading">Agent 适配器</text>
+  <text x="615" y="137">Codex</text>
+  <text x="615" y="166">Claude Code</text>
+  <text x="858" y="103" class="heading">模型服务</text>
+  <text x="858" y="137">按 CLI 配置</text>
+  <text x="858" y="166">接收所需上下文</text>
+  <text x="346" y="289" class="heading">本地资料</text>
+  <text x="346" y="321">群文档 · 项目快照</text>
+  <text x="346" y="350">群背景 · FAQ</text>
+  <text x="615" y="289" class="heading">只读工具</text>
+  <text x="615" y="321">目录范围 · 工具名单</text>
+  <text x="615" y="350">参数校验 · 独立凭据</text>
+  <text x="858" y="289" class="heading">获准的数据源</text>
+  <text x="858" y="321">日志 · 飞书文档</text>
+  <text x="858" y="350">数据库只读账号</text>
+  <text x="102" y="220" class="muted">WebSocket 长连接</text>
+  <text x="858" y="220" class="muted">由运行账号配置</text>
 </svg>
