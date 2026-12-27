@@ -215,7 +215,7 @@ type warmTestSession struct {
 	onTurn    func(ctx context.Context, s *warmTestSession) (*agent.TurnResult, error)
 }
 
-func (s *warmTestSession) SendTurn(ctx context.Context, _ string, _ agent.EventFunc) (*agent.TurnResult, error) {
+func (s *warmTestSession) SendTurn(ctx context.Context, _ agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
 	if s.onTurn != nil {
 		return s.onTurn(ctx, s)
 	}

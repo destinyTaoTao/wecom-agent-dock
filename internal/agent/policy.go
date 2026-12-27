@@ -83,13 +83,17 @@ func processEnv(restricted bool, drop []string, extra map[string]string) []strin
 	return config.FilterBotEnv(MergeEnv(base, drop, extra))
 }
 
+func (r TurnRequest) privateHomePath(kind string) string {
+	id := sha256.Sum256([]byte(r.SessionKey))
+	return filepath.Join(filepath.Dir(filepath.Dir(r.GroupDir)), "private", kind, fmt.Sprintf("%x", id[:16]))
+}
+
 // Keep credentials out of the group workspace. Link the login only, never the desktop configuration.
 func (r TurnRequest) privateHome(kind, auth, source string) (string, error) {
 	if !filepath.IsAbs(r.GroupDir) || r.SessionKey == "" {
 		return "", errors.New("缺少隔离会话目录")
 	}
-	id := sha256.Sum256([]byte(r.SessionKey))
-	dir := filepath.Join(filepath.Dir(filepath.Dir(r.GroupDir)), "private", kind, fmt.Sprintf("%x", id[:16]))
+	dir := r.privateHomePath(kind)
 	dst := filepath.Join(dir, auth)
 	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 		return "", err
@@ -718,15 +722,20 @@ func (r TurnRequest) claudeMCP() []string {
 	return r.claudeMCPArgs("")
 }
 
+func (r TurnRequest) claudeReadTools() []string {
+	tools := []string{"ToolSearch"}
+	if r.trustedOperator() {
+		tools = append(tools, "Skill")
+	}
+	return tools
+}
+
 func (r TurnRequest) claudeMCPArgs(mcpConfigFile string) []string {
 	raw, ok := r.claudeMCPJSON()
 	if !ok {
 		return []string{"--safe-mode"}
 	}
-	tools := []string{"Read", "Glob", "Grep", "ToolSearch"}
-	if r.trustedOperator() {
-		tools = append(tools, "Bash", "Skill", "Agent", "Task")
-	}
+	tools := r.claudeReadTools()
 	var denied []string
 	for _, name := range r.sortedMCPNames() {
 		svc := r.ReadOnlyMCP[name]
@@ -737,6 +746,7 @@ func (r TurnRequest) claudeMCPArgs(mcpConfigFile string) []string {
 			tools = append(tools, "mcp__"+name+"__"+tool)
 		}
 	}
+	denied = append(denied, "Bash", "PowerShell", "Agent", "Task", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch")
 	mcpRef := mcpConfigFile
 	if strings.TrimSpace(mcpRef) == "" {
 		mcpRef = string(raw)
@@ -887,24 +897,18 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 			fmt.Fprintf(&b, "model = %q\n", inheritedModel)
 		}
 	}
-	b.WriteString("default_permissions = \"group_read\"\napproval_policy = \"never\"\n[shell_environment_policy]\n")
-	if r.trustedOperator() {
-		excl, _ := json.Marshal(r.droppedEnvVars("WECOM_BOT_ID", "WECOM_BOT_SECRET", "CLAUDECODE"))
-		fmt.Fprintf(&b, "inherit = \"all\"\nexclude = %s\n", excl)
-	} else {
-		b.WriteString("inherit = \"core\"\nexclude = [\"*TOKEN*\", \"*SECRET*\", \"*PASSWORD*\", \"*KEY*\", \"*COOKIE*\"]\n")
+	b.WriteString("default_permissions = \"group_read\"\napproval_policy = \"never\"\nweb_search = \"disabled\"\nproject_doc_max_bytes = 0\n")
+	if err := writeDisabledHostSkills(&b, user, dir, mirroredSkills); err != nil {
+		return "", err
 	}
+	excl, _ := json.Marshal(r.droppedEnvVars("WECOM_BOT_ID", "WECOM_BOT_SECRET", "CLAUDECODE", "*TOKEN*", "*SECRET*", "*PASSWORD*", "*KEY*", "*COOKIE*"))
+	fmt.Fprintf(&b, "[shell_environment_policy]\ninherit = \"core\"\nexclude = %s\n", excl)
 	if runtime.GOOS == "windows" {
-		// Windows non-interactive service processes cannot invoke the UAC
-		// elevated sandbox helper, and unelevated restricted-token mode
-		// refuses deny-read rules. Keep read-only root + scoped network +
-		// explicit MCP allowlist; in trusted group mode allow targeted writes
-		// to mirrored self-learning skill dirs, configured runtime state,
-		// isolated CODEX_HOME, and safe temp dir while keeping repos, worktrees,
-		// group dirs, and hidden skills strictly read-only.
+		// The non-interactive Windows sandbox cannot use deny-read rules.
+		// The structured read tools enforce paths independently of the CLI.
 		b.WriteString("[windows]\nsandbox = \"unelevated\"\n")
 	}
-	fmt.Fprintf(&b, "[permissions.group_read.network]\nenabled = %t\n[permissions.group_read.filesystem]\n\":root\" = \"read\"\n", r.trustedOperator())
+	b.WriteString("[permissions.group_read.network]\nenabled = false\n[permissions.group_read.filesystem]\n\":root\" = \"read\"\n")
 	// Reject sensitive personal/bot roots as working directories on all OSes.
 	botDataDir := filepath.Dir(filepath.Dir(r.GroupDir))
 	denied := map[string]bool{}
@@ -969,4 +973,91 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+// Scoped CLIs must not use an untrusted checkout as their process directory.
+// Keep the real project in the prompt and serve its files through dock_read.
+func isolatedWorkDir(home string) (string, error) {
+	if !filepath.IsAbs(home) {
+		return "", errors.New("缺少隔离目录")
+	}
+	dir := filepath.Join(home, "workspace")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() || st.Mode()&(os.ModeIrregular|os.ModeSymlink) != 0 {
+		return "", errors.New("隔离工作目录异常")
+	}
+	return dir, nil
+}
+
+// CODEX_HOME alone does not turn off OS-level .agents/skills discovery.
+// Disable each disallowed SKILL.md, including linked and nested skills.
+// A directory-level skills.config entry does not disable its children.
+func writeDisabledHostSkills(b *strings.Builder, user, home string, allowed map[string]string) error {
+	roots := []string{user, systemProfile()}
+	for dir := home; dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		roots = append(roots, dir)
+	}
+	seen := map[string]bool{}
+	var disabled []string
+	var walk func(string, int) error
+	walk = func(dir string, depth int) error {
+		key := normalizePathForCompare(dir)
+		if seen[key] {
+			return nil
+		}
+		seen[key] = true
+		if depth > 12 || len(seen) > 10000 {
+			return errors.New("技能目录过深或包含循环链接")
+		}
+		info, err := os.Stat(dir)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return errors.New("无法检查本机技能目录")
+		}
+		if !info.IsDir() {
+			return nil
+		}
+		file := filepath.Join(dir, "SKILL.md")
+		if st, err := os.Stat(file); err == nil && st.Mode().IsRegular() {
+			real, ok := canonicalPath(dir)
+			if !ok || normalizePathForCompare(allowed[filepath.Base(dir)]) != normalizePathForCompare(real) {
+				disabled = append(disabled, filepath.ToSlash(file))
+				if resolved, ok := canonicalPath(file); ok {
+					disabled = append(disabled, filepath.ToSlash(resolved))
+				}
+			}
+			return nil
+		} else if err != nil && !os.IsNotExist(err) {
+			return errors.New("无法检查本机技能文件")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return errors.New("无法枚举本机技能目录")
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".") || (!e.IsDir() && e.Type()&os.ModeSymlink == 0) {
+				continue
+			}
+			if err := walk(filepath.Join(dir, e.Name()), depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, root := range roots {
+		if root != "" {
+			if err := walk(filepath.Join(root, ".agents", "skills"), 0); err != nil {
+				return err
+			}
+		}
+	}
+	slices.Sort(disabled)
+	for _, file := range slices.Compact(disabled) {
+		fmt.Fprintf(b, "[[skills.config]]\npath = %q\nenabled = false\n", file)
+	}
+	return nil
 }

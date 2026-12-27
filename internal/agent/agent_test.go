@@ -127,7 +127,7 @@ func (s *stubPersistentSession) Close() error {
 	s.closed.Store(true)
 	return nil
 }
-func (s *stubPersistentSession) SendTurn(_ context.Context, prompt string, _ EventFunc) (*TurnResult, error) {
+func (s *stubPersistentSession) SendTurn(_ context.Context, req TurnRequest, _ EventFunc) (*TurnResult, error) {
 	if s.failNext.Swap(false) {
 		return nil, errors.Join(ErrNotSent, errors.New("broken pipe"))
 	}
@@ -135,7 +135,7 @@ func (s *stubPersistentSession) SendTurn(_ context.Context, prompt string, _ Eve
 	if s.tid == "" {
 		s.tid = "warm-tid-1"
 	}
-	return &TurnResult{ThreadID: s.tid, Answer: "warm:" + prompt, Model: "m1", Usage: TokenUsage{InputTokens: int64(n * 10)}}, nil
+	return &TurnResult{ThreadID: s.tid, Answer: "warm:" + req.UserPrompt, Model: "m1", Usage: TokenUsage{InputTokens: int64(n * 10)}}, nil
 }
 
 type stubPersistentAdapter struct {
@@ -270,7 +270,7 @@ type blockingPersistentSession struct {
 	release chan struct{}
 }
 
-func (s *blockingPersistentSession) SendTurn(_ context.Context, prompt string, _ EventFunc) (*TurnResult, error) {
+func (s *blockingPersistentSession) SendTurn(_ context.Context, req TurnRequest, _ EventFunc) (*TurnResult, error) {
 	if s.started != nil {
 		select {
 		case s.started <- struct{}{}:
@@ -280,7 +280,7 @@ func (s *blockingPersistentSession) SendTurn(_ context.Context, prompt string, _
 	if s.release != nil {
 		<-s.release
 	}
-	return s.stubPersistentSession.SendTurn(context.Background(), prompt, nil)
+	return s.stubPersistentSession.SendTurn(context.Background(), req, nil)
 }
 
 type reloadTestAdapter struct {
@@ -570,7 +570,9 @@ func TestClaudeSessionFingerprintConfigFields(t *testing.T) {
 		{"extra_args_value", func(c *config.ClaudeConfig) { c.ExtraArgs = []string{"--foo", "2"} }},
 		{"extra_args_added", func(c *config.ClaudeConfig) { c.ExtraArgs = []string{"--foo", "1", "--bar"} }},
 		{"env_value", func(c *config.ClaudeConfig) { c.Env = map[string]string{"Z_KEY": "val-z", "A_KEY": "val-a-changed"} }},
-		{"env_key_added", func(c *config.ClaudeConfig) { c.Env = map[string]string{"Z_KEY": "val-z", "A_KEY": "val-a", "M_KEY": "m"} }},
+		{"env_key_added", func(c *config.ClaudeConfig) {
+			c.Env = map[string]string{"Z_KEY": "val-z", "A_KEY": "val-a", "M_KEY": "m"}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

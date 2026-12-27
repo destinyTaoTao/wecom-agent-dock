@@ -281,7 +281,7 @@ func (p *SessionPool) RunTurn(
 		p.mu.Unlock()
 	}
 
-	res, err := entry.session.SendTurn(ctx, req.UserPrompt, emit)
+	res, err := entry.session.SendTurn(ctx, req, emit)
 	if err != nil || !entry.session.Alive() {
 		p.removeAndClose(key, entry)
 		return res, err

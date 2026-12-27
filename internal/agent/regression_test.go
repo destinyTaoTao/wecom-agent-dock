@@ -87,7 +87,7 @@ type pendingSession struct {
 	owner *midTurnFailure
 }
 
-func (p *pendingSession) SendTurn(_ context.Context, _ string, emit EventFunc) (*TurnResult, error) {
+func (p *pendingSession) SendTurn(_ context.Context, _ TurnRequest, emit EventFunc) (*TurnResult, error) {
 	p.owner.executions++
 	emit(Event{Kind: EventStage, Stage: "tool done"})
 	return nil, io.ErrUnexpectedEOF
@@ -317,8 +317,8 @@ func TestTrustedGroupModeClaudeAndCodexArgs(t *testing.T) {
 		t.Fatalf("expected trusted claude mcp.json file, got %q %v", mcpFile, err)
 	}
 	cArgs := strings.Join(NewClaudeAdapter(cfg.Claude).buildBaseArgsWithMCP(r, "", mcpFile, true), " ")
-	if strings.Contains(cArgs, "--dangerously") || !strings.Contains(cArgs, "--strict-mcp-config") || !strings.Contains(cArgs, "--permission-mode dontAsk") || !strings.Contains(cArgs, "Bash,Skill") || !strings.Contains(cArgs, "mcp__toolbox-sit6__activity-execute-sql") || strings.Contains(cArgs, "--restricted") || strings.Contains(cArgs, "--disable-slash-commands") {
-		t.Fatalf("trusted claude should allow native skills/bash: %s", cArgs)
+	if strings.Contains(cArgs, "--dangerously") || !strings.Contains(cArgs, "--strict-mcp-config") || !strings.Contains(cArgs, "--permission-mode dontAsk") || !strings.Contains(cArgs, "--tools ToolSearch,Skill ") || !strings.Contains(cArgs, "--allowedTools ToolSearch,Skill,mcp__") || !strings.Contains(cArgs, "mcp__toolbox-sit6__activity-execute-sql") || strings.Contains(cArgs, "--restricted") || strings.Contains(cArgs, "--disable-slash-commands") {
+		t.Fatalf("trusted claude should allow native skills and guarded MCP only: %s", cArgs)
 	}
 	if !strings.Contains(cArgs, "--mcp-config "+mcpFile) || !strings.Contains(cArgs, "--disallowedTools mcp__toolbox-sit6__redis-del") {
 		t.Fatalf("trusted claude must still mount mcp.json and keep disabled write tools blocked: %s", cArgs)
@@ -332,7 +332,7 @@ func TestTrustedGroupModeClaudeAndCodexArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(home, "config.toml"))
-	if err != nil || !strings.Contains(string(data), "enabled = true") || !strings.Contains(string(data), `enabled_tools = ["activity-execute-sql"]`) || strings.Contains(string(data), "redis-del") {
+	if err != nil || !strings.Contains(string(data), "[permissions.group_read.network]\nenabled = false") || strings.Contains(string(data), "enabled = true") || !strings.Contains(string(data), `enabled_tools = ["activity-execute-sql"]`) || strings.Contains(string(data), "redis-del") {
 		t.Fatal("invalid trusted network/tools")
 	}
 	// In group_mode=trusted, authorized ordinary group members also get trusted troubleshooting.
@@ -612,7 +612,7 @@ func TestClaudeTrustedCleanHomeAndLiveSkillMirroring(t *testing.T) {
 	}
 	rawArgs := a.buildBaseArgsWithMCP(r, "", filepath.Join(dir, "mcp.json"), true)
 	args := strings.Join(rawArgs, " ")
-	for _, want := range []string{"--include-partial-messages", "--tools Read,Glob,Grep,Bash,Skill,Agent,ToolSearch", "ToolSearch,Bash,Skill,Agent,Task", "--model deepseek-v4.1-flash[1m]", "--effort max"} {
+	for _, want := range []string{"--include-partial-messages", "--tools ToolSearch,Skill", "--setting-sources user", "disableAllHooks", "--model deepseek-v4.1-flash[1m]", "--effort max"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("missing trusted claude arg %q in %s", want, args)
 		}
@@ -1110,9 +1110,13 @@ func TestCodexTrustedWriteScopeAndModeIsolation(t *testing.T) {
 				}
 			}
 		}
-		// Mirrored self-learning skill dirs (including non-hardcoded custom skills)
-		// and runtime state dirs must all be writable.
-		for _, wantDir := range []string{skillState, cacheState, logsSkill, disconfSkill, apiSkill, customSkill, homeTrusted} {
+		// Only dedicated state may be updated, never executable skills or CLI logins.
+		for _, blocked := range []string{logsSkill, disconfSkill, apiSkill, customSkill, homeTrusted} {
+			if containsNormPath(writePaths, blocked) {
+				t.Fatalf("writable code or provider home: %q", blocked)
+			}
+		}
+		for _, wantDir := range []string{skillState, cacheState} {
 			wantReal, err := filepath.EvalSymlinks(wantDir)
 			if err != nil {
 				t.Fatal(err)
@@ -1300,7 +1304,12 @@ func TestCodexTrustedWriteScopeBoundaryLinksAndSimilarNames(t *testing.T) {
 		}
 		return false
 	}
-	for _, wantDir := range []string{activeInConfig, activeOutsideConfig, repoOld, skillState, cacheState, homeTrusted, safeTmp} {
+	for _, blocked := range []string{activeInConfig, activeOutsideConfig, repoOld, homeTrusted, safeTmp} {
+		if hasWrite(blocked) {
+			t.Fatalf("writable code, temp or provider home: %q", blocked)
+		}
+	}
+	for _, wantDir := range []string{skillState, cacheState} {
 		if !hasWrite(wantDir) {
 			t.Fatalf("P2-01 B / sibling check failed: expected write grant for %q; got %v", wantDir, writePaths)
 		}
@@ -1751,7 +1760,12 @@ func TestCodexForeignGroupAndProtectedOriginsWriteIsolation(t *testing.T) {
 		}
 		return false
 	}
-	for _, wantDir := range []string{normalSkill, alphaSibling, skillState, cacheState, homeTrusted, safeTmp} {
+	for _, blocked := range []string{normalSkill, alphaSibling, homeTrusted, safeTmp} {
+		if hasWrite(blocked) {
+			t.Fatalf("writable code, temp or provider home: %q", blocked)
+		}
+	}
+	for _, wantDir := range []string{skillState, cacheState} {
 		if !hasWrite(wantDir) {
 			t.Fatalf("expected legitimate write grant for %q; got %v", wantDir, writePaths)
 		}
@@ -2051,11 +2065,11 @@ func TestClaudeSubagentSessionIDAndChildResultIsolation(t *testing.T) {
 		sess.lines <- []byte(`{"type":"result","result":"main-2","usage":{"input_tokens":22}}`)
 	}()
 
-	w1, err := sess.SendTurn(context.Background(), "q1", nil)
+	w1, err := sess.SendTurn(context.Background(), TurnRequest{UserPrompt: "q1"}, nil)
 	if err != nil || w1.Answer != "main-1" || w1.ThreadID != "warm-main" || w1.Usage.InputTokens != 11 {
 		t.Fatalf("warm turn 1 corrupted by child result: res=%+v err=%v", w1, err)
 	}
-	w2, err := sess.SendTurn(context.Background(), "q2", nil)
+	w2, err := sess.SendTurn(context.Background(), TurnRequest{UserPrompt: "q2"}, nil)
 	if err != nil || w2.Answer != "main-2" || w2.ThreadID != "warm-main" || w2.Usage.InputTokens != 22 {
 		t.Fatalf("warm turn 2 desynced: res=%+v err=%v", w2, err)
 	}
@@ -2208,11 +2222,11 @@ func TestCodexOriginRepoContainingDataDirWriteProtection(t *testing.T) {
 		}
 		return false
 	}
-	if !hasExact(independent) {
-		t.Fatalf("independent skill lost write grant: %v", writePaths)
+	if hasExact(independent) {
+		t.Fatalf("independent skill got write grant: %v", writePaths)
 	}
-	if !hasExact(codexDir) {
-		t.Fatalf("isolated CODEX_HOME lost write grant: %v", writePaths)
+	if hasExact(codexDir) {
+		t.Fatalf("isolated CODEX_HOME got write grant: %v", writePaths)
 	}
 	for _, wp := range writePaths {
 		if normalizePathForCompare(wp) == normalizePathForCompare(codexDir) {
@@ -2483,14 +2497,14 @@ func TestClaudeSeparateReplayAfterStreamedToolAndVariants(t *testing.T) {
 			sess.lines <- []byte(`{"type":"result","is_error":false,"result":""}`)
 		}()
 
-		w1, err := sess.SendTurn(context.Background(), "q1", nil)
+		w1, err := sess.SendTurn(context.Background(), TurnRequest{UserPrompt: "q1"}, nil)
 		if err != nil {
 			t.Fatalf("warm turn 1 err: %v", err)
 		}
 		if strings.Contains(w1.Answer, body) || strings.Count(w1.Answer, "normal suffix") != 1 || w1.ToolCalls != 2 {
 			t.Fatalf("warm turn 1 bad result: %+v", w1)
 		}
-		w2, err := sess.SendTurn(context.Background(), "q2", nil)
+		w2, err := sess.SendTurn(context.Background(), TurnRequest{UserPrompt: "q2"}, nil)
 		if err != nil || w2.Answer != "第二轮普通答复" || w2.ThreadID != "warm-r6" {
 			t.Fatalf("warm turn 2 polluted: res=%+v err=%v", w2, err)
 		}
@@ -2513,7 +2527,7 @@ func TestClaudeSubagentChildErrorPositiveControl(t *testing.T) {
 
 // P2-02 Round 6: when a protected repo root (ProtectedDirs or ProjectRoot)
 // encloses the user home directory (alone or alongside data_dir), real
-// independent user skills, ~/.skill-state, ~/.tool-cache, isolated CODEX_HOME, and safe temp
+// dedicated ~/.skill-state and ~/.tool-cache alone
 // retain write grants, while business subtrees linked via skills or redirected
 // symlinks/aliases receive zero direct or indirect write grants.
 func TestCodexOriginRepoWithUserHomeAndLayoutsWriteProtection(t *testing.T) {
@@ -2614,8 +2628,8 @@ func TestCodexOriginRepoWithUserHomeAndLayoutsWriteProtection(t *testing.T) {
 				}
 				writes := parseCodexWritePaths(t, filepath.Join(codexDir, "config.toml"))
 				assertAllowedAndProtected(t, writes,
-					[]string{independent, stateDir, cacheDir, userTmp, codexDir},
-					[]string{sub, filepath.Join(origin, "business"), g, w, excluded},
+					[]string{stateDir, cacheDir},
+					[]string{independent, userTmp, codexDir, sub, filepath.Join(origin, "business"), g, w, excluded},
 				)
 				// Ensure NO write grant encloses origin or user as a whole.
 				for _, wp := range writes {
@@ -2642,7 +2656,7 @@ func TestCodexOriginRepoWithUserHomeAndLayoutsWriteProtection(t *testing.T) {
 			t.Fatal(err)
 		}
 		writes := parseCodexWritePaths(t, filepath.Join(codexDir, "config.toml"))
-		assertAllowedAndProtected(t, writes, []string{independent, codexDir}, []string{sub, evilTmp})
+		assertAllowedAndProtected(t, writes, nil, []string{independent, codexDir, sub, evilTmp})
 	})
 
 	t.Run("both_user_home_and_data_dir_inside_protected_origin", func(t *testing.T) {
@@ -2692,8 +2706,8 @@ func TestCodexOriginRepoWithUserHomeAndLayoutsWriteProtection(t *testing.T) {
 		}
 		writes := parseCodexWritePaths(t, filepath.Join(codexDir, "config.toml"))
 		assertAllowedAndProtected(t, writes,
-			[]string{independent, stateDir, safeTmp, codexDir},
-			[]string{sub, filepath.Join(origin, "business"), filepath.Join(data, "groups"), g, w},
+			[]string{stateDir},
+			[]string{independent, safeTmp, codexDir, sub, filepath.Join(origin, "business"), filepath.Join(data, "groups"), g, w},
 		)
 	})
 
@@ -2995,7 +3009,7 @@ func TestClaudeStreamReplayDriftDuplicateAndAfterToolResult(t *testing.T) {
 			sess.lines <- []byte(`{"type":"result","result":"","is_error":false}`)
 		}()
 
-		w1, err := sess.SendTurn(context.Background(), "q1", nil)
+		w1, err := sess.SendTurn(context.Background(), TurnRequest{UserPrompt: "q1"}, nil)
 		if err != nil {
 			t.Fatalf("warm r7 turn 1 err: %v", err)
 		}
@@ -3005,7 +3019,7 @@ func TestClaudeStreamReplayDriftDuplicateAndAfterToolResult(t *testing.T) {
 		if w1.ThreadID != "warm-r7-updated" || w1.Usage.InputTokens != 120 || w1.Usage.OutputTokens != 45 || w1.ToolCalls != 3 || w1.ToolReturns != 1 {
 			t.Fatalf("warm r7 turn 1 metadata/child tool evidence wrong: %+v", w1)
 		}
-		w2, err := sess.SendTurn(context.Background(), "q2", nil)
+		w2, err := sess.SendTurn(context.Background(), TurnRequest{UserPrompt: "q2"}, nil)
 		if err != nil || w2.Answer != "第二轮干净结论" || w2.ThreadID != "warm-r7-updated" {
 			t.Fatalf("warm r7 turn 2 polluted: res=%+v err=%v", w2, err)
 		}

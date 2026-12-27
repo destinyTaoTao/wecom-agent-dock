@@ -881,11 +881,11 @@ type promptCaptureSession struct {
 	onTurn func(prompt string)
 }
 
-func (p *promptCaptureSession) SendTurn(ctx context.Context, prompt string, emit agent.EventFunc) (*agent.TurnResult, error) {
+func (p *promptCaptureSession) SendTurn(ctx context.Context, req agent.TurnRequest, emit agent.EventFunc) (*agent.TurnResult, error) {
 	if p.onTurn != nil {
-		p.onTurn(prompt)
+		p.onTurn(req.UserPrompt)
 	}
-	return p.PersistentSession.SendTurn(ctx, prompt, emit)
+	return p.PersistentSession.SendTurn(ctx, req, emit)
 }
 
 func TestStructuredMultilineInitTemplateStatusHelpAndParallelSync(t *testing.T) {

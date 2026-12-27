@@ -218,6 +218,7 @@ func (t *mcpToolsListTracker) clearSession(sessionID string) {
 }
 
 type mcpGuardRoute struct {
+	tools   localTools
 	svc     config.ReadOnlyServer
 	tracker *mcpToolsListTracker
 }
@@ -225,7 +226,11 @@ type mcpGuardRoute struct {
 // Each CLI process gets its own loopback endpoints. Keep upstream credentials
 // out of CLI config files and enforce policy even if the CLI permits a call.
 func (r *TurnRequest) guardMCP() (func(), error) {
-	if !r.scoped() || len(r.ReadOnlyMCP) == 0 {
+	return r.guardTools(nil)
+}
+
+func (r *TurnRequest) guardTools(tools localTools) (func(), error) {
+	if !r.scoped() || (len(r.ReadOnlyMCP) == 0 && len(tools) == 0) {
 		return func() {}, nil
 	}
 	local := make(map[string]config.ReadOnlyServer, len(r.ReadOnlyMCP))
@@ -238,6 +243,9 @@ func (r *TurnRequest) guardMCP() (func(), error) {
 			}
 			dropVars = append(dropVars, svc.BearerEnv)
 		}
+	}
+	if _, exists := r.ReadOnlyMCP[localServer]; len(tools) > 0 && exists {
+		return nil, errors.New("reserved local MCP server name")
 	}
 	r.DropEnvVars = dropVars
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -255,18 +263,29 @@ func (r *TurnRequest) guardMCP() (func(), error) {
 		svc.BearerEnv = ""
 		local[name] = svc
 	}
-	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 90 * time.Second,
+	if len(tools) > 0 {
+		path := "/" + rand.Text() + "/mcp"
+		svc := config.ReadOnlyServer{URL: "http://" + host + path, Tools: tools.names()}
+		routes[path] = &mcpGuardRoute{svc: svc, tools: tools}
+		local[localServer] = svc
+	}
+	lifetime, cancel := context.WithCancel(context.Background())
+	srv := &http.Server{BaseContext: func(net.Listener) context.Context { return lifetime }, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 90 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			route, ok := routes[req.URL.Path]
 			if !ok || req.Host != host || req.Header.Get("Origin") != "" {
 				http.NotFound(w, req)
 				return
 			}
+			if route.tools != nil {
+				route.tools.serve(w, req, route.svc)
+				return
+			}
 			serveMCPWithTracker(w, req, route.svc, route.tracker)
 		})}
 	r.ReadOnlyMCP = local
 	go func() { _ = srv.Serve(ln) }()
-	return func() { _ = srv.Close(); _ = ln.Close() }, nil
+	return func() { cancel(); _ = srv.Close(); _ = ln.Close() }, nil
 }
 
 var mcpTransport = &http.Transport{

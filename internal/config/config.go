@@ -674,7 +674,7 @@ func (c *Config) ValidateForRun() error {
 		}
 	}
 	for name, server := range c.ReadOnlyMCP {
-		if !validMCPServerName(name) {
+		if !validMCPServerName(name) || strings.EqualFold(name, "dock_read") {
 			return errors.New("config: invalid read_only_mcp server name")
 		}
 		if k := server.BearerEnv; k != "" && (!AllowedBearer(name, k) || strings.TrimSpace(os.Getenv(k)) == "") {

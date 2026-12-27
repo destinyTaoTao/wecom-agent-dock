@@ -141,7 +141,7 @@ type PersistentAdapter interface {
 // PersistentSession represents one live, warm agent process bound to a single
 // conversation thread. SendTurn calls are serialized by SessionPool.
 type PersistentSession interface {
-	SendTurn(ctx context.Context, prompt string, emit EventFunc) (*TurnResult, error)
+	SendTurn(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error)
 	Fingerprint() string
 	ThreadID() string
 	Alive() bool

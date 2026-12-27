@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -66,6 +67,12 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 
 	if req.scoped() {
 		args = append(args, "--ignore-rules", "--strict-config")
+		if !isResume {
+			args = append(args, "--no-subagents")
+		}
+		for _, feature := range []string{"shell_tool", "unified_exec", "hooks", "plugins", "multi_agent", "skill_mcp_dependency_install", "memories", "browser_use", "image_generation", "view_image"} {
+			args = append(args, "--disable", feature)
+		}
 	} else {
 		switch strings.ToLower(strings.TrimSpace(cfg.SandboxMode)) {
 		case "read-only":
@@ -133,7 +140,7 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 
 func (a *CodexAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
 	cfg := a.getConfig()
-	stopMCP, err := req.guardMCP()
+	stopMCP, err := req.guardScopedTools(cfg.CodexHome)
 	if err != nil {
 		return nil, err
 	}
@@ -152,13 +159,20 @@ func (a *CodexAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Eve
 			return nil, err
 		}
 		overrides = map[string]string{"CODEX_HOME": home}
+		req.WorkDir, err = isolatedWorkDir(home)
+		if err != nil {
+			return nil, err
+		}
+		if key := os.Getenv("OPENAI_API_KEY"); key != "" {
+			overrides["OPENAI_API_KEY"] = key
+		}
 		if req.trustedOperator() && runtime.GOOS != "windows" {
 			overrides["TMPDIR"] = filepath.Join(home, "tmp")
 		}
 	}
 	req.addMCPEnv(overrides)
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
-		Restricted:      req.restricted(),
+		Restricted:      req.scoped(),
 		Binary:          cfg.Binary,
 		Args:            a.buildArgs(req),
 		WorkDir:         req.WorkDir,

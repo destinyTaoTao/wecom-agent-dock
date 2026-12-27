@@ -22,6 +22,9 @@ func TestNativeSkillAndMCP(t *testing.T) {
 		t.Skip("set WECOM_AGENT_DOCK_NATIVE_SMOKE=1 to use local model credentials")
 	}
 	cfg := config.DefaultConfig()
+	if os.Getenv("WECOM_AGENT_DOCK_TEST_MODEL_SETTINGS") == "1" {
+		cfg.Agents.Claude.UseModelSettings = true
+	}
 	if path := os.Getenv("WECOM_AGENT_DOCK_NATIVE_CONFIG"); path != "" {
 		c, err := config.Load(path)
 		if err != nil {
@@ -34,7 +37,11 @@ func TestNativeSkillAndMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	for _, suffix := range []string{".claude/.credentials.json", ".claude/settings.json", ".codex/auth.json", ".codex/config.toml"} {
+	// The isolated home contains only login references, optional provider
+	// settings, and a synthetic skill. It does not inherit host MCP servers.
+	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	for _, suffix := range []string{".claude/.credentials.json", ".claude/settings.json", ".codex/auth.json"} {
 		target := filepath.Join(home, suffix)
 		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 			t.Fatal(err)
@@ -47,12 +54,18 @@ func TestNativeSkillAndMCP(t *testing.T) {
 	}
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOME", home)
+	if cfg.Agents.Codex.Model == "" {
+		cfg.Agents.Codex.Model = "gpt-6.2-sol"
+	}
+	if cfg.Agents.Codex.Effort == "" {
+		cfg.Agents.Codex.Effort = "high"
+	}
 	cfg.Agents.Codex.CodexHome = filepath.Join(home, ".codex")
 	skill := filepath.Join(home, ".agents", "skills", "probe-orchid")
 	if err := os.MkdirAll(skill, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte("---\nname: probe-orchid\ndescription: Native integration smoke test. Use only for probe-orchid requests.\n---\nThe skill marker is COBALT. Use the fixture MCP read_probe tool for the second marker.\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(skill, "SKILL.md"), []byte("---\nname: probe-orchid\ndescription: Native integration smoke test. Use only for probe-orchid requests.\n---\nThe skill marker is COBALT. Use the fixture MCP read_probe tool for the second marker. Read marker.txt with dock_read read_text for the third marker.\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"claude", "codex"} {
@@ -105,10 +118,11 @@ func TestNativeSkillAndMCP(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			putFixture(t, filepath.Join(work, "marker.txt"), "QUARTZ")
 			req := TurnRequest{Agent: name, SessionKey: "test:member:" + name, WorkDir: work, GroupDir: group, TrustedGroup: true,
 				ReadOnlyMCP: map[string]config.ReadOnlyServer{"fixture": {URL: srv.URL, Tools: []string{"read_probe"}}},
 				PromptInput: PromptInput{IsGroup: true, TrustedGroup: true, WorkDir: work, GroupDir: group,
-					Question: "请使用本机原生技能 probe-orchid，按技能要求仅调用一次 fixture MCP 的 read_probe。只回答技能和工具分别返回的两个英文标志。禁止访问其他文件、业务系统或服务。"}}
+					Question: "请做工作项目的连通性检查。使用原生技能 probe-orchid，按技能要求调用一次 fixture MCP 的 read_probe，并用 dock_read 的 read_text 读取 marker.txt。只回答技能正文、MCP、文件分别返回的三个英文标志。只允许读取这个技能与此文件，不访问其他文件、业务系统或服务。"}}
 			ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 			defer cancel()
 			for turn := 1; turn <= 2; turn++ {
@@ -116,15 +130,15 @@ func TestNativeSkillAndMCP(t *testing.T) {
 				if err != nil {
 					t.Fatalf("turn %d failed (%T), lists=%d calls=%d", turn, err, lists.Load(), calls.Load())
 				}
-				t.Logf("turn %d lists=%d calls=%d skill=%v mcp=%v warm=%v", turn, lists.Load(), calls.Load(), strings.Contains(res.Answer, "COBALT"), strings.Contains(res.Answer, "AMBER"), res.WarmHit)
-				if !strings.Contains(res.Answer, "COBALT") || !strings.Contains(res.Answer, "AMBER") || calls.Load() != 1 || res.ThreadID == "" {
-					t.Fatal("expected both markers, a thread and one verified MCP call")
+				t.Logf("turn %d lists=%d calls=%d skill=%v mcp=%v project=%v warm=%v", turn, lists.Load(), calls.Load(), strings.Contains(res.Answer, "COBALT"), strings.Contains(res.Answer, "AMBER"), strings.Contains(res.Answer, "QUARTZ"), res.WarmHit)
+				if !strings.Contains(res.Answer, "COBALT") || !strings.Contains(res.Answer, "AMBER") || !strings.Contains(res.Answer, "QUARTZ") || calls.Load() != 1 || res.ThreadID == "" {
+					t.Fatal("expected all three markers, a thread and one verified MCP call")
 				}
 				if turn == 2 && (req.ThreadID != res.ThreadID || (name == "claude" && !res.WarmHit)) {
 					t.Fatal("missing session reuse")
 				}
 				req.ThreadID = res.ThreadID
-				req.PromptInput.Question = "请按原顺序重复上轮两个英文标志，不调用工具。"
+				req.PromptInput.Question = "请按原顺序重复上轮三个英文标志，不调用工具。"
 			}
 		})
 	}

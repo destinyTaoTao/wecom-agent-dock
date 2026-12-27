@@ -571,8 +571,8 @@ func TestThreeTierSkillsMirrorAddDirAndCodexPermissions(t *testing.T) {
 		t.Fatalf("phase1 codexHome failed: %v", err)
 	}
 	cxWrites1 := parseCodexWritePaths(t, filepath.Join(cxHome1, "config.toml"))
-	if !containsNormPath(cxWrites1, filepath.Join(skillsRoot, "regular-logs-query")) {
-		t.Fatalf("phase1 regular skill missing codex write grant: %v", cxWrites1)
+	if containsNormPath(cxWrites1, filepath.Join(skillsRoot, "regular-logs-query")) {
+		t.Fatalf("phase1 regular skill received codex write grant: %v", cxWrites1)
 	}
 	for _, hidden := range []string{"lark-doc", "ops-git-push", "ops-ci-deploy", "ops-ci-rollback"} {
 		if containsNormPath(cxWrites1, filepath.Join(skillsRoot, hidden)) {
@@ -619,7 +619,7 @@ func TestThreeTierSkillsMirrorAddDirAndCodexPermissions(t *testing.T) {
 		}
 	}
 
-	// Codex permissions after /grant: delegated skill gets self-learning write grant (and NOT deny on Unix);
+	// Codex permissions after /grant: delegated skill gets read access only;
 	// other hidden skills stay protected / denied.
 	cxReq2 := grantedReq
 	cxReq2.SessionKey = "g1:alice:codex"
@@ -628,8 +628,8 @@ func TestThreeTierSkillsMirrorAddDirAndCodexPermissions(t *testing.T) {
 		t.Fatalf("phase2 codexHome failed: %v", err)
 	}
 	cxWrites2 := parseCodexWritePaths(t, filepath.Join(cxHome2, "config.toml"))
-	if !containsNormPath(cxWrites2, filepath.Join(skillsRoot, "ops-ci-deploy")) {
-		t.Fatalf("granted delegable skill missing codex self-learning write grant: %v", cxWrites2)
+	if containsNormPath(cxWrites2, filepath.Join(skillsRoot, "ops-ci-deploy")) {
+		t.Fatalf("granted delegable skill unexpectedly writable: %v", cxWrites2)
 	}
 	for _, stillHidden := range []string{"lark-doc", "ops-git-push", "ops-ci-rollback"} {
 		if containsNormPath(cxWrites2, filepath.Join(skillsRoot, stillHidden)) {
@@ -642,8 +642,8 @@ func TestThreeTierSkillsMirrorAddDirAndCodexPermissions(t *testing.T) {
 		"regular-logs-query": filepath.Join(skillsRoot, "regular-logs-query"),
 		"ops-ci-deploy":      deployReal,
 	})
-	if unixPaths2[filepath.ToSlash(deployReal)] != "write" {
-		t.Fatalf("phase2 non-Windows granted skill should be write, got %q (%v)", unixPaths2[filepath.ToSlash(deployReal)], unixPaths2)
+	if unixPaths2[filepath.ToSlash(deployReal)] != "read" {
+		t.Fatalf("phase2 non-Windows granted skill should be read, got %q (%v)", unixPaths2[filepath.ToSlash(deployReal)], unixPaths2)
 	}
 	for _, stillHidden := range []string{"lark-doc", "ops-git-push", "ops-ci-rollback"} {
 		hp := filepath.ToSlash(filepath.Join(skillsRoot, stillHidden))

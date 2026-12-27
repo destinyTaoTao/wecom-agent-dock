@@ -57,3 +57,5 @@ func (g *processGuard) Close() {
 	g.closed = true
 	g.mu.Unlock()
 }
+
+func systemProfile() string { return "" }

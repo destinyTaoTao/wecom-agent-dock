@@ -95,22 +95,21 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 
 	cfg := a.getConfig()
 	permMode := strings.TrimSpace(cfg.PermissionMode)
-	if req.restricted() {
-		baseTools := "Read,Glob,Grep"
-		if len(req.ReadOnlyMCP) > 0 {
-			baseTools = "Read,Glob,Grep,ToolSearch"
-		}
-		args = append(args, "--restricted", "--strict-mcp-config", "--disable-slash-commands", "--tools", baseTools, "--permission-mode", "dontAsk", "--permission-prompts", "none")
-		args = append(args, req.claudeMCPArgs(mcpFile)...)
-	} else if req.trustedOperator() {
-		args = append(args, "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Read,Glob,Grep,Bash,Skill,Agent,ToolSearch")
-		if len(req.ReadOnlyMCP) > 0 {
-			args = append(args, req.claudeMCPArgs(mcpFile)...)
+	if req.scoped() {
+		args = append(args, "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", strings.Join(req.claudeReadTools(), ","))
+		if req.restricted() {
+			args = append(args, "--restricted", "--disable-slash-commands")
 		} else {
-			args = append(args, "--allowedTools", "Read,Glob,Grep,Bash,Skill,Agent,Task,ToolSearch")
+			// --restricted also removes native skills. Source only the isolated
+			// user settings and never run project hooks or ambient plugins.
+			args = append(args, "--setting-sources", "user", "--settings", "{\"disableAllHooks\":true,\"permissions\":{\"blockReadsOutsideWorkingDirectories\":true}}")
 		}
+		args = append(args, req.claudeMCPArgs(mcpFile)...)
 	} else {
-		if permMode == "" || strings.EqualFold(permMode, "bypassPermissions") || strings.EqualFold(permMode, "yolo") {
+		if permMode == "" {
+			permMode = "dontAsk"
+		}
+		if strings.EqualFold(permMode, "bypassPermissions") || strings.EqualFold(permMode, "yolo") {
 			args = append(args, "--dangerously-skip-permissions")
 		} else {
 			args = append(args, "--permission-mode", permMode)
@@ -140,8 +139,11 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 
 	seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
 	addDirs := append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)
-	if req.trustedOperator() {
-		addDirs = append(addDirs, req.trustedSkillAddDirs()...)
+	if req.scoped() {
+		addDirs = nil
+		if req.trustedOperator() {
+			addDirs = req.trustedSkillAddDirs()
+		}
 	}
 	for _, d := range addDirs {
 		d = strings.TrimSpace(d)
@@ -203,6 +205,13 @@ func (a *ClaudeAdapter) buildEnv(req TurnRequest) (map[string]string, error) {
 	}
 	if req.scoped() {
 		overrides["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+		overrides["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
+		overrides["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+		for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_GIT_BASH_PATH"} {
+			if value := os.Getenv(key); value != "" && (!cfg.UseModelSettings || key == "CLAUDE_CODE_GIT_BASH_PATH") {
+				overrides[key] = value
+			}
+		}
 	}
 	return overrides, nil
 }
@@ -229,7 +238,7 @@ func writeClaudePromptFile(systemPrompt string) (string, error) {
 
 // RunOneShot executes a single turn via `claude -p --output-format stream-json`.
 func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
-	stopMCP, err := req.guardMCP()
+	stopMCP, err := req.guardScopedTools("")
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +246,12 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 	env, err := a.buildEnv(req)
 	if err != nil {
 		return nil, err
+	}
+	if req.scoped() {
+		req.WorkDir, err = isolatedWorkDir(env["CLAUDE_CONFIG_DIR"])
+		if err != nil {
+			return nil, err
+		}
 	}
 	mcpFile := ""
 	if len(req.ReadOnlyMCP) > 0 {
@@ -255,7 +270,7 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 	cfg := a.getConfig()
 	model := a.effectiveModel(req)
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
-		Restricted:      req.restricted(),
+		Restricted:      req.scoped(),
 		Binary:          cfg.Binary,
 		Args:            a.buildBaseArgsWithMCP(req, promptFile, mcpFile, false),
 		WorkDir:         req.WorkDir,
@@ -381,7 +396,8 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 	if err != nil {
 		return nil, fmt.Errorf("claude binary not found (%s): %w", cfg.Binary, err)
 	}
-	stopMCP, err := req.guardMCP()
+	active := &attachmentSlot{}
+	stopMCP, err := req.guardSessionTools("", active)
 	if err != nil {
 		return nil, err
 	}
@@ -394,6 +410,12 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 	env, err := a.buildEnv(req)
 	if err != nil {
 		return nil, err
+	}
+	if req.scoped() {
+		req.WorkDir, err = isolatedWorkDir(env["CLAUDE_CONFIG_DIR"])
+		if err != nil {
+			return nil, err
+		}
 	}
 	mcpFile := ""
 	if len(req.ReadOnlyMCP) > 0 {
@@ -412,7 +434,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 	if req.WorkDir != "" {
 		cmd.Dir = req.WorkDir
 	}
-	cmd.Env = processEnv(req.restricted(), req.droppedEnvVars("CLAUDECODE", "WECOM_BOT_SECRET", "WECOM_BOT_ID"), env)
+	cmd.Env = processEnv(req.scoped(), req.droppedEnvVars("CLAUDECODE", "WECOM_BOT_SECRET", "WECOM_BOT_ID"), env)
 	cmd.WaitDelay = 2 * time.Second
 
 	stdin, err := cmd.StdinPipe()
@@ -443,6 +465,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 	}
 
 	s := &claudePersistentSession{
+		attachments:  active,
 		cmd:          cmd,
 		guard:        guard,
 		stdin:        stdin,
@@ -466,6 +489,7 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 }
 
 type claudePersistentSession struct {
+	attachments  *attachmentSlot
 	stopMCP      func()
 	cmd          *exec.Cmd
 	guard        *processGuard
@@ -525,9 +549,13 @@ func (s *claudePersistentSession) readStdout(stdout io.ReadCloser) {
 	}
 }
 
-func (s *claudePersistentSession) SendTurn(ctx context.Context, prompt string, emit EventFunc) (*TurnResult, error) {
+func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
+	if s.attachments != nil {
+		s.attachments.set(req)
+		defer s.attachments.clear()
+	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -540,7 +568,7 @@ func (s *claudePersistentSession) SendTurn(ctx context.Context, prompt string, e
 		"type": "user",
 		"message": map[string]any{
 			"role":    "user",
-			"content": prompt,
+			"content": req.UserPrompt,
 		},
 	}
 	payload, err := json.Marshal(envelope)
