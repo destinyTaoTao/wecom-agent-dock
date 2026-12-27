@@ -49,19 +49,22 @@ func (a *turnResources) permits(path string, imageOnly bool) bool {
 }
 
 type readScope struct {
-	work      string
-	docs      string
-	trees     []string
-	projects  []string
-	worktrees string
-	files     []string
-	resources *turnResources
-	aliases   map[string]string
-	private   []string
+	work       string
+	docs       string
+	trees      []string
+	projects   []string
+	worktrees  string
+	files      []string
+	resources  *turnResources
+	aliases    map[string]string
+	skills     map[string]string
+	skillRoots map[string]bool
+	private    []string
 }
 
 func (r TurnRequest) readScope(source string) readScope {
-	scope := readScope{work: r.WorkDir, aliases: map[string]string{}, resources: &turnResources{}}
+	scope := readScope{work: r.WorkDir, aliases: map[string]string{}, resources: &turnResources{},
+		skills: map[string]string{}, skillRoots: map[string]bool{}}
 	scope.resources.set(r)
 	user, _ := os.UserHomeDir()
 	data := filepath.Dir(filepath.Dir(r.GroupDir))
@@ -89,11 +92,21 @@ func (r TurnRequest) readScope(source string) readScope {
 		scope.projects = append(scope.projects, filepath.Clean(dir))
 		scope.trees = append(scope.trees, filepath.Clean(dir))
 	}
-	scope.trees = append(scope.trees, r.SkillDirs...)
+	addSkill := func(name, dir string) {
+		if !filepath.IsAbs(dir) || name == "" {
+			return
+		}
+		scope.skills[name] = dir
+		scope.skillRoots[normalizePathForCompare(dir)] = true
+		scope.trees = append(scope.trees, dir)
+	}
+	for _, dir := range r.SkillDirs {
+		addSkill(filepath.Base(dir), dir)
+	}
 	if r.trustedOperator() && user != "" {
 		all, entries := scanLiveSkillsCached(user, source)
 		for name, dir := range r.skillPolicy().visibleSkills(all, entries) {
-			scope.trees = append(scope.trees, dir)
+			addSkill(name, dir)
 			for _, kind := range []string{"codex-trusted", "claude-trusted"} {
 				scope.aliases[filepath.Join(r.privateHomePath(kind), "skills", name)] = dir
 			}
@@ -254,12 +267,37 @@ func (s readScope) attachmentImage(raw string) ([]byte, string, error) {
 	return nil, "", fs.ErrInvalid
 }
 
+// A skill can contain its own credentials, executable adapters and private
+// configuration next to the guide. The CLI needs the guide, not those files.
+func skillDoc(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".md", ".mdx", ".rst":
+		return true
+	}
+	return false
+}
+
+func (s readScope) openArgument(args map[string]string) (*os.Root, string, error) {
+	p := args["path"]
+	if name, supplied := args["skill"]; supplied {
+		dir, ok := s.skills[name]
+		if !ok || p != "" && !filepath.IsLocal(p) {
+			return nil, "", fs.ErrPermission
+		}
+		p = filepath.Join(dir, p)
+	}
+	return s.open(p)
+}
+
 func (s readScope) read(ctx context.Context, args map[string]string) (string, error) {
-	root, rel, err := s.open(args["path"])
+	root, rel, err := s.openArgument(args)
 	if err != nil {
 		return "", err
 	}
 	defer root.Close()
+	if s.skillRoots[normalizePathForCompare(root.Name())] && !skillDoc(rel) {
+		return "", fs.ErrPermission
+	}
 	var raw []byte
 	if strings.EqualFold(filepath.Ext(rel), ".docx") && (root.Name() == s.docs || s.resources.permits(args["path"], false)) {
 		raw, err = readWordText(ctx, root, rel)
@@ -308,7 +346,7 @@ func clipLine(line []byte, n int) string {
 }
 
 func (s readScope) scan(ctx context.Context, args map[string]string) (string, error) {
-	root, rel, err := s.open(args["path"])
+	root, rel, err := s.openArgument(args)
 	if err != nil {
 		return "", err
 	}
@@ -328,6 +366,7 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 		return "", err
 	}
 	var out strings.Builder
+	skillOnly := s.skillRoots[normalizePathForCompare(root.Name())]
 	visited, hits, total := 0, 0, 0
 	truncated := false
 	err = fs.WalkDir(root.FS(), filepath.ToSlash(rel), func(path string, entry fs.DirEntry, walkErr error) error {
@@ -356,6 +395,12 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 			}
 		}
 		if entry.IsDir() {
+			if path != "." && s.skillRoots[normalizePathForCompare(abs)] {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if skillOnly && !skillDoc(path) {
 			return nil
 		}
 		if glob != "" {
@@ -407,10 +452,10 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 
 func (s readScope) tools() localTools {
 	return localTools{
-		"read_text":   {description: "Read up to 400 numbered lines of UTF-8 text, a group/attached DOCX body, or SKILL.md. Use an absolute authorized path or one relative to the given project. Optional start_line is a string.", required: []string{"path"}, optional: []string{"start_line"}, run: s.read},
+		"read_text":   {description: "Read up to 400 numbered lines of UTF-8 text, a group/attached DOCX body, or SKILL.md. Use an absolute authorized path or one relative to the given project. For a skill guide, set skill to its installed name and path to SKILL.md or references/topic.md. Optional start_line is a string.", required: []string{"path"}, optional: []string{"start_line", "skill"}, run: s.read},
 		"git_history": {description: "Read the latest 20 local commit subjects and dates at HEAD. Optional path must be an authorized project root. Optional file is a single existing visible file relative to that root.", optional: []string{"path", "file"}, run: s.gitHistory},
-		"list_files":  {description: "List visible project files under path. Optional glob matches the filename, e.g. *.go. Paths in the result are relative to the authorized root.", optional: []string{"path", "glob"}, run: s.scan},
-		"search_text": {description: "Search UTF-8 source or documents with a Go regular expression. Optional path (directory or file) and filename glob. Results include line numbers.", required: []string{"pattern"}, optional: []string{"path", "glob"}, run: s.scan},
+		"list_files":  {description: "List visible project files under path. Optional glob matches the filename, e.g. *.go. Paths are relative to the root. Set skill to an installed skill name to list its documentation.", optional: []string{"path", "glob", "skill"}, run: s.scan},
+		"search_text": {description: "Search UTF-8 source or documents with a Go regular expression. Optional path (directory or file) and filename glob. Results include line numbers. Set skill to an installed name to search its documentation.", required: []string{"pattern"}, optional: []string{"path", "glob", "skill"}, run: s.scan},
 	}
 }
 

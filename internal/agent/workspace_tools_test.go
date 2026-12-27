@@ -221,3 +221,48 @@ func TestScopedCLIRejectsImplicitPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestSkillDocumentationDoesNotGrantLocalConfiguration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".agents", "skills", "diagnostics")
+	putFixture(t, filepath.Join(dir, "SKILL.md"), "Start with references/guide.md")
+	putFixture(t, filepath.Join(dir, "references", "guide.md"), "use diagnostics")
+	putFixture(t, filepath.Join(dir, "adapters", "logs", "README.md"), "log guide")
+	putFixture(t, filepath.Join(dir, "state", "learning", "journal.md"), "learned mapping")
+	for _, name := range []string{"config.json", "cookies.json", "state/connections.json", "scripts/tool.py", "adapters/logs/local_settings.yaml", "session.txt", "references/.private/notes.md"} {
+		putFixture(t, filepath.Join(dir, filepath.FromSlash(name)), "PRIVATE_CONTENT")
+	}
+	req := TurnRequest{WorkDir: t.TempDir(), SessionKey: "one:m:codex", GroupDir: filepath.Join(t.TempDir(), "groups", "one"), TrustedGroup: true, PromptInput: PromptInput{IsGroup: true}}
+	putFixture(t, filepath.Join(req.WorkDir, "scripts", "tool.py"), "project code")
+	scope := req.readScope("")
+	for _, path := range []string{"config.json", "scripts/tool.py", "cookies.json", "state/connections.json", "adapters/logs/local_settings.yaml", "session.txt"} {
+		if _, err := scope.read(t.Context(), map[string]string{"path": filepath.Join(dir, filepath.FromSlash(path))}); err == nil {
+			t.Errorf("skill state read as documentation %s", path)
+		}
+	}
+	for _, name := range []string{"SKILL.md", "references/guide.md", "adapters/logs/README.md", "state/learning/journal.md"} {
+		if _, err := scope.read(t.Context(), map[string]string{"skill": "diagnostics", "path": name}); err != nil {
+			t.Errorf("native skill cannot read its documentation %s: %v", name, err)
+		}
+	}
+	for _, args := range []map[string]string{{"path": dir}, {"path": dir, "pattern": "PRIVATE_CONTENT|diagnostics"}, {"skill": "diagnostics", "pattern": "use|PRIVATE_CONTENT"}} {
+		out, err := scope.scan(t.Context(), args)
+		if err != nil || !strings.Contains(out, "guide.md") || strings.Contains(out, "PRIVATE_CONTENT") || strings.Contains(out, "config.json") || strings.Contains(out, "tool.py") {
+			t.Errorf("wrong documentation visibility %q, %v", out, err)
+		}
+	}
+	if _, err := scope.read(t.Context(), map[string]string{"path": "scripts/tool.py"}); err != nil {
+		t.Fatal("project source became inaccessible")
+	}
+	for _, args := range []map[string]string{{"skill": "absent", "path": "scripts/tool.py"}, {"skill": "diagnostics", "path": "../other/SKILL.md"}, {"skill": "diagnostics", "path": filepath.Join(req.WorkDir, "scripts", "tool.py")}} {
+		if _, err := scope.read(t.Context(), args); err == nil {
+			t.Error("skill argument allowed fallback or escape")
+		}
+	}
+	req.PrivilegedSkills = []string{"diagnostics"}
+	if _, err := req.readScope("").read(t.Context(), map[string]string{"skill": "diagnostics", "path": "SKILL.md"}); err == nil {
+		t.Fatal("hidden skill exposed through alias")
+	}
+}
