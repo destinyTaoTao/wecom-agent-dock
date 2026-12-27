@@ -29,7 +29,7 @@ func TestGatewayInstalledCLIs(t *testing.T) {
 	if os.Getenv("WECOM_AGENT_DOCK_LOOPBACK_SMOKE") != "1" {
 		t.Skip("requires installed Codex and Claude CLIs")
 	}
-	for _, mode := range []string{"restricted", "native-full"} {
+	for _, mode := range []string{"restricted", "native", "native-full"} {
 		t.Run(mode, func(t *testing.T) { testGatewayInstalledCLIs(t, mode) })
 	}
 }
@@ -63,7 +63,7 @@ func testGatewayInstalledCLIs(t *testing.T, mode string) {
 			if claude != strings.HasPrefix(tag, "A") || !strings.Contains(body, "team-orchid") {
 				t.Errorf("missing context or wrong agent for %s", tag)
 			}
-			native := mode == "native-full"
+			native := mode != "restricted"
 			if strings.Contains(body, "mcp__dock_read") == native || strings.Contains(body, "sample-azalea") != native {
 				t.Errorf("wrong tool or skill source on %s in %s", tag, mode)
 			}
@@ -189,7 +189,7 @@ func installedGateway(t *testing.T, endpoint, mode string) (*Bot, func() wecom.F
 		t.Fatal(err, string(out))
 	}
 	testcli.Isolate(t, home)
-	// Install the same skill in both modes to check that scoped requests
+	// Install the same skill in each mode to check that scoped requests
 	// cannot discover it and native requests keep seeing it after resume.
 	for _, engine := range []string{"codex", "claude"} {
 		dir := filepath.Join(home, "."+engine, "skills", "sample-azalea")

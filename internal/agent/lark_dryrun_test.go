@@ -16,13 +16,7 @@ func larkDryRun(t *testing.T, args []string) string {
 		t.Skip("opt in to the installed lark-cli --dry-run checks")
 	}
 	home := t.TempDir()
-	env := map[string]string{"LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1", "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1", "NO_COLOR": "1"}
-	for _, key := range []string{"USERPROFILE", "HOME", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "LARK_CLI_CONFIG_DIR", "XDG_CONFIG_HOME"} {
-		env[key] = home
-	}
-	for _, base := range []string{home, filepath.Join(home, ".lark-cli"), filepath.Join(home, "lark-cli")} {
-		putFixture(t, filepath.Join(base, "config.json"), `{"apps":[{"appId":"cli_0000000000000000","appSecret":"synthetic","brand":"feishu"}]}`)
-	}
+	env := dryRunLarkProfile(t, home)
 	out, e := runBoundedLookup(t.Context(), "lark-cli", home, append(args, "--dry-run"), nil, env)
 	if e != nil {
 		t.Fatalf("CLI rejected %s (%v)", args[1], e)
@@ -95,4 +89,16 @@ func TestLarkCLITableDryRun(t *testing.T) {
 	if !strings.Contains(wiki, "/spaces/get_node") || !strings.Contains(wiki, `"method":"GET"`) {
 		t.Fatal("unexpected wiki lookup")
 	}
+}
+
+func dryRunLarkProfile(t *testing.T, home string) map[string]string {
+	t.Helper()
+	env := map[string]string{"LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1", "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1", "NO_COLOR": "1"}
+	for _, key := range []string{"USERPROFILE", "HOME", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "LARK_CLI_CONFIG_DIR", "XDG_CONFIG_HOME"} {
+		env[key] = home
+	}
+	for _, base := range []string{home, filepath.Join(home, ".lark-cli"), filepath.Join(home, "lark-cli")} {
+		putFixture(t, filepath.Join(base, "config.json"), `{"apps":[{"appId":"cli_0000000000000000","appSecret":"synthetic","brand":"feishu"}]}`)
+	}
+	return env
 }

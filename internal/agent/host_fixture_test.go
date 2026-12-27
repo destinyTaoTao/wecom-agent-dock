@@ -228,3 +228,73 @@ func TestHostToolsWithLoopback(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the installed Lark client via the two native shell tools with a
+// synthetic identity. The provider is local and both commands use --dry-run.
+func TestHostLarkCLIDryRun(t *testing.T) {
+	if os.Getenv("WECOM_AGENT_DOCK_LOOPBACK_SMOKE") != "1" || os.Getenv("WECOM_AGENT_DOCK_LARK_DRY_RUN") != "1" {
+		t.Skip("requires installed Codex, Claude Code and Lark CLIs")
+	}
+	commands := []string{
+		"lark-cli docs +fetch --as bot --doc https://team.feishu.cn/docx/SyntheticDocument123 --scope outline --dry-run",
+		"lark-cli sheets +csv-get --as bot --spreadsheet-token ExampleSheet1234 --sheet-id A1b2Cc --range A1:F20 --format json --dry-run",
+	}
+	for _, name := range []string{"codex", "claude"} {
+		t.Run(name, func(t *testing.T) {
+			f := newHostFixture(t, name)
+			for k, v := range dryRunLarkProfile(t, f.home) {
+				t.Setenv(k, v)
+			}
+			t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+			t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+			t.Setenv("NO_PROXY", "localhost,127.0.0.1")
+			var steps atomic.Int32
+			var doc, sheet atomic.Bool
+			model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "POST" || !(strings.HasSuffix(r.URL.Path, "/responses") || strings.HasSuffix(r.URL.Path, "/messages")) {
+					w.WriteHeader(404)
+					return
+				}
+				raw, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+				body := string(raw)
+				if strings.Contains(body, "dry_run") && strings.Contains(body, "read_mode") && strings.Contains(body, "export_block_id") {
+					doc.Store(true)
+				}
+				if strings.Contains(body, "dry_run") && strings.Contains(body, "get_range_as_csv") && strings.Contains(body, "A1:F20") {
+					sheet.Store(true)
+				}
+				var tool map[string]any
+				if n := int(steps.Add(1)); n <= len(commands) {
+					id := fmt.Sprintf("call_plan_%d", n)
+					cmd := commands[n-1]
+					if name == "codex" {
+						script := fmt.Sprintf("text((await tools.exec_command({cmd:%q,login:false})).output)", cmd)
+						tool = map[string]any{"type": "custom_tool_call", "id": "ctc_" + id, "call_id": id, "name": "exec", "namespace": "functions", "input": script, "status": "completed"}
+					} else {
+						tool = map[string]any{"type": "tool_use", "id": id, "name": "Bash", "input": map[string]string{"command": cmd}}
+					}
+				}
+				replyToFixture(w, name, tool)
+			}))
+			t.Cleanup(model.Close)
+			f.install(t, newHostProbe(t, "unused"), model.URL, "ROSE")
+			cfg := config.DefaultConfig().Agents
+			cfg.Claude.Model = "claude-sonnet-4-5"
+			e := NewEngine(cfg, DefaultPoolOptions())
+			defer e.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+			defer cancel()
+			req := f.req
+			req.PromptInput.Question = "核对测试文档和表格的查询参数。"
+			var stages []string
+			res, err := e.RunTurn(ctx, req, func(s string) { stages = append(stages, s) })
+			if err != nil || res == nil || res.ToolFailures > 0 || !doc.Load() || !sheet.Load() {
+				t.Fatalf("missing dry-run evidence: doc=%v sheet=%v steps=%d err=%T", doc.Load(), sheet.Load(), steps.Load(), err)
+			}
+			progress := strings.Join(stages, "\n")
+			if !strings.Contains(progress, "飞书文档") || !strings.Contains(progress, "飞书表格") || strings.Contains(progress, "SyntheticDocument123") || strings.Contains(progress, "ExampleSheet1234") {
+				t.Error("expected document and sheet stages without raw addresses")
+			}
+		})
+	}
+}
