@@ -489,5 +489,5 @@ func (r *TurnRequest) guardSessionTools(source string, active *turnResources) (f
 	if r.trustedOperator() {
 		r.addTrustedQueries(tools, source, scope.resources)
 	}
-	return r.guardTools(tools)
+	return r.guardTurnTools(tools, scope.resources)
 }

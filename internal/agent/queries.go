@@ -49,6 +49,15 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 		if dir == "" || q.Validate() != nil || q.AdminOnly && !r.PromptInput.IsAdmin {
 			continue
 		}
+		if q.MCPSource != "" {
+			if _, ok := r.ReadOnlyMCP[q.MCPSource]; ok {
+				key := "mcp_" + q.MCPSource
+				if journal, ok := r.journalBinding(dir, key, q, nil); ok {
+					journals[key] = journal
+				}
+			}
+			continue
+		}
 		params, ok := queryParams(q, scopes)
 		if !ok {
 			continue
@@ -269,7 +278,11 @@ func queryWarnings(cfg *config.Config, checkScopes bool) []string {
 			warns = append(warns, "查询 "+name+" 的技能不可用，请核对授权。")
 			continue
 		}
-		if _, err := skillEntry(dir, q); err != nil {
+		if q.MCPSource != "" {
+			if _, found := cfg.ReadOnlyMCP[q.MCPSource]; checkScopes && !found {
+				warns = append(warns, "笔记来源 "+q.MCPSource+" 尚未配置。")
+			}
+		} else if _, err := skillEntry(dir, q); err != nil {
 			warns = append(warns, "查询 "+name+" 的脚本不可用，请核对路径。")
 			continue
 		}

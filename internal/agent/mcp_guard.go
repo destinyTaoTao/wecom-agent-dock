@@ -235,6 +235,7 @@ func (t *mcpToolsListTracker) clearSession(sessionID string) {
 }
 
 type mcpGuardRoute struct {
+	journal mcpJournal
 	tools   localTools
 	svc     config.ReadOnlyServer
 	tracker *mcpToolsListTracker
@@ -247,6 +248,10 @@ func (r *TurnRequest) guardMCP() (func(), error) {
 }
 
 func (r *TurnRequest) guardTools(tools localTools) (func(), error) {
+	return r.guardTurnTools(tools, nil)
+}
+
+func (r *TurnRequest) guardTurnTools(tools localTools, active *turnResources) (func(), error) {
 	if !r.scoped() || (len(r.ReadOnlyMCP) == 0 && len(tools) == 0) {
 		return func() {}, nil
 	}
@@ -272,7 +277,12 @@ func (r *TurnRequest) guardTools(tools localTools) (func(), error) {
 	host := ln.Addr().String()
 	for name, svc := range r.ReadOnlyMCP {
 		path := "/" + rand.Text() + "/mcp"
+		var journal mcpJournal
+		if active != nil && slices.Contains(tools["record_skill_note"].params["action"].Values, "mcp_"+name) {
+			journal = mcpJournal{active: active, key: "mcp_" + name}
+		}
 		routes[path] = &mcpGuardRoute{
+			journal: journal,
 			svc:     svc,
 			tracker: newMCPToolsListTracker(),
 		}
@@ -298,7 +308,7 @@ func (r *TurnRequest) guardTools(tools localTools) (func(), error) {
 				route.tools.serve(w, req, route.svc)
 				return
 			}
-			serveMCPWithTracker(w, req, route.svc, route.tracker)
+			serveMCPRoute(w, req, route.svc, route.tracker, route.journal)
 		})}
 	r.ReadOnlyMCP = local
 	go func() { _ = srv.Serve(ln) }()
@@ -340,7 +350,12 @@ func serveMCP(w http.ResponseWriter, r *http.Request, svc config.ReadOnlyServer)
 }
 
 func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.ReadOnlyServer, tracker *mcpToolsListTracker) {
+	serveMCPRoute(w, r, svc, tracker, mcpJournal{})
+}
+
+func serveMCPRoute(w http.ResponseWriter, r *http.Request, svc config.ReadOnlyServer, tracker *mcpToolsListTracker, journal mcpJournal) {
 	var body io.Reader
+	turn := journal.turn()
 	var methodName string
 	var rpcReqID any
 	var rpcReqIDKey string
@@ -359,6 +374,9 @@ func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.Read
 		if !ok {
 			writeMCPDenied(w, reqID, reason)
 			return
+		}
+		if method == "tools/call" && turn != nil {
+			turn.journal.observe(journal.key, "")
 		}
 		rpcReqID = reqID
 		rpcReqIDKey = canonicalRPCIDKey(reqID)
@@ -536,13 +554,19 @@ func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.Read
 		ensureHeaders()
 		return
 	}
+	var source io.Reader = res.Body
+	var capture *lookupOutput
+	if methodName == "tools/call" && turn != nil && rpcReqIDKey != "" && res.StatusCode == http.StatusOK {
+		capture = &lookupOutput{}
+		source = io.TeeReader(source, capture)
+	}
 	w.WriteHeader(res.StatusCode)
 	if isEventStreamContentType(contentType) {
 		ctrl := http.NewResponseController(w)
 		_ = ctrl.Flush()
 		buf := make([]byte, 32<<10)
 		for {
-			n, e := res.Body.Read(buf)
+			n, e := source.Read(buf)
 			if n > 0 {
 				if _, err := w.Write(buf[:n]); err != nil {
 					return
@@ -550,11 +574,16 @@ func serveMCPWithTracker(w http.ResponseWriter, r *http.Request, svc config.Read
 				_ = ctrl.Flush()
 			}
 			if e != nil {
+				if e == io.EOF && capture != nil {
+					journal.finish(turn, rpcReqIDKey, true, capture)
+				}
 				return
 			}
 		}
 	}
-	_, _ = io.Copy(w, res.Body)
+	if _, err := io.Copy(w, source); err == nil && capture != nil {
+		journal.finish(turn, rpcReqIDKey, false, capture)
+	}
 }
 
 func writeSSEJSONRPCError(w io.Writer, flush func(), rpcReqID any, msg string) {

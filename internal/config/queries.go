@@ -12,6 +12,7 @@ import (
 // TrustedQuery is an administrator-reviewed entry point into a local skill.
 // The gateway never evaluates a shell command.
 type TrustedQuery struct {
+	MCPSource    string                `yaml:"mcp_source"`
 	Skill        string                `yaml:"skill"`
 	Script       string                `yaml:"script"`
 	Description  string                `yaml:"description"`
@@ -55,7 +56,16 @@ func (q TrustedQuery) OptionalFields() []string {
 }
 
 func (q TrustedQuery) Validate() error {
-	if !ValidSkillPattern(q.Skill) || strings.Contains(q.Skill, "*") || !(queryScript.MatchString(q.Script) || q.CodeSHA256 != "" && adapterScript.MatchString(q.Script)) || !filepath.IsLocal(filepath.FromSlash(q.Script)) {
+	if !ValidSkillPattern(q.Skill) || strings.Contains(q.Skill, "*") {
+		return errors.New("config: trusted_queries requires an exact skill")
+	}
+	if q.MCPSource != "" {
+		if !validMCPServerName(q.MCPSource) || strings.EqualFold(q.MCPSource, "dock_read") || q.Script != "" || len(q.Args) > 0 || len(q.Params) > 0 || q.OutputJSON || q.ReportStatus || q.Journal == "" {
+			return errors.New("config: mcp_source requires a journal and cannot define an executable")
+		}
+		return q.validatePackAction()
+	}
+	if !(queryScript.MatchString(q.Script) || q.CodeSHA256 != "" && adapterScript.MatchString(q.Script)) || !filepath.IsLocal(filepath.FromSlash(q.Script)) {
 		return errors.New("config: trusted_queries requires an exact skill and a relative scripts/*.py entry point")
 	}
 	if len(q.Args) > 32 || strings.TrimSpace(q.Description) == "" || len(q.Description) > 512 {
@@ -76,6 +86,9 @@ func (q TrustedQuery) Validate() error {
 }
 
 func (q TrustedQuery) Arguments(values map[string]string) ([]string, error) {
+	if q.MCPSource != "" {
+		return nil, errors.New("MCP source is not a script")
+	}
 	if err := q.Validate(); err != nil {
 		return nil, err
 	}
@@ -115,7 +128,14 @@ func (c *Config) validateTrustedQueries() error {
 	default:
 		return errors.New("config: trusted_lark_tables must be empty, links or embedded")
 	}
+	sources := map[string]bool{}
 	for name, q := range c.TrustedQueries {
+		if q.MCPSource != "" {
+			if sources[q.MCPSource] {
+				return errors.New("config: duplicate journal mcp_source")
+			}
+			sources[q.MCPSource] = true
+		}
 		if !queryName.MatchString(name) || UnsafeMCPTool("query_"+name) || strings.HasSuffix(name, "execute_sql") || strings.HasSuffix(name, "get_query_plan") {
 			return errors.New("config: invalid trusted_queries name")
 		}

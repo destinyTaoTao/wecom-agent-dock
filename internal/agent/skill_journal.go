@@ -36,9 +36,7 @@ type journalProofs struct {
 }
 
 func (p *journalProofs) observe(tool, text string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	delete(p.proof, tool)
+	p.set(tool, "")
 	if strings.TrimSpace(text) == "" || len(text) > maxListingBytes {
 		return
 	}
@@ -51,11 +49,20 @@ func (p *journalProofs) observe(tool, text string) {
 			return
 		}
 	}
+	digest := sha256.Sum256([]byte(text))
+	p.set(tool, fmt.Sprintf("%x", digest[:8]))
+}
+func (p *journalProofs) set(tool, digest string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if digest == "" {
+		delete(p.proof, tool)
+		return
+	}
 	if p.proof == nil {
 		p.proof = map[string]string{}
 	}
-	digest := sha256.Sum256([]byte(text))
-	p.proof[tool] = fmt.Sprintf("%x", digest[:8])
+	p.proof[tool] = digest
 }
 func (p *journalProofs) take(tool string) string {
 	p.mu.Lock()
@@ -91,7 +98,7 @@ func (r TurnRequest) journalBinding(dir, tool string, q config.TrustedQuery, par
 		}
 	}
 	// A change of action, environment or policy starts a separate notebook.
-	data, _ := json.Marshal([]any{r.GroupDir, tool, q, site, r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness})
+	data, _ := json.Marshal([]any{r.GroupDir, tool, q, site, r.ReadOnlyMCP[q.MCPSource], r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness})
 	key := sha256.Sum256(data)
 	return journalBinding{base: filepath.Dir(filepath.Dir(r.GroupDir)), root: filepath.Join(r.privateHomePath("skill-journals"), fmt.Sprintf("%x", key[:16])), source: dir, query: q}, true
 }

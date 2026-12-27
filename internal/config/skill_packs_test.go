@@ -152,3 +152,35 @@ func TestPackRequiresBoundSource(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPSourceDoesNotGrantQueries(t *testing.T) {
+	q := TrustedQuery{Skill: "guide", MCPSource: "data-one", Journal: "state/table-map.md", CodeSHA256: strings.Repeat("a", 64)}
+	c := Config{TrustedQueries: map[string]TrustedQuery{"tables": q}}
+	if err := c.validateTrustedQueries(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.ReadOnlyMCP) != 0 {
+		t.Fatal("journal granted MCP")
+	}
+	if _, e := q.Arguments(nil); e == nil {
+		t.Fatal("MCP binding became executable")
+	}
+	for _, change := range []func(*TrustedQuery){
+		func(q *TrustedQuery) { q.Script = "scripts/do.py" },
+		func(q *TrustedQuery) { q.Args = []string{"test"} },
+		func(q *TrustedQuery) { q.Journal = "" },
+		func(q *TrustedQuery) { q.MCPSource = "dock_read" },
+		func(q *TrustedQuery) { q.MCPSource = "*" },
+		func(q *TrustedQuery) { q.CodeSHA256 = "" },
+	} {
+		other := q
+		change(&other)
+		if other.Validate() == nil {
+			t.Error("accepted invalid MCP binding")
+		}
+	}
+	c.TrustedQueries["second"] = q
+	if c.validateTrustedQueries() == nil {
+		t.Fatal("duplicate binding accepted")
+	}
+}
