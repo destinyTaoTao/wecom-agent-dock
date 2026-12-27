@@ -293,7 +293,9 @@ group_mode: trusted
 trusted_lark_docs_as: "bot"
 ```
 
-`bot` 使用应用身份，`user` 使用运行账号登录的用户身份，后者可能比提问人权限更大。默认空字符串关闭。只允许本轮问题、引用、群背景或 FAQ 中明确出现的飞书或 Lark HTTPS `docx`、`wiki` 链接。网关通过 `lark-cli docs +fetch` 读取，保留章节锚点，可对未指定锚点的文档按关键词读取。不开放编辑、分享或授权命令。群成员会看到读取结果。
+`bot` 使用应用身份，`user` 使用运行账号登录的用户身份，后者可能比提问人权限更大。默认空字符串关闭。只允许本轮问题、引用、群背景或 FAQ 中明确出现的飞书或 Lark HTTPS `docx`、`wiki` 链接。网关使用 `lark-cli docs +fetch`。`#share-…` 走飞书选区，普通块锚点显式限制在该块。无法识别的选区、链接参数和路径会被拒绝。整篇链接可以先取目录或关键词，再按标题、块区间和上下文精读。不开放编辑、分享或授权命令。群成员会看到读取结果。
+
+用 `WECOM_AGENT_DOCK_LARK_DRY_RUN=1` 运行 `go test -count=1 -run TestLarkCLI ./internal/agent`，可在临时目录用虚构应用验证已安装 CLI 生成的请求范围。该检查不验证真实文档权限。
 
 ### 需要运行脚本的技能
 

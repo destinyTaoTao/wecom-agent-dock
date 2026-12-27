@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -22,64 +20,6 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/subprocess"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
-
-var (
-	docLink   = regexp.MustCompile(`https://[a-zA-Z0-9.-]+/(?:docx|wiki)/[a-zA-Z0-9_-]+(?:\?[A-Za-z0-9.%=_&+/-]*)?(?:#[A-Za-z0-9_-]+)?`)
-	docPath   = regexp.MustCompile(`^/(docx|wiki)/[a-zA-Z0-9_-]{6,96}$`)
-	docAnchor = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
-)
-
-func canonicalDoc(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Host == "" || u.Host != u.Hostname() || u.RawPath != "" || !docPath.MatchString(u.Path) {
-		return ""
-	}
-	host := strings.ToLower(u.Hostname())
-	if !strings.HasSuffix(host, ".feishu.cn") && !strings.HasSuffix(host, ".larksuite.com") {
-		return ""
-	}
-	if strings.HasPrefix(host, ".") || strings.Contains(host, "..") || strings.Trim(host, "abcdefghijklmnopqrstuvwxyz0123456789.-") != "" {
-		return ""
-	}
-	if u.Fragment != "" && !docAnchor.MatchString(u.Fragment) {
-		return ""
-	}
-	// Discard tracking parameters and preserve section/share anchors. Never
-	// broaden an explicitly shared selection into access to the full document.
-	u.Host = host
-	u.RawQuery = ""
-	u.ForceQuery = false
-	u.RawFragment = ""
-	return u.String()
-}
-
-func turnDocuments(in PromptInput) map[string]bool {
-	seen := map[string]bool{}
-	for _, text := range []string{in.Question, in.QuoteText, in.ContextMD, in.FAQMD} {
-		for _, raw := range docLink.FindAllString(text, 100) {
-			if doc := canonicalDoc(raw); doc != "" {
-				seen[doc] = true
-			}
-		}
-	}
-	return seen
-}
-
-func (a *turnResources) docArgs(identity string, values map[string]string) ([]string, error) {
-	active := a.active.Load()
-	doc := canonicalDoc(values["doc"])
-	if (identity != "user" && identity != "bot") || doc == "" || active == nil || !active.docs[doc] {
-		return nil, fs.ErrPermission
-	}
-	args := []string{"docs", "+fetch", "--as", identity, "--doc", doc, "--doc-format", "markdown", "--format", "json"}
-	if keyword := strings.TrimSpace(values["keyword"]); keyword != "" {
-		if strings.HasPrefix(keyword, "-") || strings.ContainsAny(keyword, "\x00\r\n") || len(keyword) > 180 || strings.Contains(doc, "#") {
-			return nil, fs.ErrInvalid
-		}
-		args = append(args, "--scope", "keyword", "--keyword", keyword)
-	}
-	return args, nil
-}
 
 func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *turnResources) {
 	if !r.trustedOperator() || len(r.TrustedQueries) == 0 && r.TrustedLarkDocsAs == "" {
@@ -95,17 +35,20 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 	id := sha256.Sum256([]byte(r.SessionKey))
 	if dir := visible["lark-doc"]; dir != "" && r.TrustedLarkDocsAs != "" {
 		identity := r.TrustedLarkDocsAs
-		tools["fetch_lark_doc"] = localTool{
-			description: "Read a Feishu/Lark docx or wiki HTTPS link explicitly included in the current request, quote or group notes. Preserve the URL anchor. Optional keyword narrows an unanchored document.",
-			required:    []string{"doc"}, optional: []string{"keyword"},
-			run: func(ctx context.Context, values map[string]string) (string, error) {
-				args, err := active.docArgs(identity, values)
-				if err != nil {
-					return "", err
-				}
-				return runLookup(ctx, id, "fetch_lark_doc", "lark-cli", dir, args, drop)
-			},
+		docTool := larkDocTool()
+		docTool.run = func(ctx context.Context, values map[string]string) (string, error) {
+			turn := active.active.Load()
+			args, err := active.docArgs(identity, values)
+			if err != nil {
+				return "", err
+			}
+			text, err := runLookup(ctx, id, "fetch_lark_doc", "lark-cli", dir, args, drop)
+			if turn != active.active.Load() {
+				return "", fs.ErrPermission
+			}
+			return text, err
 		}
+		tools["fetch_lark_doc"] = docTool
 	}
 	producers := map[string]bool{}
 	for _, query := range r.TrustedQueries {
