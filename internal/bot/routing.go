@@ -2,11 +2,13 @@ package bot
 
 import (
 	"fmt"
-	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 )
 
 // Never persist questions, quoted text, URLs or credentials in routing metadata.
@@ -96,6 +98,61 @@ func extractExplicitEnvTargets(text string) []string {
 	return out
 }
 
+var (
+	setDigits   = map[string]string{"一": "1", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"}
+	numberedSet = regexp.MustCompile(`(?:第\s*)?([1-9][0-9]*|[一二三四五六七八九])\s*套`)
+	setPrefix   = regexp.MustCompile(`(?:查|看|查下|看下|查一下|看一下|对比|比较|核对|切到|换到|切回|切换到|去|在|用|从|和|与|跟|环境|[，,：:、。？！])$`)
+	setSuffix   = regexp.MustCompile(`(?i)^(?:$|redis|mysql|sql|k8s|pod|[a-z][a-z0-9]*-[a-z0-9]|[，,：:、。？！?!]|环境|日志|订单|服务|接口|数据库?|配置|请求|问题|结果|异常|错误|测试|对比|比较|做对比|做比较|排查|的|看|查|上|里|中|下|和|与|跟|呢)`)
+	devBranch   = regexp.MustCompile(`(?i)(?:\bdev\b\s*分支|分支\s*[:：]?\s*\bdev\b)`)
+)
+
+// Normalize only the routing copy. A numbered deployment can use local
+// shorthand without adding every spelling to every server. Prefer explicit
+// aliases and require query context to avoid mistaking quantities for scopes.
+func environmentText(cfg *config.Config, text string) string {
+	text = devBranch.ReplaceAllString(text, "分支")
+	if cfg == nil || !strings.Contains(text, "套") {
+		return text
+	}
+	numbered := false
+	aliases := map[string]bool{}
+	for _, server := range cfg.ReadOnlyMCP {
+		if len(server.Scopes) > 0 && numberedEnvironment(strings.TrimSpace(server.Scopes[0])) != "" {
+			numbered = true
+		}
+		for _, scope := range server.Scopes {
+			aliases[strings.TrimSpace(scope)] = true
+		}
+	}
+	if !numbered {
+		return text
+	}
+	var out strings.Builder
+	last := 0
+	for _, loc := range numberedSet.FindAllStringSubmatchIndex(text, -1) {
+		first, end := loc[0], loc[1]
+		// Only adjacent words can introduce a scope. Keep regexp work bounded
+		// when processing long group notes or many comparisons.
+		before := strings.TrimSpace(text[max(0, first-48):first])
+		after := strings.TrimLeftFunc(text[end:], unicode.IsSpace)
+		if aliases[text[first:end]] || before != "" && !setPrefix.MatchString(before) || !setSuffix.MatchString(after) {
+			continue
+		}
+		n := text[loc[2]:loc[3]]
+		if digit, ok := setDigits[n]; ok {
+			n = digit
+		}
+		out.WriteString(text[last:first])
+		out.WriteString(" sit" + n + " ")
+		last = end
+	}
+	if last == 0 {
+		return text
+	}
+	out.WriteString(text[last:])
+	return strings.TrimSpace(out.String())
+}
+
 // For MCP servers scopes[0] is the environment name and the rest are aliases.
 // An ambiguous alias cannot silently become the persisted group default.
 func environmentKey(cfg *config.Config, raw string) string {
@@ -115,7 +172,7 @@ func environmentKey(cfg *config.Config, raw string) string {
 	if key != "" {
 		return key
 	}
-	return numberedEnvironment(low)
+	return numberedEnvironment(environmentText(cfg, low))
 }
 
 func numberedEnvironment(raw string) string {
@@ -162,6 +219,7 @@ func groupEnvironmentHint(cfg *config.Config, contextMD, branch string) string {
 }
 
 func detectSingleEnvironment(cfg *config.Config, text string) string {
+	text = environmentText(cfg, text)
 	labels := map[string]bool{}
 	for _, s := range selectScopedMCP(cfg, text) {
 		labels[strings.ToLower(strings.TrimSpace(s.Scopes[0]))] = true
@@ -552,7 +610,7 @@ func selectRouteWithEnvCaps(cfg *config.Config, defaultEnv, groupFallback, text 
 		}
 	}
 
-	text = strings.TrimSpace(text)
+	text = environmentText(cfg, strings.TrimSpace(text))
 	follow := resume || strings.HasSuffix(strings.TrimRight(text, "？?"), "呢")
 	for _, prefix := range []string{"继续", "接着", "再", "刚才", "上面", "那", "这个", "还有", "然后", "顺便", "具体", "为什么", "怎么", "对比", "比较", "换到", "切到", "切回"} {
 		if strings.HasPrefix(text, prefix) {
