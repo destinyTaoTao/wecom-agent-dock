@@ -173,7 +173,7 @@ func copySources(dst string) ([]string, error) {
 			return nil, err
 		}
 	}
-	for _, dir := range []string{"scripts", "cmd/wecom-agent-dock", "internal/agent", "internal/bot", "internal/bot/testdata/loopback", "internal/buildinfo", "internal/config", "internal/manageddir", "internal/observability", "internal/scheduler", "internal/sessionkey", "internal/store", "internal/subprocess", "internal/wecom", "internal/workspace"} {
+	for _, dir := range []string{"scripts", "cmd/wecom-agent-dock", "internal/agent", "internal/bot", "internal/bot/testdata/loopback", "internal/buildinfo", "internal/config", "internal/manageddir", "internal/observability", "internal/scheduler", "internal/sessionkey", "internal/store", "internal/subprocess", "internal/testcli", "internal/wecom", "internal/workspace"} {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return nil, err

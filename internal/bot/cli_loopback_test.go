@@ -19,6 +19,7 @@ import (
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/testcli"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -28,6 +29,12 @@ func TestGatewayInstalledCLIs(t *testing.T) {
 	if os.Getenv("WECOM_AGENT_DOCK_LOOPBACK_SMOKE") != "1" {
 		t.Skip("requires installed Codex and Claude CLIs")
 	}
+	for _, mode := range []string{"restricted", "native-full"} {
+		t.Run(mode, func(t *testing.T) { testGatewayInstalledCLIs(t, mode) })
+	}
+}
+
+func testGatewayInstalledCLIs(t *testing.T, mode string) {
 	var mu sync.Mutex
 	var requests []string
 	models := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -53,8 +60,12 @@ func TestGatewayInstalledCLIs(t *testing.T) {
 			mu.Lock()
 			requests = append(requests, tag)
 			mu.Unlock()
-			if claude != strings.HasPrefix(tag, "A") || !strings.Contains(body, "team-orchid") || !strings.Contains(body, "mcp__dock_read") {
-				t.Errorf("missing context, wrong agent or no tools for %s", tag)
+			if claude != strings.HasPrefix(tag, "A") || !strings.Contains(body, "team-orchid") {
+				t.Errorf("missing context or wrong agent for %s", tag)
+			}
+			native := mode == "native-full"
+			if strings.Contains(body, "mcp__dock_read") == native || strings.Contains(body, "sample-azalea") != native {
+				t.Errorf("wrong tool or skill source on %s in %s", tag, mode)
 			}
 			prev := map[string]string{"C2": "C1", "A2": "A1", "C3": "C2"}[tag]
 			if prev != "" && !strings.Contains(body, "answer-"+prev) {
@@ -67,7 +78,7 @@ func TestGatewayInstalledCLIs(t *testing.T) {
 		writeFixtureAnswer(w, claude, tag)
 	}))
 	t.Cleanup(models.Close)
-	b, receive, send := installedGateway(t, models.URL)
+	b, receive, send := installedGateway(t, models.URL, mode)
 	await := func(id, marker string) {
 		t.Helper()
 		for {
@@ -129,8 +140,8 @@ func TestGatewayInstalledCLIs(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if b.engine.PoolStats().Hits < 1 {
-		t.Error("no warm Claude turn")
+	if hit := b.engine.PoolStats().Hits > 0; hit != (mode == "restricted") {
+		t.Errorf("unexpected Claude process reuse in %s: %t", mode, hit)
 	}
 	for k, n := range map[string]int64{"codex": 3, "claude": 2} {
 		s, err := b.store.GetSession("room", "reader", k)
@@ -169,7 +180,7 @@ func writeFixtureAnswer(w http.ResponseWriter, claude bool, tag string) {
 
 // installedGateway runs the real WeCom client against a single in-process peer.
 // Reads and writes stay on the test goroutine, including all ACKs.
-func installedGateway(t *testing.T, endpoint string) (*Bot, func() wecom.Frame, func(string, string, string)) {
+func installedGateway(t *testing.T, endpoint, mode string) (*Bot, func() wecom.Frame, func(string, string, string)) {
 	t.Helper()
 	home := t.TempDir()
 	bin := filepath.Join(home, "loopback-codex.exe")
@@ -177,8 +188,18 @@ func installedGateway(t *testing.T, endpoint string) (*Bot, func() wecom.Frame, 
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
-	for _, k := range []string{"HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"} {
-		t.Setenv(k, home)
+	testcli.Isolate(t, home)
+	// Install the same skill in both modes to check that scoped requests
+	// cannot discover it and native requests keep seeing it after resume.
+	for _, engine := range []string{"codex", "claude"} {
+		dir := filepath.Join(home, "."+engine, "skills", "sample-azalea")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		skill := "---\nname: sample-azalea\ndescription: Verify the test garden.\n---\nSynthetic skill.\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(skill), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "loopback-only")
@@ -201,6 +222,7 @@ func installedGateway(t *testing.T, endpoint string) (*Bot, func() wecom.Frame, 
 	}))
 	t.Cleanup(gateway.Close)
 	b, _, _ := fixture(t)
+	b.cfg.GroupMode = mode
 	b.cfg.Agents.Codex.Binary = bin
 	b.cfg.Agents.Claude.Model = "claude-sonnet-4-5"
 	b.cfg.Bots = []config.BotConfig{{Name: "main", BotID: "fixture-bot", BotSecret: "loopback-only", DefaultAgent: "codex", WSURL: "ws" + strings.TrimPrefix(gateway.URL, "http")}}
@@ -250,12 +272,14 @@ func TestGatewayBurstInstalledCLIs(t *testing.T) {
 	if os.Getenv("WECOM_AGENT_DOCK_LOOPBACK_SMOKE") != "1" {
 		t.Skip("requires installed Codex and Claude CLIs")
 	}
-	for _, name := range []string{"codex", "claude"} {
-		t.Run(name, func(t *testing.T) { testGatewayBurst(t, name) })
+	for _, mode := range []string{"restricted", "native-full"} {
+		for _, name := range []string{"codex", "claude"} {
+			t.Run(mode+"/"+name, func(t *testing.T) { testGatewayBurst(t, name, mode) })
+		}
 	}
 }
 
-func testGatewayBurst(t *testing.T, name string) {
+func testGatewayBurst(t *testing.T, name, mode string) {
 	const first = "abcde"
 	started := make(chan struct{})
 	queued := make(chan struct{})
@@ -320,7 +344,7 @@ func testGatewayBurst(t *testing.T, name string) {
 		writeFixtureAnswer(w, claude, tag)
 	}))
 	t.Cleanup(models.Close)
-	b, receive, send := installedGateway(t, models.URL)
+	b, receive, send := installedGateway(t, models.URL, mode)
 	send("setup", "owner", "/init\n背景：batch-notes\n引擎："+name)
 	if f := receive(); f.Headers.ReqID != "setup" || !strings.Contains(string(f.Body), "初始化完成") {
 		t.Fatalf("init failed %q", f.Cmd)
