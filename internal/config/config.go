@@ -1,10 +1,11 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -282,8 +283,12 @@ func Load(path string) (*Config, error) {
 func Parse(raw []byte) (*Config, error) {
 	cfg := DefaultConfig()
 	var doc yaml.Node
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return nil, fmt.Errorf("parse yaml: %w", err)
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&doc); err != nil {
+		return nil, errors.New("config: YAML 为空或格式错误")
+	}
+	if dec.Decode(&yaml.Node{}) != io.EOF {
+		return nil, errors.New("config: 请只保留一份 YAML 配置")
 	}
 	// Parse the structure first. A backslash, quote, #, or embedded newline
 	// from the environment must remain data, never a new YAML directive.
@@ -292,6 +297,12 @@ func Parse(raw []byte) (*Config, error) {
 	if err := doc.Decode(cfg); err != nil {
 		// yaml.TypeError includes snippets of the input and expanded credentials.
 		return nil, errors.New("config: invalid YAML field type or duplicate key")
+	}
+	if err := checkFields(&doc); err != nil {
+		return nil, err
+	}
+	if err := cfg.checkModes(); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(cfg.DefaultAgent) != "" && NormalizeAgent(cfg.DefaultAgent) == "" {
 		return nil, errors.New("config: unknown default_agent")
@@ -711,9 +722,8 @@ func (c *Config) ValidateForRun() error {
 				return errors.New("config: empty read_only_mcp scope")
 			}
 		}
-		u, err := url.Parse(server.URL)
-		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || (u.Scheme != "https" && u.Scheme != "http") || len(server.Tools) == 0 {
-			return errors.New("config: read_only_mcp needs an HTTP endpoint and explicit tools")
+		if !validEndpoint(server.URL, "http") || len(server.Tools) == 0 {
+			return fmt.Errorf("config: read_only_mcp.%s 需要 HTTPS 地址和明确的工具列表，仅回环地址可使用 HTTP", name)
 		}
 		for _, tool := range server.Tools {
 			if UnsafeMCPTool(tool) {
@@ -734,6 +744,9 @@ func (c *Config) ValidateForRun() error {
 	seenName := make(map[string]bool)
 	seenID := make(map[string]bool, len(c.Bots))
 	for i, b := range c.Bots {
+		if b.WSURL != "" && !validEndpoint(b.WSURL, "ws") {
+			return fmt.Errorf("config: bots[%d].ws_url 需要 WSS 长连接地址，仅回环地址可使用 WS", i)
+		}
 		if strings.TrimSpace(b.BotID) == "" || envPattern.MatchString(b.BotID) {
 			return fmt.Errorf("config: bots[%d] (%s) missing bot_id", i, b.Name)
 		}

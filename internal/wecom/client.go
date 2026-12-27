@@ -200,7 +200,7 @@ func (c *Client) connectLoop() {
 }
 
 func (c *Client) runOnce() error {
-	slog.Info("wecom ws dialing", "bot", c.opts.Name, "url", c.opts.WSURL)
+	slog.Info("wecom ws dialing", "bot", c.opts.Name)
 	conn, _, err := websocket.DefaultDialer.DialContext(c.ctx, c.opts.WSURL, nil)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)

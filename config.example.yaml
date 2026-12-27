@@ -151,7 +151,7 @@ sync:
   cleanup_session_days: 14    # 自动清理超过 14 天未活跃的冷门会话记录
 
 # 群聊和非管理员私聊默认不加载个人 MCP。Claude / Codex 可逐项授权只读 HTTP 工具。
-# 先核实服务端使用只读账号，禁止通配符。
+# 远程 MCP 使用 HTTPS，回环地址可用 HTTP。先核实服务端使用只读账号，禁止通配符。
 # scopes 留空表示所有受限会话均挂载；配置 scopes 后仅当群 CONTEXT.md / 分支或当前提问命中对应环境词时才挂载，显著降低 Token 与首轮耗时。
 # bearer_token_env_var 仅允许服务名对应前缀的环境变量（如 <SERVER_UPPER>_TOKEN / _MCP_TOKEN / _API_TOKEN / _BEARER_TOKEN）。
 read_only_mcp: {}
