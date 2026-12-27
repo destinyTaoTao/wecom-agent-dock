@@ -108,6 +108,10 @@ func incompleteQueryStatus(raw []byte) error {
 	}
 	if json.Unmarshal(raw, &result) == nil {
 		switch result.Status {
+		case "trace_received":
+			return fmt.Errorf("%w: trace_received，链路不完整，请核实采样与日志，不能当作完整调用链", errReportedStatus)
+		case "trace_not_found":
+			return fmt.Errorf("%w: trace_not_found，未命中链路，请核对环境、时间、采样和保留期，不能断定请求未发生", errReportedStatus)
 		case "partial", "not_found", "needs_input", "needs_host_check", "needs_selection", "needs_discovery", "needs_setup", "authentication_blocked", "discovery_failed", "blocked", "error":
 			return fmt.Errorf("%w: %s", errReportedStatus, result.Status)
 		}

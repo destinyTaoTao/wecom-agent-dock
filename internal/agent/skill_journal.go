@@ -69,10 +69,31 @@ func (record journalRecorder) observe(text string) {
 		Error        json.RawMessage
 	}
 	body := []byte(text)
-	if json.Unmarshal(body, &v) == nil {
-		if v.OK != nil && !*v.OK || v.Executed != nil && !*v.Executed || v.IsError ||
-			len(v.Error) > 0 && string(v.Error) != "null" && string(v.Error) != `""` ||
-			v.Status != "" && !slices.Contains([]string{"success", "resolved", "ok", "complete"}, v.Status) {
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && trimmed[0] == '{' {
+		if json.Unmarshal(body, &v) != nil || v.OK != nil && !*v.OK || v.Executed != nil && !*v.Executed || v.IsError {
+			return
+		}
+		if len(v.Error) > 0 && string(v.Error) != "null" && string(v.Error) != `""` {
+			return
+		}
+		switch v.Status {
+		case "", "success", "resolved", "ok", "complete":
+		case "records_received":
+			var result struct{ Count int }
+			if json.Unmarshal(body, &result) != nil || result.Count <= 0 {
+				return
+			}
+		case "trace_received":
+			// Some tracing clients use the same status for a partial trace.
+			var trace struct {
+				Rows          int
+				CompleteState string
+				Gaps          []json.RawMessage
+			}
+			if json.Unmarshal(body, &trace) != nil || trace.Rows <= 0 || trace.CompleteState != "COMPLETE" || len(trace.Gaps) != 0 {
+				return
+			}
+		default:
 			return
 		}
 	}

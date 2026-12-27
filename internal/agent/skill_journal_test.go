@@ -153,3 +153,32 @@ func TestLateScriptJournalCannotReplaceNewerEvidence(t *testing.T) {
 		t.Error("reused consumed evidence")
 	}
 }
+
+func TestJournalEvidenceDistinguishesCompleteAndPartialLookups(t *testing.T) {
+	for _, tc := range []struct {
+		raw    string
+		usable bool
+	}{
+		{`{"status":"records_received","count":2}`, true},
+		{`{"status":"records_received","count":0}`, false},
+		{`{"status":"trace_received","rows":2,"completeState":"COMPLETE","gaps":[]}`, true},
+		{`{"status":"trace_received","rows":2,"completeState":"INCOMPLETE"}`, false},
+		{`{"status":"trace_received","rows":2,"completeState":"COMPLETE","gaps":["unknown mapping"]}`, false},
+		{`{"status":"trace_received","rows":2}`, false},
+		{`{"status":"trace_not_found","rows":0}`, false},
+		{`{"status":"ok","error":"raw failure"}`, false},
+		{`{"status":"ok","executed":"no"}`, false},
+	} {
+		var proof journalProofs
+		proof.begin("lookup").observe(tc.raw)
+		if got := proof.take("lookup") != ""; got != tc.usable {
+			t.Errorf("evidence %s usable=%v", tc.raw, got)
+		}
+	}
+	for _, status := range []string{"trace_received", "trace_not_found"} {
+		err := incompleteQueryStatus([]byte(`{"status":"` + status + `","data":"secret payload","gaps":["untrusted gap"]}`))
+		if !errors.Is(err, errReportedStatus) || strings.Contains(err.Error(), "payload") || strings.Contains(err.Error(), "untrusted") || !strings.Contains(err.Error(), status) {
+			t.Errorf("unclassified or unsafe lookup status %v", err)
+		}
+	}
+}
