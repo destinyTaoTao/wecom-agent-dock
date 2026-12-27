@@ -93,9 +93,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Act
 | 已授权的 `trusted` 群成员 | 额外加载允许的原生技能。可单独接入飞书文档和管理员审查过的查询脚本 |
 | 管理员私聊 | 使用本机 CLI 的技能、MCP 和配置的权限模式。群内原生接管需另外开启，默认关闭 |
 
-普通群聊不开放通用 Shell、构建、改库、改代码或 Git 推送入口。网关保留获准技能的原文件。只用 MCP 的技能无需登记脚本。需要 Python 时，可[一次接入一组查询](docs/GETTING_STARTED.md#需要运行脚本的技能)，用 `skills -config config.yaml` 离线核对版本和权限。**脚本以运行账号执行，数据源也必须使用只读账号。** 建议单独建立低权限系统账号，避免将个人凭据交给群聊。
+普通群聊不开放通用 Shell、构建、改库、改代码或 Git 推送入口。**脚本以运行账号执行，数据源也必须使用只读账号。** 建议单独建立低权限系统账号，避免将个人凭据交给群聊。
 
 群回复所有成员可见，`access.raw_roles` 默认为空。模型会接收本次问题和用到的上下文，接入前请确认代码和数据的使用范围。[技能、飞书与 MCP](docs/GETTING_STARTED.md#技能和工具) · [权限和存储](docs/GETTING_STARTED.md#权限与数据边界) · [上线验收](docs/GETTING_STARTED.md#验收清单)
+
+### 已经在用本机技能，怎么接进群？
+
+启用 `group_mode: trusted` 后，Codex 和 Claude Code 可以读取获准技能的原始 `SKILL.md` 和参考文档。管理员按技能需要的能力配置一次。
+
+| 技能需要做什么 | 接入方式 |
+| --- | --- |
+| 读项目、查现有 MCP | 配置只读 MCP 的工具和环境。无需登记 Python 脚本 |
+| 读飞书需求、核对表格 | 用[飞书应用身份](docs/GETTING_STARTED.md#飞书文档)读取明确分享的链接，可限制到选区、工作表范围或视图 |
+| 调用本机排查脚本 | 在 `trusted_skill_packs` 引用一个[已审查的技能包](docs/GETTING_STARTED.md#需要运行脚本的技能)，一次接入查实例、看日志等多个动作 |
+| 记住排查经验 | 可选开通[个人排查笔记](docs/GETTING_STARTED.md#个人排查笔记)。查询成功后才能记录，按群、成员、引擎和查询隔离 |
+
+上线前先运行 `wecom-agent-dock skills -config config.yaml -env test1`，把 `test1` 换成配置中的环境名，预览普通群员可见的技能工具。这个检查不会启动模型或查询业务服务。
 
 ## 开发和扩展
 
