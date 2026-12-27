@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Transport is the minimal interface StreamResponder needs, making it trivially testable.
@@ -209,6 +210,24 @@ func (s *StreamResponder) updateSpacingLocked() time.Duration {
 	return spacing
 }
 
+func progressLabel(stage, preview string, elapsed time.Duration) string {
+	if preview != "" {
+		return preview + "\n\n⏳ 正在生成回答…"
+	}
+	label := strings.TrimSpace(stage)
+	first, _ := utf8.DecodeRuneInString(label)
+	if first < 0x1f000 && !(first >= 0x2300 && first <= 0x27ff) {
+		label = "⏳ " + label
+	}
+	if elapsed >= time.Second {
+		label += fmt.Sprintf(" · %s", elapsed.Truncate(time.Second))
+	}
+	if elapsed >= 45*time.Second {
+		label += "\n还在处理，结果会发到这里，无需重复提问。"
+	}
+	return label
+}
+
 func (s *StreamResponder) sendProgressNow() {
 	s.wire.Lock()
 	defer s.wire.Unlock()
@@ -223,7 +242,7 @@ func (s *StreamResponder) sendProgressNow() {
 		s.mu.Unlock()
 		c, cancel := context.WithTimeout(s.runCtx, 25*time.Second)
 		defer cancel()
-		notice := s.Tag() + "排查耗时较长，已转后台继续处理，完成后会在本会话另发结果。发送 `/stop` 可取消。"
+		notice := s.Tag() + "已转后台继续处理，完成后会在这里通知你。发送 `/stop` 可取消。"
 		if err := s.seal(c, notice); err != nil {
 			slog.Warn("wecom stream detach frame failed", "stream", s.streamID, "err", err)
 			// Retry only the status seal while the callback is still valid. Never
@@ -245,18 +264,7 @@ func (s *StreamResponder) sendProgressNow() {
 		s.mu.Unlock()
 		return
 	}
-	var label string
-	if s.preview != "" {
-		label = s.preview + "\n\n⏳ 正在生成回答…"
-	} else {
-		label = "⏳ " + s.stage
-		if s.sent {
-			elapsed := int(time.Since(s.started).Seconds())
-			if elapsed > 0 {
-				label = fmt.Sprintf("⏳ %s（已用 %ds）", s.stage, elapsed)
-			}
-		}
-	}
+	label := progressLabel(s.stage, s.preview, time.Since(s.started))
 	attachFB := s.cfg.EnableFeedback && !s.sent
 	sendingRev := s.rev
 	consumingFirstUpdate := s.sent && s.firstUpdatePending
@@ -383,7 +391,12 @@ func (s *StreamResponder) Finish(parent context.Context, content string) (delive
 			}
 			// Best-effort seal: if the callback req_id already expired (e.g. >6m)
 			// or ACK times out, still deliver the completed answer via aibot_send_msg.
-			sealTimeout := min(DefaultReplyTimeout, 15*time.Second)
+			sealTimeout := min(DefaultReplyTimeout, 5*time.Second)
+			if elapsed >= s.cfg.StreamGraceWindow {
+				// Try once more to close a dangling bubble, without delaying
+				// proactive delivery on an already stale callback.
+				sealTimeout = time.Second
+			}
 			ctx, cancel := context.WithTimeout(parent, sealTimeout)
 			if closeErr := s.seal(ctx, notice); closeErr != nil {
 				slog.Warn("wecom stream seal failed before proactive delivery, continuing",

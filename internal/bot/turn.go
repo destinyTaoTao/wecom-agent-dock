@@ -152,6 +152,9 @@ func (b *Bot) executeTurn(
 	turnCtx, cancel := context.WithTimeout(slotCtx, timeout)
 	log = log.With("queue_ms", waited.Milliseconds())
 	log.Info("turn started", "agent", effAgent)
+	if waited >= time.Second {
+		stream.UpdateStage("📂 正在读取会话和项目背景")
+	}
 	defer cancel()
 	if batch != nil {
 		msg.Text = batch.take(turnCtx)
@@ -160,6 +163,13 @@ func (b *Bot) executeTurn(
 	if turnCtx.Err() != nil {
 		finish("cancelled", "任务已取消或等待附件超时。")
 		return
+	}
+	if cfg.WorkOnlyEnabled() && !isAdmin && !msg.HasQuote && !msg.HasMedia() && offTopic(msg.Text) {
+		finish("rejected", "我只处理工作问题。可以问我项目需求、业务规则、代码或故障排查。")
+		return
+	}
+	if msg.HasMedia() {
+		stream.UpdateStage("📎 正在读取附件")
 	}
 	if err := msg.LoadMedia(turnCtx); err != nil {
 		if turnCtx.Err() != nil {
@@ -711,7 +721,7 @@ func (b *Bot) executeTurn(
 		case errors.Is(turnCtx.Err(), context.DeadlineExceeded):
 			audit.Status = "timeout"
 			audit.ErrorMsg = "turn timeout"
-			reply = fmt.Sprintf("⏱️ 本次排查超过 %d 秒超时已自动中止。建议缩小排查范围或附上具体单号/TraceId 后重试。", cfg.Concurrency.TurnTimeoutSeconds)
+			reply = fmt.Sprintf("⏱️ 本次排查已超时（%d 秒），任务已停止。可以缩小范围，补充单号或 TraceId 后再试。", cfg.Concurrency.TurnTimeoutSeconds)
 		case errors.Is(slotCtx.Err(), context.Canceled) && elevatedMode == "takeover" && !b.isTakeoverActive(msg.ChatID, msg.UserID):
 			audit.Status = "cancelled"
 			audit.ErrorMsg = "takeover ended"

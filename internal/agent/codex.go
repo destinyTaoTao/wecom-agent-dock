@@ -333,7 +333,7 @@ func codexStageFromItem(item map[string]any) string {
 		tool, _ := item["tool"].(string)
 		server, _ := item["server"].(string)
 		if server != "" && tool != "" {
-			return FriendlyToolStage("mcp__"+server+"/"+tool, "")
+			return FriendlyToolStage("mcp__"+server+"__"+tool, "")
 		}
 		return FriendlyToolStage("mcp__"+tool, "")
 	case "web_search":

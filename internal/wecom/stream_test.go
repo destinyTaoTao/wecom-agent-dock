@@ -354,3 +354,33 @@ func TestAdaptiveUpdateSpacingAndDefaultConfig(t *testing.T) {
 		t.Fatalf("default MinUpdateSpacing=%v, want %v", def.MinUpdateSpacing, DefaultProgressMinSpacing)
 	}
 }
+
+type lateSealTransport struct {
+	timedTransport
+	sealBudget time.Duration
+}
+
+func (t *lateSealTransport) ReplyStreamFrame(ctx context.Context, r ReplyContext, id, text string, finish, feedback bool) error {
+	if finish {
+		deadline, _ := ctx.Deadline()
+		t.sealBudget = time.Until(deadline)
+	}
+	return t.timedTransport.ReplyStreamFrame(ctx, r, id, text, finish, feedback)
+}
+
+func TestSlowProgressAndLateAnswerLimitSealDelay(t *testing.T) {
+	if got := progressLabel("📄 正在读取飞书文档", "", time.Minute+9*time.Second); strings.Count(got, "📄") != 1 || strings.Contains(got, "⏳") || !strings.Contains(got, "1m9s") || !strings.Contains(got, "无需重复") {
+		t.Fatal(got)
+	}
+	tr := &lateSealTransport{}
+	cfg := defaultStreamConfig(time.Second, false)
+	cfg.MentionPrefix = "<@member> "
+	cfg.MentionDetached = true
+	s := NewStreamResponderWithConfig(context.Background(), tr, ReplyContext{ChatID: "g"}, cfg)
+	s.started = time.Now().Add(-cfg.StreamGraceWindow - time.Minute)
+	s.sent = true
+	inline, err := s.Finish(context.Background(), "后台结论")
+	if err != nil || inline || len(tr.frames) != 1 || tr.sealBudget <= 0 || tr.sealBudget > time.Second || len(tr.sentMsgs) != 1 || !strings.HasPrefix(tr.sentMsgs[0], "<@member> 📌 ") || !strings.Contains(tr.sentMsgs[0], "后台结论") {
+		t.Fatalf("late finish: %v %v %+v %+v", inline, err, tr.frames, tr.sentMsgs)
+	}
+}

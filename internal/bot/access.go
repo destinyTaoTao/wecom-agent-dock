@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
@@ -179,46 +180,40 @@ func stripReplyDecorations(s string) string {
 //  2. When the question or quoted message mentions a business/trace ID recently answered publicly
 //     in this group (30m), attach that matched Q&A so teammates continue without repeating context.
 func (b *Bot) findRelatedGroupQA(chatID, userID, text, quoteText string) string {
+	refs := extractBusinessRefs(text + "\n" + quoteText)
+	if strings.TrimSpace(quoteText) == "" && len(refs) == 0 {
+		return ""
+	}
 	recent, err := b.store.ListRecentRepliesInChat(chatID, time.Now().Add(-30*time.Minute), 12)
 	if err != nil || len(recent) == 0 {
 		return ""
 	}
-	if q := stripReplyDecorations(quoteText); len([]rune(q)) >= 12 {
-		qNorm := normalizeMatchText(q, 120)
-		for idx, r := range recent {
-			aFull := normalizeMatchText(stripReplyDecorations(r.Answer), 0)
-			if aFull == "" {
-				continue
-			}
-			aHead := normalizeMatchText(stripReplyDecorations(r.Answer), 120)
-			if strings.Contains(aFull, qNorm) || (aHead != "" && strings.Contains(qNorm, aHead)) {
-				var parts []string
-				if r.Question != "" {
-					parts = append(parts, fmt.Sprintf("该引用对应的本群近期公开提问（%s）：%s",
-						time.Unix(r.CreatedAt, 0).Format("15:04"), truncateForLog(r.Question, 300)))
+	if idx := uniqueQuote(recent, quoteText); idx >= 0 {
+		r := recent[idx]
+		var parts []string
+		if r.Question != "" {
+			parts = append(parts, fmt.Sprintf("该引用对应的本群近期公开提问（%s）：%s",
+				time.Unix(r.CreatedAt, 0).Format("15:04"), truncateForLog(r.Question, 300)))
+		}
+		// Multi-hop enrichment: if this quoted reply's own Q/A shares an exact
+		// business ID with an earlier public Q&A in the same group, surface that root context too.
+		hopRefs := extractBusinessRefs(r.Question + "\n" + r.Answer)
+		if len(hopRefs) > 0 {
+			for j := idx + 1; j < len(recent); j++ {
+				prev := recent[j]
+				if matchedRef := findCommonBusinessRef(hopRefs, prev.Question+"\n"+prev.Answer); matchedRef != "" {
+					parts = append(parts, fmt.Sprintf("更早同单号公开排查（%s，标识 %s）：\n原问题：%s\n公开结论：%s",
+						time.Unix(prev.CreatedAt, 0).Format("15:04"),
+						matchedRef,
+						truncateForLog(prev.Question, 200),
+						truncateForLog(prev.Answer, 400),
+					))
+					break
 				}
-				// Multi-hop enrichment: if this quoted reply's own Q/A shares an exact
-				// business ID with an earlier public Q&A in the same group, surface that root context too.
-				hopRefs := extractBusinessRefs(r.Question + "\n" + r.Answer)
-				if len(hopRefs) > 0 {
-					for j := idx + 1; j < len(recent); j++ {
-						prev := recent[j]
-						if matchedRef := findCommonBusinessRef(hopRefs, prev.Question+"\n"+prev.Answer); matchedRef != "" {
-							parts = append(parts, fmt.Sprintf("更早同单号公开排查（%s，标识 %s）：\n原问题：%s\n公开结论：%s",
-								time.Unix(prev.CreatedAt, 0).Format("15:04"),
-								matchedRef,
-								truncateForLog(prev.Question, 200),
-								truncateForLog(prev.Answer, 400),
-							))
-							break
-						}
-					}
-				}
-				return strings.Join(parts, "\n\n")
 			}
 		}
+		return strings.Join(parts, "\n\n")
 	}
-	refs := extractBusinessRefs(text + "\n" + quoteText)
 	if len(refs) == 0 {
 		return ""
 	}
@@ -287,13 +282,50 @@ func extractBusinessRefs(text string) []string {
 	return out
 }
 
-func normalizeMatchText(s string, maxRunes int) string {
-	s = strings.ReplaceAll(s, "**", "")
-	r := []rune(strings.Join(strings.Fields(s), " "))
-	if maxRunes > 0 && len(r) > maxRunes {
-		r = r[:maxRunes]
+// Quoting a common paragraph is not enough to attribute another person's
+// question. Compare the entire available fragment, not just its first line.
+func uniqueQuote(recent []*store.RecentReply, text string) int {
+	normalize := func(s string) string {
+		s = strings.ReplaceAll(stripReplyDecorations(s), "**", "")
+		return strings.ToLower(strings.Join(strings.Fields(s), " "))
 	}
-	return strings.ToLower(string(r))
+	meaningful := func(s string) bool {
+		n := 0
+		for _, r := range s {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				n++
+				if n >= 10 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	q := normalize(text)
+	if !meaningful(q) {
+		return -1
+	}
+	match := -1
+	for i, r := range recent {
+		a := normalize(r.Answer)
+		if !meaningful(a) || (!strings.Contains(a, q) && !strings.Contains(q, a)) {
+			continue
+		}
+		if match >= 0 {
+			return -1
+		}
+		match = i
+	}
+	return match
+}
+
+// Only reject unambiguous standalone requests. Product names, technical
+// questions and terse follow-ups still go through the agent's work policy.
+var entertainmentOnly = regexp.MustCompile(`^(?:请|麻烦|你能|帮我|给我|能不能|来|再)*(?:(?:讲|说|来|写)(?:一?个|一?篇|一?段|一?首)?(?:笑话|小说|睡前故事|情诗)|(?:推荐|找)(?:几部|一部|几首|一些|个)?(?:电影|电视剧|歌曲|动漫)|陪我聊聊?天|(?:看看|算算|查查)?(?:今天|明天|本周)?的?(?:星座运势|桃花运)(?:怎么样|如何)?)(?:吧|吗|呀|呗|好不好)?$`)
+
+func offTopic(text string) bool {
+	s := strings.Trim(strings.TrimSpace(text), " ，,？?。.!！～~")
+	return len(s) <= 180 && entertainmentOnly.MatchString(s)
 }
 
 func generatePairCode() (string, error) {

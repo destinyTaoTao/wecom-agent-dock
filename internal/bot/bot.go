@@ -823,7 +823,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			}
 			_ = b.store.InsertAudit(audit)
 			if pos > 0 {
-				stream.Start(fmt.Sprintf("当前排队第 %d 位，请稍候…（发 `/stop` 可取消）", pos))
+				stream.Start("已排队，轮到你时会自动处理。发 `/stop` 可取消。")
 			} else {
 				stream.Start(startStage)
 			}
@@ -876,7 +876,7 @@ func (b *Bot) newStreamResponder(ctx context.Context, tr wecom.Transport, msg *w
 		StreamGraceWindow: wecom.DefaultStreamGraceWindow,
 		StreamDetachGuard: wecom.DefaultStreamDetachGuard,
 		ProgressInterval:  progressInterval,
-		MinUpdateSpacing:  wecom.AdaptiveUpdateSpacing(snap.ActiveInChat),
+		MinUpdateSpacing:  wecom.AdaptiveUpdateSpacing(snap.ActiveInChat + 1),
 		FirstStageSpacing: wecom.DefaultFirstStageSpacing,
 		MaxStreamBytes:    wecom.DefaultMaxStreamBytes,
 		EnableFeedback:    true,
@@ -977,12 +977,12 @@ func (b *Bot) formatInitialStage(g *store.Group, agentName string, adminElevated
 		return fmt.Sprintf("🛡️ [管理员接管模式] 已收到，正在用 %s 以管理员原生权限执行…", label)
 	}
 	if g != nil && g.RepoAlias != "" && g.Branch != "" {
-		return fmt.Sprintf("已收到，正在用 %s 在 %s (%s) 分支排查…", label, g.RepoAlias, g.Branch)
+		return fmt.Sprintf("📥 已收到 · %s · %s @ %s", label, g.RepoAlias, g.Branch)
 	}
 	if g != nil && g.RepoAlias != "" {
-		return fmt.Sprintf("已收到，正在用 %s 在 %s 项目排查…", label, g.RepoAlias)
+		return fmt.Sprintf("📥 已收到 · %s · %s", label, g.RepoAlias)
 	}
-	return fmt.Sprintf("已收到，正在用 %s 排查中…", label)
+	return fmt.Sprintf("📥 已收到 · %s", label)
 }
 
 func (b *Bot) formatWorkingStage(g *store.Group, agentName string, adminElevated bool) string {
@@ -991,9 +991,9 @@ func (b *Bot) formatWorkingStage(g *store.Group, agentName string, adminElevated
 		return fmt.Sprintf("🛡️ [管理员接管模式] 正在使用 %s 原生工具执行…", label)
 	}
 	if g != nil && g.Branch != "" {
-		return fmt.Sprintf("正在使用 %s 排查 %s 分支…", label, g.Branch)
+		return fmt.Sprintf("🔍 %s 正在排查 %s 分支", label, g.Branch)
 	}
-	return fmt.Sprintf("正在使用 %s 检索代码与工具…", label)
+	return fmt.Sprintf("🔍 %s 正在分析问题", label)
 }
 
 func shortTraceID(msgID string) string {
