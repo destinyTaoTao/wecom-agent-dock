@@ -7,6 +7,8 @@ import (
 	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/sessionkey"
 )
 
 var (
@@ -118,7 +120,7 @@ func (s *Scheduler) allowRateLocked(chatID, userID string, isAdmin bool) bool {
 	if isAdmin {
 		return true
 	}
-	key := chatID + ":" + userID
+	key := sessionkey.User(chatID, userID)
 	now := time.Now()
 	cutoff := now.Add(-time.Minute)
 
@@ -159,7 +161,7 @@ func (s *Scheduler) SubmitWithQueueTimeout(parent context.Context, chatID, userI
 		return err
 	}
 
-	userKey := chatID + ":" + userID
+	userKey := sessionkey.User(chatID, userID)
 
 	s.mu.Lock()
 	if s.closed {
@@ -429,7 +431,7 @@ func (s *Scheduler) removeFromUserQueueLocked(t *queuedTask) (found, wasHead boo
 
 // CancelUser stops the active task and drops all queued tasks for (chatID, userID).
 func (s *Scheduler) CancelUser(chatID, userID string) int {
-	userKey := chatID + ":" + userID
+	userKey := sessionkey.User(chatID, userID)
 	s.mu.Lock()
 	count := 0
 	if cur := s.activeUser[userKey]; cur != nil {

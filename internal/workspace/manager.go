@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -177,28 +176,21 @@ func (m *Manager) lockForChat(chatID string) *sync.Mutex {
 	return lk
 }
 
-var safeDirChars = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
-
-// SafeChatDirName maps a WeCom chatID to a deterministic, traversal-proof directory name.
+// SafeChatDirName keeps a recognizable prefix and binds it to the exact
+// original ID, including case, on both Windows and case-insensitive macOS.
 func SafeChatDirName(chatID string) string {
-	trimmed := strings.TrimSpace(chatID)
-	if safeDirChars.MatchString(trimmed) && trimmed != "." && trimmed != ".." {
-		return trimmed
-	}
-	sum := sha256.Sum256([]byte(trimmed))
+	sum := sha256.Sum256([]byte(chatID))
 	var prefix strings.Builder
-	for _, r := range trimmed {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+	prefix.WriteString("id-")
+	for _, r := range chatID {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' {
 			prefix.WriteRune(r)
-			if prefix.Len() >= 20 {
+			if prefix.Len() >= 19 {
 				break
 			}
 		}
 	}
-	if prefix.Len() == 0 {
-		return "chat_" + hex.EncodeToString(sum[:8])
-	}
-	return prefix.String() + "_" + hex.EncodeToString(sum[:6])
+	return prefix.String() + "-" + hex.EncodeToString(sum[:12])
 }
 
 func (m *Manager) GroupDir(chatID string) string {

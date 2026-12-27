@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/sessionkey"
 	_ "modernc.org/sqlite"
 )
 
@@ -549,14 +550,14 @@ func scanGroup(row scannable) (*Group, error) {
 // --- Sessions ---
 
 func SessionKey(chatID, userID, agent string) string {
-	return chatID + ":" + userID + ":" + agent
+	return sessionkey.User(chatID, userID) + agent
 }
 
 func (s *Store) GetSession(chatID, userID, agent string) (*Session, error) {
 	key := SessionKey(chatID, userID, agent)
 	row := s.db.QueryRow(`
 		SELECT session_key, chat_id, user_id, agent, thread_id, context_hash, turn_count, last_active_at
-		FROM sessions WHERE session_key = ?`, key)
+		FROM sessions WHERE session_key = ? AND chat_id=? AND user_id=? AND agent=?`, key, chatID, userID, agent)
 	var sess Session
 	err := row.Scan(
 		&sess.SessionKey, &sess.ChatID, &sess.UserID, &sess.Agent,
@@ -572,9 +573,11 @@ func (s *Store) GetSession(chatID, userID, agent string) (*Session, error) {
 }
 
 func (s *Store) SaveSession(sess *Session) error {
-	if sess.SessionKey == "" {
-		sess.SessionKey = SessionKey(sess.ChatID, sess.UserID, sess.Agent)
+	key := SessionKey(sess.ChatID, sess.UserID, sess.Agent)
+	if sess.SessionKey != "" && sess.SessionKey != key {
+		return errors.New("inconsistent session key")
 	}
+	sess.SessionKey = key
 	if sess.LastActiveAt == 0 {
 		sess.LastActiveAt = time.Now().Unix()
 	}

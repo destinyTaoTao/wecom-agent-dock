@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/sessionkey"
 )
 
 // Engine is the single intermediate abstraction layer hiding all Agent CLI
@@ -98,17 +99,17 @@ func (e *Engine) EvictSession(sessionKey string) {
 }
 
 func (e *Engine) EvictUser(chatID, userID string) {
-	e.pool.EvictPrefix(chatID + ":" + userID + ":")
+	e.pool.EvictPrefix(sessionkey.User(chatID, userID))
 }
 
 func (e *Engine) EvictChat(chatID string) {
-	e.pool.EvictPrefix(chatID + ":")
+	e.pool.EvictPrefix(sessionkey.Chat(chatID))
 }
 
 func (e *Engine) RetireSessions(chatID, userID string) {
-	prefix := chatID + ":"
+	prefix := sessionkey.Chat(chatID)
 	if userID != "" {
-		prefix += userID + ":"
+		prefix = sessionkey.User(chatID, userID)
 	}
 	e.pool.evictPrefix(prefix, false)
 }

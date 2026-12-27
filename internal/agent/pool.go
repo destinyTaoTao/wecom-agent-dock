@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/sessionkey"
 )
 
 type PoolOptions struct {
@@ -442,27 +444,7 @@ func (p *SessionPool) evictPrefix(prefix string, interrupt bool) int {
 	return len(closing)
 }
 
-// sessionKeyMatchesUser checks whether sessionKey of shape "<chatID>:<userID>:<agent>"
-// has an exact middle userID segment equal to userID, parsing the trailing ":<agent>"
-// first so userIDs matching agent names or substrings are never falsely matched.
-func sessionKeyMatchesUser(sessionKey, userID string) bool {
-	if sessionKey == "" || userID == "" {
-		return false
-	}
-	lastColon := strings.LastIndexByte(sessionKey, ':')
-	if lastColon <= 0 || lastColon == len(sessionKey)-1 {
-		return false
-	}
-	head := sessionKey[:lastColon] // "<chatID>:<userID>"
-	if strings.ContainsRune(userID, ':') {
-		return len(head) > len(userID)+1 && strings.HasSuffix(head, ":"+userID)
-	}
-	sep := strings.LastIndexByte(head, ':')
-	if sep <= 0 {
-		return false
-	}
-	return head[sep+1:] == userID
-}
+func sessionKeyMatchesUser(key, user string) bool { return sessionkey.MatchesUser(key, user) }
 
 // EvictUserAllChats closes and removes all warm sessions belonging to userID
 // across DMs and all group chats by matching the middle userID segment of

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -71,7 +72,7 @@ func (b *Bot) evictExecSessions(key takeoverKey) {
 		return
 	}
 	for _, name := range b.engine.Names() {
-		b.engine.EvictSession(key.chatID + ":" + key.userID + ":" + name + ":exec")
+		b.engine.EvictSession(store.SessionKey(key.chatID, key.userID, name+":exec"))
 	}
 }
 
