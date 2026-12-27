@@ -248,7 +248,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 			view = "业务原文"
 		}
 		return fmt.Sprintf("👤 **身份信息**\n- UserID：%s\n- ChatID：%s\n- 会话类型：%s\n- 权限：%s（%s）\n- 当前展示：%s\n- 当前机器人：%s",
-			msg.UserID, msg.ChatID, msg.ChatType, role, info.source, view, msg.BotName) + b.contactNotice(cfg)
+			msg.UserID, msg.ReplyCtx.ChatID, msg.ChatType, role, info.source, view, msg.BotName) + b.contactNotice(cfg)
 	}
 	// /doc may download media over HTTP; handle it before acquiring room.mu.
 	if cmd.name == "/doc" {

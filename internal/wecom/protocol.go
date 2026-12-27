@@ -142,6 +142,19 @@ type ReplyContext struct {
 	UserID       string
 }
 
+// WeCom addresses private messages by userid and groups by chatid. These
+// identifiers are independent. Use separate namespaces for storage, ordering
+// and quotas, while keeping the original destination in ReplyContext.
+func (r ReplyContext) conversationID() string {
+	if r.ChatType == "single" {
+		return "~dm~" + r.UserID
+	}
+	if strings.HasPrefix(r.ChatID, "~") {
+		return "~" + r.ChatID
+	}
+	return r.ChatID
+}
+
 type MediaAttachment struct {
 	Kind      string // "image" or "file"
 	FileName  string
@@ -156,7 +169,7 @@ type IncomingMessage struct {
 	BotName    string
 	BotID      string
 	MsgID      string
-	ChatID     string
+	ChatID     string // internal conversation key; use ReplyCtx for delivery
 	ChatType   string // "single" or "group"
 	UserID     string
 	Text       string

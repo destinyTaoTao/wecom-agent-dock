@@ -406,7 +406,7 @@ func (c *Client) handleMsgCallback(frame Frame) {
 		UserID:       body.From.UserID,
 	}
 
-	key := [2]string{chatID, body.From.UserID}
+	key := [2]string{rctx.conversationID(), body.From.UserID}
 	c.orderMu.Lock()
 	prev := c.tails[key]
 	next := make(chan struct{})
@@ -460,14 +460,11 @@ func (c *Client) handleEventCallback(frame Frame) {
 		if fb == nil || fb.ID == "" || c.opts.OnFeedback == nil {
 			return
 		}
-		chatID := strings.TrimSpace(body.ChatID)
-		if chatID == "" && body.ChatType == "single" {
-			chatID = body.From.UserID
-		}
+		target := ReplyContext{ChatID: strings.TrimSpace(body.ChatID), ChatType: body.ChatType, UserID: body.From.UserID}
 		ev := &FeedbackEvent{
 			BotName:    c.opts.Name,
 			MsgID:      body.MsgID,
-			ChatID:     chatID,
+			ChatID:     target.conversationID(),
 			ChatType:   body.ChatType,
 			Voter:      body.From.UserID,
 			StreamID:   fb.ID,
@@ -604,7 +601,7 @@ func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) 
 		BotName:    c.opts.Name,
 		BotID:      c.opts.BotID,
 		MsgID:      body.MsgID,
-		ChatID:     rctx.ChatID,
+		ChatID:     rctx.conversationID(),
 		ChatType:   body.ChatType,
 		UserID:     body.From.UserID,
 		Text:       text,
@@ -665,10 +662,10 @@ func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, stream
 		if !c.Connected() {
 			return errOffline
 		}
-		if !c.pacer.TryProgress(rctx.ChatID) {
+		if !c.pacer.TryProgress(rctx.conversationID()) {
 			return errThrottled
 		}
-	} else if err := c.pacer.Wait(ctx, rctx.ChatID); err != nil {
+	} else if err := c.pacer.Wait(ctx, rctx.conversationID()); err != nil {
 		return err
 	}
 	streamBody := map[string]any{
@@ -717,7 +714,7 @@ func (c *Client) SendMarkdownConfirmed(ctx context.Context, target ReplyContext,
 		if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
 			return i, len(parts), err
 		}
-		if err := c.pacer.Wait(ctx, chatID); err != nil {
+		if err := c.pacer.Wait(ctx, target.conversationID()); err != nil {
 			return i, len(parts), err
 		}
 		reqID := c.nextReqID("aibot_send_msg")
