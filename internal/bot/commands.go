@@ -513,30 +513,30 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 	}
 
 	sub, rest := splitFirstToken(arg)
-	var hash string
+	var content string
 	switch strings.ToLower(sub) {
 	case "set":
 		if rest == "" {
-			return "用法：`/context set <完整背景内容>`"
+			return "用法：/context set <完整背景内容>"
 		}
-		hash, err = b.ws.WriteContext(msg.ChatID, rest)
-	case "append":
-		if rest == "" {
-			return "用法：`/context append <要追加的背景内容>`"
-		}
-		hash, err = b.ws.AppendContext(msg.ChatID, rest)
+		content = rest
 	case "clear":
-		hash, err = b.ws.WriteContext(msg.ChatID, "")
 	default:
-		// Default `/context <补充内容>` appends cleanly per spec.
-		hash, err = b.ws.AppendContext(msg.ChatID, arg)
+		addition := arg
+		if strings.EqualFold(sub, "append") {
+			if rest == "" {
+				return "用法：/context append <要追加的背景内容>"
+			}
+			addition = rest
+		}
+		content = strings.TrimSpace(b.ws.ReadContext(msg.ChatID) + "\n\n" + addition)
 	}
+	err = b.ws.CommitContext(msg.ChatID, content, func(hash string) error {
+		g.ContextHash = hash
+		return b.store.UpsertGroup(g)
+	})
 	if err != nil {
-		return "更新 CONTEXT.md 失败：" + err.Error()
-	}
-	g.ContextHash = hash
-	if err := b.store.UpsertGroup(g); err != nil {
-		return "保存群配置失败：" + err.Error()
+		return "保存群背景失败：" + err.Error()
 	}
 	return "✅ 本群 `CONTEXT.md` 已更新，下一轮提问自动生效。"
 }

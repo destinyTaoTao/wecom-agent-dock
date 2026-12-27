@@ -55,3 +55,19 @@ func TestEnvironmentCommandUsesConfiguredAlias(t *testing.T) {
 		t.Fatal("group alias was not persisted")
 	}
 }
+
+func TestGroupFallbackIgnoresRoleAndBranchAliases(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.ReadOnlyMCP = map[string]config.ReadOnlyServer{"blue": {Scopes: []string{"sit6", "dev"}}, "green": {Scopes: []string{"sit3"}}}
+	for context, want := range map[string]string{
+		"- 环境说明：SIT3\n- 默认视角：研发（dev）": "sit3",
+		"- 绑定项目：dev\n- 默认视角：研发（dev）":  "",
+		"环境：SIT6\n背景：上次在 SIT3 联调":     "sit6",
+		"联调 SIT6 和 SIT3":              "",
+		"预期本轮使用 SIT3":                 "sit3",
+	} {
+		if got := groupEnvironmentHint(cfg, context, "dev"); got != want {
+			t.Errorf("context %q: got %q want %q", context, got, want)
+		}
+	}
+}

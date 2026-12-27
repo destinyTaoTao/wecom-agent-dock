@@ -355,6 +355,39 @@ func (m *Manager) WriteContext(chatID, content string) (string, error) {
 	return m.ContextHash(chatID), nil
 }
 
+// CommitContext compensates a failed database commit while the caller
+// holds its per-chat write lock. Never overwrite an intervening manual edit.
+func (m *Manager) CommitContext(chatID, content string, commit func(hash string) error) error {
+	file := m.ContextFile(chatID)
+	before, err := os.ReadFile(file)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return err
+	}
+	hash, err := m.WriteContext(chatID, content)
+	if err != nil {
+		return err
+	}
+	if err = commit(hash); err == nil {
+		return nil
+	}
+	current, readErr := os.ReadFile(file)
+	expected := strings.TrimSpace(content)
+	if expected != "" {
+		expected += "\n"
+	}
+	if readErr != nil || string(current) != expected {
+		return errors.Join(err, errors.New("群背景文件已变化，无法自动恢复，请核对 CONTEXT.md"))
+	}
+	var rollback error
+	if missing {
+		rollback = os.Remove(file)
+	} else {
+		rollback = atomicWriteFile(file, before)
+	}
+	return errors.Join(err, rollback)
+}
+
 func (m *Manager) AppendContext(chatID, addition string) (string, error) {
 	cur := m.ReadContext(chatID)
 	addition = strings.TrimSpace(addition)

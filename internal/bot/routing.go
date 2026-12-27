@@ -127,6 +127,40 @@ func numberedEnvironment(raw string) string {
 	return ""
 }
 
+// A role such as dev, a repository name or the escalation template may
+// coincidentally be an environment alias. Prefer explicit environment notes,
+// then the free-form background. Never infer two data sources from metadata.
+func groupEnvironmentHint(cfg *config.Config, contextMD, branch string) string {
+	var notes, background []string
+	for _, line := range strings.Split(contextMD, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		if line == "# 排查规则" {
+			break
+		}
+		if strings.HasPrefix(line, "环境说明：") {
+			notes = append(notes, strings.TrimPrefix(line, "环境说明："))
+			continue
+		}
+		if key, value, ok := splitInitKVLine(line); ok {
+			if key == "env" {
+				notes = append(notes, value)
+			}
+			if key != "background" {
+				continue
+			}
+		}
+		if strings.HasPrefix(line, "默认视角：") || strings.HasPrefix(line, "绑定项目：") || strings.HasPrefix(line, "当前迭代：") || strings.HasPrefix(line, "群内资料：") {
+			continue
+		}
+		background = append(background, line)
+	}
+	if len(notes) > 0 {
+		return detectSingleEnvironment(cfg, strings.Join(notes, "\n"))
+	}
+	background = append(background, extractExplicitEnvTargets(branch)...)
+	return detectSingleEnvironment(cfg, strings.Join(background, "\n"))
+}
+
 func detectSingleEnvironment(cfg *config.Config, text string) string {
 	labels := map[string]bool{}
 	for _, s := range selectScopedMCP(cfg, text) {

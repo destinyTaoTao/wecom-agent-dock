@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
@@ -39,13 +41,15 @@ func (r *roomState) registerSync(userID string, cancel context.CancelFunc) uint6
 	return r.syncSeq
 }
 
-func (r *roomState) unregisterSync(seq uint64) {
+func (r *roomState) unregisterSync(seq uint64) bool {
 	r.syncMu.Lock()
-	if r.syncSeq == seq {
-		r.syncUserID = ""
-		r.syncCancel = nil
+	defer r.syncMu.Unlock()
+	if r.syncSeq != seq || r.syncCancel == nil {
+		return false
 	}
-	r.syncMu.Unlock()
+	r.syncUserID = ""
+	r.syncCancel = nil
+	return true
 }
 
 // cancelSync cancels an active manual room Git sync when targetUser is empty
@@ -94,21 +98,54 @@ func (b *Bot) saveAccess(g *store.Group) error {
 	return nil
 }
 
-func (b *Bot) bindProject(ctx context.Context, chat, userID, repo, branch string) (string, workspace.SyncResult, error) {
-	room := b.room(chat)
+// One cancellation covers an entire manual operation, including the gaps
+// between projects. The WebSocket sender may issue /stop as soon as it is
+// registered. A later /off, policy reload or group change wins over slow Git.
+type projectSync struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	room   *roomState
+	before *store.Group
+	cfg    *config.Config
+	seq    uint64
+}
+
+func (b *Bot) beginProjectSync(ctx context.Context, msg *wecom.IncomingMessage, cfg *config.Config) (*projectSync, error) {
+	room := b.room(msg.ChatID)
 	if !room.code.TryLock() {
-		return "", workspace.SyncResult{}, errors.New("仍有排查任务使用代码，请先停止或稍后重试")
+		return nil, errors.New("仍有任务正在读取工作树或同步代码，请稍后重试。")
 	}
-	defer room.code.Unlock()
-	wtCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	seq := room.registerSync(userID, cancel)
-	defer room.unregisterSync(seq)
-	dir, res, err := b.ws.EnsureWorktree(wtCtx, chat, repo, branch)
-	if err != nil && ctx.Err() == nil && errors.Is(wtCtx.Err(), context.Canceled) {
-		return "", workspace.SyncResult{}, context.Canceled
+	room.mu.Lock()
+	before, err := b.store.GetGroup(msg.ChatID)
+	if err != nil || cfg != b.config() || !b.IsAdmin(msg.UserID) {
+		room.mu.Unlock()
+		room.code.Unlock()
+		return nil, errors.New("无法核实群配置或管理权限，请重试。")
 	}
-	return dir, res, err
+	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	op := &projectSync{ctx: syncCtx, cancel: cancel, room: room, cfg: cfg, before: before}
+	op.seq = room.registerSync(msg.UserID, cancel)
+	room.mu.Unlock()
+	msg.Admitted()
+	return op, nil
+}
+
+func (s *projectSync) close() {
+	s.room.unregisterSync(s.seq)
+	s.cancel()
+	s.room.code.Unlock()
+}
+
+// Called with room.mu held immediately before committing a change.
+func (s *projectSync) verify(b *Bot, msg *wecom.IncomingMessage) error {
+	if !s.room.unregisterSync(s.seq) || s.ctx.Err() != nil {
+		return errors.New("同步已取消或超时，未应用绑定。")
+	}
+	current, err := b.store.GetGroup(msg.ChatID)
+	if err != nil || s.cfg != b.config() || !b.IsAdmin(msg.UserID) || !reflect.DeepEqual(current, s.before) {
+		return errors.New("同步期间群配置或权限已变化，未覆盖最新配置，请重新确认。")
+	}
+	return nil
 }
 
 func projects(g *store.Group) []store.Project {
@@ -145,13 +182,19 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		return "用法：/项目 添加 <仓库别名> <分支> | 列表 | 同步"
 	}
 	alias, branch := parts[1], parts[2]
-	repo, ok := b.config().ResolveRepoAlias(alias)
+	cfg := b.config()
+	repo, ok := cfg.ResolveRepoAlias(alias)
 	if !ok {
 		return "未知仓库，未修改绑定"
 	}
-	dir, info, err := b.bindProject(ctx, msg.ChatID, msg.UserID, repo, branch)
+	op, err := b.beginProjectSync(ctx, msg, cfg)
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(err, context.Canceled) {
+		return err.Error()
+	}
+	defer op.close()
+	dir, info, err := b.ws.EnsureWorktree(op.ctx, msg.ChatID, repo, branch)
+	if err != nil {
+		if errors.Is(op.ctx.Err(), context.Canceled) {
 			return "⏹️ 绑定同步已取消。"
 		}
 		return "绑定失败：" + err.Error()
@@ -159,6 +202,9 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	room := b.room(msg.ChatID)
 	room.mu.Lock()
 	defer room.mu.Unlock()
+	if err := op.verify(b, msg); err != nil {
+		return err.Error()
+	}
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 	if err != nil {
 		return "读取项目失败"
@@ -187,47 +233,27 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 }
 
 func (b *Bot) syncProjects(ctx context.Context, msg *wecom.IncomingMessage) string {
-	room := b.room(msg.ChatID)
-	room.mu.Lock()
-	g, err := b.store.GetGroup(msg.ChatID)
-	room.mu.Unlock()
-	if err != nil || g == nil || len(projects(g)) == 0 {
-		return "当前群未绑定分支。"
-	}
-	if !room.code.TryLock() {
-		return "有任务正在读取工作树，请稍后同步。"
-	}
-	defer room.code.Unlock()
-
-	room.mu.Lock()
-	latest, err := b.store.GetGroup(msg.ChatID)
-	room.mu.Unlock()
-	if err != nil || latest == nil || len(projects(latest)) == 0 {
-		return "当前群未绑定分支。"
-	}
-	capturedEpoch := latest.Epoch
-	projs := projects(latest)
-
-	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	seq := room.registerSync(msg.UserID, cancel)
-	defer room.unregisterSync(seq)
-
-	refs, err := b.syncProjectList(syncCtx, msg.ChatID, projs, true)
+	op, err := b.beginProjectSync(ctx, msg, b.config())
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(syncCtx.Err(), context.Canceled) {
+		return err.Error()
+	}
+	defer op.close()
+	if op.before == nil || len(projects(op.before)) == 0 {
+		return "当前群未绑定分支。"
+	}
+	refs, err := b.syncProjectList(op.ctx, msg.ChatID, projects(op.before), true)
+	if err != nil {
+		if errors.Is(op.ctx.Err(), context.Canceled) {
 			return "⏹️ 同步已取消。"
 		}
 		return "同步失败：" + err.Error()
 	}
-
-	room.mu.Lock()
-	cur, gerr := b.store.GetGroup(msg.ChatID)
-	if gerr == nil && cur != nil && cur.Epoch == capturedEpoch {
-		err = b.store.UpdateGroupLastSync(msg.ChatID, time.Now().Unix())
+	op.room.mu.Lock()
+	defer op.room.mu.Unlock()
+	if err = op.verify(b, msg); err != nil {
+		return err.Error()
 	}
-	room.mu.Unlock()
-	if err != nil {
+	if err = b.store.UpdateGroupLastSync(msg.ChatID, time.Now().Unix()); err != nil {
 		return "同步失败：" + err.Error()
 	}
 	return "同步完成：" + refs

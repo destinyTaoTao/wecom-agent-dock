@@ -515,7 +515,7 @@ func (b *Bot) executeTurn(
 	var skillDirs []string
 	if scopedTurn {
 		dropEnvVars = mergeDropEnvVars(historicalDropEnvVars, cfg.TrustedDropEnvVars)
-		groupFallback := contextMD + "\n" + g.Branch
+		groupFallback := groupEnvironmentHint(cfg, contextMD, g.Branch)
 		var names []string
 		visible := agent.VisibleReferenceDirs(cfg, trustedGroup, grantedSkills)
 		if _, ok := visible[previous.Skill]; !ok {

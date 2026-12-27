@@ -26,6 +26,9 @@ type structuredInitSpec struct {
 	roleRaw    string
 	agentRaw   string
 	background string
+	invalid    string
+	legacy     bool
+	bare       bool
 }
 
 func formatInitTemplateCard() string {
@@ -119,16 +122,19 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 
 	spec := &structuredInitSpec{}
 	var projectItems []string
+	var hasProjects, hasEnv bool
 	var bgLines []string
 	curKey := ""
 
 	appendField := func(k, v string) {
 		switch k {
 		case "projects":
+			hasProjects = true
 			if v != "" {
 				projectItems = append(projectItems, v)
 			}
 		case "env":
+			hasEnv = true
 			if v != "" {
 				if spec.envRaw != "" {
 					spec.envRaw += " " + v
@@ -195,6 +201,9 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 			if left, right, hasAt := strings.Cut(item, "@"); hasAt {
 				alias = strings.TrimSpace(left)
 				branch = strings.TrimSpace(right)
+				if alias == "" || branch == "" {
+					spec.invalid = "仓库和分支都需要填写。只绑定仓库时请去掉 @。"
+				}
 			} else if toks := strings.Fields(item); len(toks) == 2 {
 				alias = toks[0]
 				branch = toks[1]
@@ -208,6 +217,12 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 				})
 			}
 		}
+	}
+	if hasEnv && spec.envRaw == "" {
+		spec.invalid = "环境不能为空。请填写环境名或 clear。"
+	}
+	if hasProjects && len(spec.projects) == 0 {
+		spec.invalid = "请填写项目名，或删去项目这一行。"
 	}
 	return spec, true
 }
@@ -227,7 +242,10 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessage, spec *structuredInitSpec) string {
 	cfg := b.config()
 
-	// 1. Validate optional role / agent / projects before mutating workspace or DB.
+	if spec.invalid != "" {
+		return "❌ " + spec.invalid + "未修改群配置。"
+	}
+	// Validate the complete request before changing files or database state.
 	var targetRole string
 	if spec.roleRaw != "" {
 		targetRole = config.NormalizeRole(spec.roleRaw)
@@ -273,16 +291,16 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	}
 
 	var detectedEnv string
-	clearEnv := false
 	if spec.envRaw != "" {
 		el := strings.ToLower(strings.TrimSpace(spec.envRaw))
 		if el == "clear" || el == "none" || el == "无" || el == "清除" {
-			clearEnv = true
 			spec.envRaw = ""
 		} else if key := environmentKey(cfg, spec.envRaw); key != "" {
 			detectedEnv = key
 		} else if single := detectSingleEnvironment(cfg, spec.envRaw); single != "" {
 			detectedEnv = single
+		} else if !spec.legacy || len(extractExplicitEnvTargets(spec.envRaw)) > 1 || len(selectScopedMCP(cfg, spec.envRaw)) > 0 {
+			return "❌ 无法确定唯一环境。请填写一个已配置的环境名或 SIT 编号，清空用 clear。未修改群配置。"
 		}
 	}
 
@@ -299,13 +317,21 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		subj   string
 	}
 	bound := make([]boundProject, 0, len(resolvedProjects))
-	anyWorktree := false
+	var op *projectSync
 	for _, p := range resolvedProjects {
 		bp := boundProject{entry: p}
 		if p.branch != "" {
-			wtDir, sres, wtErr := b.bindProject(ctx, msg.ChatID, msg.UserID, p.repo, p.branch)
+			if op == nil {
+				var err error
+				op, err = b.beginProjectSync(ctx, msg, cfg)
+				if err != nil {
+					return err.Error()
+				}
+				defer op.close()
+			}
+			wtDir, sres, wtErr := b.ws.EnsureWorktree(op.ctx, msg.ChatID, p.repo, p.branch)
 			if wtErr != nil {
-				if ctx.Err() == nil && errors.Is(wtErr, context.Canceled) {
+				if errors.Is(op.ctx.Err(), context.Canceled) {
 					return "⏹️ 初始化分支同步已取消。"
 				}
 				return fmt.Sprintf("❌ 初始化项目 `%s` @ `%s` worktree 失败：%v", p.alias, p.branch, wtErr)
@@ -314,18 +340,32 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 			bp.syncOK = true
 			bp.commit = sres.Commit
 			bp.subj = sres.Subject
-			anyWorktree = true
 		}
 		bound = append(bound, bp)
 	}
 
-	// 3. Commit group record and render structured CONTEXT.md atomically.
+	// Recheck the in-flight operation under the same lock as the commit.
 	room := b.room(msg.ChatID)
 	room.mu.Lock()
+	if op != nil {
+		if err := op.verify(b, msg); err != nil {
+			room.mu.Unlock()
+			return err.Error()
+		}
+	}
+	if ctx.Err() != nil || cfg != b.config() || !b.IsAdmin(msg.UserID) {
+		room.mu.Unlock()
+		return "初始化已取消或权限已变化，未修改群配置。"
+	}
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 	if err != nil {
 		room.mu.Unlock()
 		return "初始化失败：" + err.Error()
+	}
+	if spec.bare && (g.RepoOriginPath != "" || b.ws.ReadContext(msg.ChatID) != "") {
+		reply := b.handleToggleCommand(msg, true)
+		room.mu.Unlock()
+		return reply + " 原有项目和背景已保留。"
 	}
 	g.Enabled = true
 	g.RepoAlias = ""
@@ -354,7 +394,8 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 			}
 		}
 	}
-	if anyWorktree {
+	g.LastSyncAt = 0
+	if op != nil {
 		g.LastSyncAt = time.Now().Unix()
 	}
 	if setAgent {
@@ -364,11 +405,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	if targetRole != "" {
 		g.Role = targetRole
 	}
-	if clearEnv {
-		g.DefaultEnv = ""
-	} else if detectedEnv != "" {
-		g.DefaultEnv = detectedEnv
-	}
+	// Replacing the project context also retires the previous default
+	// environment. Never silently attach a new project to a stale data source.
+	g.DefaultEnv = detectedEnv
 
 	projSummaries := make([]workspace.ProjectSummary, 0, len(bound))
 	for _, bp := range bound {
@@ -384,13 +423,10 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		Background: spec.background,
 		Role:       g.Role,
 	})
-	hash, err := b.ws.WriteContext(msg.ChatID, ctxMD)
-	if err != nil {
-		room.mu.Unlock()
-		return "写入 CONTEXT.md 失败：" + err.Error()
-	}
-	g.ContextHash = hash
-	if err := b.replaceWorkspace(g); err != nil {
+	if err := b.ws.CommitContext(msg.ChatID, ctxMD, func(hash string) error {
+		g.ContextHash = hash
+		return b.replaceWorkspace(g)
+	}); err != nil {
 		room.mu.Unlock()
 		return "保存群配置失败：" + err.Error()
 	}
@@ -436,101 +472,36 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	return summary.String()
 }
 
+// Normalize the short form into the same validated plan and commit path.
+// Free-form background remains available through /init 背景：... .
 func (b *Bot) handleLegacyInit(ctx context.Context, msg *wecom.IncomingMessage, arg string) string {
-	// Parse first line tokens to detect `<repo> [branch] [envNote]`.
-	// Bare `/init` initializes with auto-discovery under project_root and opens the group immediately.
-	firstLine, restLines, _ := strings.Cut(arg, "\n")
-	fields := strings.Fields(firstLine)
-
-	var repoAlias, repoPath, branch, worktreePath, envNote string
-	var syncNote string
-
-	if len(fields) >= 1 {
-		if resolved, ok := b.config().ResolveRepoAlias(fields[0]); ok {
-			repoAlias = fields[0]
-			repoPath = resolved
-			if len(fields) >= 2 && fields[1] != "--" && !environmentNote(fields[1]) {
-				branch = fields[1]
-				noteFirst := strings.Join(fields[2:], " ")
-				envNote = strings.TrimSpace(noteFirst + "\n" + restLines)
-			} else {
-				noteFirst := strings.TrimPrefix(strings.Join(fields[1:], " "), "--")
-				envNote = strings.TrimSpace(noteFirst + "\n" + restLines)
+	first, more, _ := strings.Cut(arg, "\n")
+	fields := strings.Fields(first)
+	spec := &structuredInitSpec{legacy: true}
+	cfg := b.config()
+	if len(fields) == 0 {
+		spec.bare = true
+	} else if _, ok := cfg.ResolveRepoAlias(fields[0]); ok {
+		p := initProjectEntry{alias: fields[0]}
+		start := 1
+		if len(fields) > 1 {
+			if fields[1] == "--" {
+				start = 2
+			} else if !environmentNote(fields[1]) && environmentKey(cfg, fields[1]) == "" {
+				p.branch = fields[1]
+				start = 2
 			}
-		} else {
-			envNote = arg
 		}
-	}
-
-	if _, err := b.ws.EnsureGroupLayout(msg.ChatID); err != nil {
-		return "创建群目录失败：" + err.Error()
-	}
-
-	if repoPath != "" && branch != "" {
-		wtPath, sres, wtErr := b.bindProject(ctx, msg.ChatID, msg.UserID, repoPath, branch)
-		if wtErr != nil {
-			if ctx.Err() == nil && errors.Is(wtErr, context.Canceled) {
-				return "⏹️ 初始化分支同步已取消。"
-			}
-			return fmt.Sprintf("❌ 初始化分支 worktree 失败：%v", wtErr)
-		}
-		worktreePath = wtPath
-		syncNote = fmt.Sprintf("（已同步 `%s` %s）", sres.Commit, sres.Subject)
-	}
-
-	room := b.room(msg.ChatID)
-	room.mu.Lock()
-	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
-	if err != nil {
-		room.mu.Unlock()
-		return "初始化失败：" + err.Error()
-	}
-	g.Enabled = true
-	g.RepoAlias = repoAlias
-	g.RepoOriginPath = repoPath
-	g.Branch = branch
-	g.WorktreePath = worktreePath
-	g.RelatedDirs = nil
-	g.Projects = nil
-	if worktreePath != "" {
-		g.LastSyncAt = time.Now().Unix()
-	}
-	if detectedEnv := detectSingleEnvironment(b.config(), envNote); detectedEnv != "" {
-		g.DefaultEnv = detectedEnv
-	}
-
-	ctxMD := b.ws.DefaultContextTemplate(repoAlias, branch, envNote)
-	hash, err := b.ws.WriteContext(msg.ChatID, ctxMD)
-	if err != nil {
-		room.mu.Unlock()
-		return "写入 CONTEXT.md 失败：" + err.Error()
-	}
-	g.ContextHash = hash
-	if err := b.replaceWorkspace(g); err != nil {
-		room.mu.Unlock()
-		return "保存群配置失败：" + err.Error()
-	}
-	effAgent := b.effectiveAgent(g, msg.BotName)
-	role := g.Role
-	defaultEnv := g.DefaultEnv
-	room.mu.Unlock()
-
-	var summary strings.Builder
-	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
-	summary.WriteString(fmt.Sprintf("- 引擎：`%s` | 视角：`%s`\n", effAgent, role))
-	if worktreePath != "" {
-		summary.WriteString(fmt.Sprintf("- 绑定分支：`%s` @ `%s` %s\n", repoAlias, branch, syncNote))
-	} else if repoAlias != "" {
-		summary.WriteString(fmt.Sprintf("- 绑定仓库：`%s`\n", repoAlias))
+		spec.projects = []initProjectEntry{p}
+		spec.envRaw = strings.TrimSpace(strings.Join(fields[start:], " ") + "\n" + more)
 	} else {
-		summary.WriteString("- 代码范围：默认项目库（按需自动定位）\n")
+		isEnv := environmentNote(fields[0]) || environmentKey(cfg, fields[0]) != ""
+		likelyAlias := strings.Trim(fields[0], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == "" || strings.ContainsAny(fields[0], "/\\@")
+		likelyBranch := len(fields) > 1 && (fields[1] == "--" || fields[1] == "main" || fields[1] == "master" || strings.Contains(fields[1], "/"))
+		if !isEnv && (likelyAlias || likelyBranch) {
+			return "❌ 未找到仓库别名，未修改群配置。请核对项目名。只设置背景可发 /init 背景：项目说明。"
+		}
+		spec.envRaw = arg
 	}
-	if envNote != "" {
-		summary.WriteString(fmt.Sprintf("- 群背景：%s\n", strings.ReplaceAll(envNote, "\n", " / ")))
-	}
-	if defaultEnv != "" {
-		summary.WriteString(fmt.Sprintf("- 默认环境：`%s`\n", strings.ToUpper(defaultEnv)))
-	}
-	summary.WriteString("\n**群成员用法**：直接 `@我 + 问题`（支持图文、语音与引用）；换话题发 `@我 新问题 <问题>`，取消发 `@我 取消`。")
-	return summary.String()
+	return b.handleStructuredInit(ctx, msg, spec)
 }
