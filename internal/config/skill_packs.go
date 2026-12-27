@@ -100,6 +100,7 @@ func (c *Config) ImportSkillPack(path string) error {
 type QueryParam struct {
 	Type       string            `yaml:"type"`
 	Values     []string          `yaml:"values"`
+	IDs        map[string]string `yaml:"ids"`
 	Flag       string            `yaml:"flag"`
 	FromResult string            `yaml:"from_result"`
 	Where      map[string]string `yaml:"where"`
@@ -109,7 +110,8 @@ var (
 	codeHash      = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	adapterScript = regexp.MustCompile(`^adapters/[A-Za-z0-9_-]+/scripts/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py$`)
 	journalPath   = regexp.MustCompile(`^(state|references)/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.md$`)
-	packField     = regexp.MustCompile(`\{([a-z][a-z0-9_]{0,31})\}`)
+	packField     = regexp.MustCompile(`\{([a-z][a-z0-9_]{0,31})(\.id)?\}`)
+	environmentID = regexp.MustCompile(`^[0-9]{1,16}$`)
 	packFlag      = regexp.MustCompile(`^--?[A-Za-z][A-Za-z0-9-]{0,40}$`)
 	packName      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,126}$`)
 	traceID       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:^-]{0,159}$`)
@@ -152,12 +154,18 @@ func (q TrustedQuery) validatePackAction() error {
 	for _, arg := range q.Args {
 		// An argument with embedded values (such as a fixed logs subcommand)
 		// accepts only alphanumeric names with hyphens or underscores.
+		// Backend environment IDs must occupy one complete argument.
 		if arg == "" || len(arg) > 256 || strings.ContainsAny(arg, "\x00\r\n") || strings.ContainsAny(packField.ReplaceAllString(arg, ""), "{}") {
 			return errParam
 		}
 		if !queryField.MatchString(arg) {
 			for _, m := range packField.FindAllStringSubmatch(arg, -1) {
-				if q.Params[m[1]].Type != "name" {
+				p := q.Params[m[1]]
+				if m[2] == ".id" {
+					if arg != m[0] || p.Type != "environment" || len(p.IDs) == 0 {
+						return errParam
+					}
+				} else if p.Type != "name" {
 					return errParam
 				}
 			}
@@ -186,6 +194,18 @@ func (q TrustedQuery) validatePackAction() error {
 		}
 		if p.Type == "environment" && (len(p.Values) == 0 || p.Flag != "") {
 			return errors.New("environment requires explicit values and a required argument")
+		}
+		if p.IDs != nil {
+			// A backend ID is derived locally, never accepted as a second,
+			// independently selectable environment from the model.
+			if p.Type != "environment" || !used["{"+k+".id}"] || len(p.IDs) != len(p.Values) {
+				return errParam
+			}
+			for _, site := range p.Values {
+				if !environmentID.MatchString(p.IDs[site]) {
+					return errParam
+				}
+			}
 		}
 		if p.Flag != "" {
 			if !packFlag.MatchString(p.Flag) || p.Flag == "--out" || used[p.Flag] || slices.Contains(required, k) {
@@ -219,7 +239,13 @@ func (q TrustedQuery) packArguments(values map[string]string) ([]string, error) 
 	}
 	args := slices.Clone(q.Args)
 	for i, arg := range args {
-		args[i] = packField.ReplaceAllStringFunc(arg, func(m string) string { return values[m[1:len(m)-1]] })
+		args[i] = packField.ReplaceAllStringFunc(arg, func(m string) string {
+			key, byID := strings.CutSuffix(m[1:len(m)-1], ".id")
+			if byID {
+				return q.Params[key].IDs[values[key]]
+			}
+			return values[key]
+		})
 	}
 	for _, key := range q.OptionalFields() {
 		if v, ok := values[key]; ok {

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 const samplePack = `version: 1
@@ -182,5 +184,49 @@ func TestMCPSourceDoesNotGrantQueries(t *testing.T) {
 	c.TrustedQueries["second"] = q
 	if c.validateTrustedQueries() == nil {
 		t.Fatal("duplicate binding accepted")
+	}
+}
+
+func TestPackBindsSiteIDsToTheEnvironment(t *testing.T) {
+	q := TrustedQuery{Skill: "demo", Description: "List versions", Script: "scripts/read.py", CodeSHA256: strings.Repeat("a", 64), Args: []string{"--env", "{env}", "--env-id", "{env.id}"}, Params: map[string]QueryParam{}}
+	raw := "type: environment\nvalues: [blue, green]\nids: {blue: '9', green: '14'}\n"
+	var p QueryParam
+	if e := yaml.Unmarshal([]byte(raw), &p); e != nil {
+		t.Fatal(e)
+	}
+	q.Params["env"] = p
+	for site, id := range map[string]string{"blue": "9", "green": "14"} {
+		args, e := q.Arguments(map[string]string{"env": site})
+		if e != nil || !slices.Equal(q.Fields(), []string{"env"}) || !slices.Equal(args, []string{"--env", site, "--env-id", id}) {
+			t.Fatal(args, e)
+		}
+	}
+	for _, input := range []map[string]string{{"env": "blue", "env.id": "14"}, {"env": "green", "env_id": "9"}, {"env": "red"}, {}} {
+		if _, e := q.Arguments(input); e == nil {
+			t.Errorf("accepted %v", input)
+		}
+	}
+	for _, bad := range []string{"{blue: '9'}", "{blue: '9', green: '--help'}", "{blue: '9', green: ''}", "{blue: '9', red: '14'}", "{blue: '9', green: '14', red: '29'}", "{}"} {
+		var param QueryParam
+		if e := yaml.Unmarshal([]byte("type: environment\nvalues: [blue, green]\nids: "+bad+"\n"), &param); e != nil {
+			t.Fatal(e)
+		}
+		q.Params["env"] = param
+		if q.Validate() == nil {
+			t.Errorf("accepted invalid mapping %s", bad)
+		}
+	}
+	q.Params["env"] = p
+	for _, bad := range []string{"embed {env.id}", "{env.id.id}", "{value.id}", "{env}"} {
+		q.Args[3] = bad
+		if q.Validate() == nil {
+			t.Errorf("accepted invalid template %s", bad)
+		}
+	}
+	q.Args[3] = "{env.id}"
+	p.Type = "name"
+	q.Params["env"] = p
+	if q.Validate() == nil {
+		t.Fatal("non-environment parameter used a mapping")
 	}
 }
