@@ -51,6 +51,7 @@ type ReadOnlyServer struct {
 type Config struct {
 	RepoPatterns                []string                  `yaml:"repo_patterns"`
 	Access                      AccessConfig              `yaml:"access"`
+	TrustedLarkTables           string                    `yaml:"trusted_lark_tables"`
 	TrustedLarkDocsAs           string                    `yaml:"trusted_lark_docs_as"`
 	TrustedSkillPacks           []string                  `yaml:"trusted_skill_packs"`
 	TrustedQueries              map[string]TrustedQuery   `yaml:"trusted_queries"`

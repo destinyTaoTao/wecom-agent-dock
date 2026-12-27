@@ -54,7 +54,7 @@ func cmdSkills(args []string, w io.Writer) int {
 			return 1
 		}
 	}
-	fmt.Fprintf(w, "离线检查  group_mode=%s  查询=%d  MCP=%d  飞书文档=%t\n", cfg.GroupMode, len(cfg.TrustedQueries), len(cfg.ReadOnlyMCP), cfg.TrustedLarkDocsAs != "")
+	fmt.Fprintf(w, "离线检查  group_mode=%s  查询=%d  MCP=%d  飞书文档=%t  表格=%q\n", cfg.GroupMode, len(cfg.TrustedQueries), len(cfg.ReadOnlyMCP), cfg.TrustedLarkDocsAs != "", cfg.TrustedLarkTables)
 	issues := 0
 	for _, name := range slices.Sorted(maps.Keys(cfg.ReadOnlyMCP)) {
 		server := cfg.ReadOnlyMCP[name]

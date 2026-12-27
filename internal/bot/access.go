@@ -383,7 +383,7 @@ func dataPolicy(cfg *config.Config, engine string) []any {
 		agent.ExecutionPolicy(cfg.Agents, engine),
 		cfg.ProjectRoot, cfg.Repos, cfg.RepoPatterns,
 		cfg.GroupMode, cfg.WorkOnlyEnabled(),
-		cfg.ReadOnlyMCP, cfg.TrustedQueries, cfg.TrustedLarkDocsAs,
+		cfg.ReadOnlyMCP, cfg.TrustedQueries, cfg.TrustedLarkDocsAs, cfg.TrustedLarkTables,
 		cfg.ReadOnlySkills, cfg.ReadOnlySkillTriggers,
 		sortedStringsCopy(cfg.TrustedSkillExcludePrefixes),
 		sortedStringsCopy(cfg.PrivilegedSkills),

@@ -16,7 +16,7 @@ func larkDryRun(t *testing.T, args []string) string {
 		t.Skip("opt in to the installed lark-cli --dry-run checks")
 	}
 	home := t.TempDir()
-	env := map[string]string{"LARK_DISABLE_UPDATE_CHECK": "1", "NO_COLOR": "1"}
+	env := map[string]string{"LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1", "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1", "NO_COLOR": "1"}
 	for _, key := range []string{"USERPROFILE", "HOME", "TMP", "TEMP", "APPDATA", "LOCALAPPDATA", "LARK_CLI_CONFIG_DIR", "XDG_CONFIG_HOME"} {
 		env[key] = home
 	}
@@ -66,5 +66,33 @@ func TestLarkCLIDocumentDryRun(t *testing.T) {
 				t.Fatalf("missing dry-run selector %s", part)
 			}
 		}
+	}
+}
+
+func TestLarkCLITableDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		ref   tableRef
+		input map[string]string
+		want  []string
+	}{
+		{tableRef{kind: "sheets", token: "ExampleSheet1234"}, nil, []string{"get_workbook_structure", "invoke_read"}},
+		{tableRef{kind: "sheets", token: "ExampleSheet1234", id: "A1b2Cc"}, map[string]string{"range": "A1:F20"}, []string{"get_range_as_csv", "A1b2Cc", "A1:F20", "invoke_read"}},
+		{tableRef{kind: "base", token: "ExampleTable123"}, nil, []string{"/tables", `"limit":20`}},
+		{tableRef{kind: "base", token: "ExampleTable123", id: "tblExample01", view: "vewExample01"}, map[string]string{"offset": "20"}, []string{"/tables/tblExample01/records", "view_id=vewExample01", "offset=20", "limit=20"}},
+	} {
+		args, e := tc.ref.arguments("bot", tc.input)
+		if e != nil {
+			t.Fatal(e)
+		}
+		plan := larkDryRun(t, args)
+		for _, part := range tc.want {
+			if !strings.Contains(plan, part) {
+				t.Fatalf("missing table selector %s", part)
+			}
+		}
+	}
+	wiki := larkDryRun(t, []string{"wiki", "spaces", "get_node", "--as", "bot", "--params", `{"token":"ExampleWiki123"}`, "--format", "json"})
+	if !strings.Contains(wiki, "/spaces/get_node") || !strings.Contains(wiki, `"method":"GET"`) {
+		t.Fatal("unexpected wiki lookup")
 	}
 }

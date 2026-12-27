@@ -66,6 +66,7 @@ type TurnRequest struct {
 	AdminElevated        bool     // true only when admin explicitly runs /exec or active /takeover in a group (Engine clears for non-admins)
 	TrustedQueries       map[string]config.TrustedQuery
 	TrustedLarkDocsAs    string
+	TrustedLarkTables    string
 	StateDirs            []string // dedicated user-home subdirectories for trusted skill state
 	SkillExcludePrefixes []string // optional prefixes excluded from live skill mirroring in trusted group mode
 	PrivilegedSkills     []string // admin-only skill patterns (hidden in scoped mode, never delegable)

@@ -105,6 +105,15 @@ func (c *Config) validateTrustedQueries() error {
 	default:
 		return errors.New("config: trusted_lark_docs_as must be empty, user or bot")
 	}
+	switch c.TrustedLarkTables {
+	case "":
+	case "links", "embedded":
+		if c.TrustedLarkDocsAs == "" || c.TrustedLarkTables == "embedded" && c.TrustedLarkDocsAs != "bot" {
+			return errors.New("config: trusted_lark_tables requires trusted_lark_docs_as, embedded requires bot identity")
+		}
+	default:
+		return errors.New("config: trusted_lark_tables must be empty, links or embedded")
+	}
 	for name, q := range c.TrustedQueries {
 		if !queryName.MatchString(name) || UnsafeMCPTool("query_"+name) || strings.HasSuffix(name, "execute_sql") || strings.HasSuffix(name, "get_query_plan") {
 			return errors.New("config: invalid trusted_queries name")

@@ -27,6 +27,8 @@ const (
 // A warm process may span many messages, but its file capability lasts
 // exactly one SendTurn. Expose a read-only snapshot to concurrent MCP calls.
 type turnFiles struct {
+	tables         *tableScope
+	larkIdentity   string
 	receipts       queryReceipts
 	trusted, admin bool
 	scopes         map[string]bool
@@ -43,6 +45,8 @@ func (a *turnResources) set(req TurnRequest) {
 	}
 	if current.trusted && req.TrustedLarkDocsAs != "" {
 		current.docs = turnDocuments(req.PromptInput)
+		current.larkIdentity = req.TrustedLarkDocsAs
+		current.tables = newTableScope(req.PromptInput, req.TrustedLarkTables, req.TrustedLarkDocsAs)
 	}
 	a.active.Store(current)
 }

@@ -369,7 +369,7 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	}
 	h.Write([]byte(sysPrompt))
 	h.Write([]byte{0})
-	policy, _ := json.Marshal([]any{req.ReadOnlyMCP, req.TrustedLarkDocsAs, req.TrustedQueries})
+	policy, _ := json.Marshal([]any{req.ReadOnlyMCP, req.TrustedLarkDocsAs, req.TrustedLarkTables, req.TrustedQueries})
 	h.Write(policy)
 	h.Write([]byte{0})
 	// Include only dropped variable names (never values) so credential-isolation

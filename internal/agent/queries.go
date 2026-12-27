@@ -33,23 +33,7 @@ func (r TurnRequest) addTrustedQueries(tools localTools, source string, active *
 	visible := r.skillPolicy().visibleSkills(all, entries)
 	drop := r.droppedEnvVars()
 	id := sha256.Sum256([]byte(r.SessionKey))
-	if dir := visible["lark-doc"]; dir != "" && r.TrustedLarkDocsAs != "" {
-		identity := r.TrustedLarkDocsAs
-		docTool := larkDocTool()
-		docTool.run = func(ctx context.Context, values map[string]string) (string, error) {
-			turn := active.active.Load()
-			args, err := active.docArgs(identity, values)
-			if err != nil {
-				return "", err
-			}
-			text, err := runLookup(ctx, id, "fetch_lark_doc", "lark-cli", dir, args, drop)
-			if turn != active.active.Load() {
-				return "", fs.ErrPermission
-			}
-			return text, err
-		}
-		tools["fetch_lark_doc"] = docTool
-	}
+	r.addLarkTools(tools, visible, active, id, drop)
 	producers := map[string]bool{}
 	for _, query := range r.TrustedQueries {
 		for _, p := range query.Params {
@@ -141,10 +125,17 @@ func auditLookup(id [32]byte, tool string, err *error) func() {
 }
 
 func runBoundedLookup(ctx context.Context, binary, dir string, args, drop []string, env map[string]string) (string, error) {
-	return lookupProcess(ctx, binary, dir, args, drop, env, "", false)
+	return lookupProcess(ctx, binary, dir, args, drop, env, lookupOptions{})
 }
 
-func lookupProcess(ctx context.Context, binary, dir string, args, drop []string, env map[string]string, output string, reportStatus bool) (string, error) {
+type lookupOptions struct {
+	output       string
+	reportStatus bool
+	lark         bool
+	transform    func([]byte) ([]byte, error)
+}
+
+func lookupProcess(ctx context.Context, binary, dir string, args, drop []string, env map[string]string, options lookupOptions) (string, error) {
 	exe, prefix, err := ResolveCommand(binary)
 	if err != nil || runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(exe), ".exe") {
 		return "", errQueryUnavailable
@@ -160,12 +151,19 @@ func lookupProcess(ctx context.Context, binary, dir string, args, drop []string,
 	cmd.WaitDelay = 2 * time.Second
 	var out lookupOutput
 	cmd.Stdout = &out
+	var stderr lookupOutput
+	if options.lark {
+		cmd.Stderr = &stderr
+	}
 	err = subprocess.Run(ctx, cmd)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
 	if err != nil {
-		if reportStatus && !out.over {
+		if options.lark {
+			return "", larkFailure(out.buf.Bytes(), stderr.buf.Bytes())
+		}
+		if options.reportStatus && !out.over {
 			return "", incompleteQueryStatus(out.buf.Bytes())
 		}
 		return "", errQueryUnavailable
@@ -174,14 +172,20 @@ func lookupProcess(ctx context.Context, binary, dir string, args, drop []string,
 		return "", errQueryTooLarge
 	}
 	raw := out.buf.Bytes()
-	if output != "" {
-		raw, err = readEvidence(output)
+	if options.output != "" {
+		raw, err = readEvidence(options.output)
 		if err != nil {
 			return "", err
 		}
 	}
-	if !utf8.Valid(raw) || len(bytes.TrimSpace(raw)) == 0 {
+	if !utf8.Valid(raw) || options.lark && len(bytes.TrimSpace(raw)) == 0 {
 		return "", errQueryUnavailable
+	}
+	if options.transform != nil {
+		raw, err = options.transform(raw)
+		if err != nil {
+			return "", err
+		}
 	}
 	text := wecom.RedactSecrets(string(raw))
 	if len(text) > maxListingBytes {
@@ -220,7 +224,7 @@ func queryWarnings(cfg *config.Config, checkScopes bool) []string {
 	for _, q := range cfg.TrustedQueries {
 		grants = append(grants, q.Skill)
 	}
-	grants = append(grants, "lark-doc")
+	grants = append(grants, "lark-doc", "lark-base", "lark-sheets", "lark-wiki")
 	visible := scopedSkillPolicy(cfg, grants).visibleSkills(all, entries)
 	var warns []string
 	check := func(name string) {
@@ -231,6 +235,13 @@ func queryWarnings(cfg *config.Config, checkScopes bool) []string {
 	}
 	if cfg.TrustedLarkDocsAs != "" {
 		check("lark-cli")
+		if cfg.TrustedLarkTables != "" {
+			for _, skill := range []string{"lark-sheets", "lark-base", "lark-wiki"} {
+				if visible[skill] == "" {
+					warns = append(warns, skill+" 未安装或已被排除，对应的表格读取不可用。")
+				}
+			}
+		}
 		if visible["lark-doc"] == "" {
 			warns = append(warns, "lark-doc 未安装或已被策略排除，飞书文档读取不可用。")
 		}

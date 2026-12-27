@@ -173,7 +173,7 @@ func runSkillQuery(ctx context.Context, id [32]byte, tool, dir string, q config.
 		args = slices.Insert(args, 4, "--out", output)
 	}
 	args = append([]string{"-E", "-X", "pycache_prefix=" + filepath.Join(work, "cache")}, args...)
-	return lookupProcess(ctx, binary, dir, args, drop, nil, output, q.ReportStatus)
+	return lookupProcess(ctx, binary, dir, args, drop, nil, lookupOptions{output: output, reportStatus: q.ReportStatus})
 }
 
 func readEvidence(path string) ([]byte, error) {

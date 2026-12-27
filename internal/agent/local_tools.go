@@ -149,6 +149,12 @@ func (tools localTools) serve(w http.ResponseWriter, req *http.Request, svc conf
 				text = "请先用相同的参数重新查询目标，再选择结果中符合条件的同一条记录。" + err.Error()
 			case errors.Is(err, errReportedStatus):
 				text = "查询尚未完成。请按技能说明处理以下状态，切勿将其作为无数据的结论。" + err.Error()
+			case errors.Is(err, errLarkLogin):
+				text = "飞书登录或应用配置不可用，请管理员在本机检查，勿在群内发送凭据。"
+			case errors.Is(err, errLarkAccess):
+				text = "当前飞书身份无权查看或资源不存在。请核对链接与分享范围，不能切换身份重试。"
+			case errors.Is(err, errLarkBusy):
+				text = "飞书暂时限流，请稍后再查。"
 			case errors.Is(err, errSkillChanged):
 				text = "技能代码版本与已审核的版本不一致，已停止调用。请管理员复核技能包。"
 			case errors.Is(err, errQueryTooLarge):

@@ -41,6 +41,8 @@ group_mode: "restricted"
 # bot 使用应用身份，user 使用本机已登录用户的身份。群成员能看到读取结果。
 # 仅接受本轮问题、引用、群背景或 FAQ 里明确给出的飞书 docx/wiki 链接。
 trusted_lark_docs_as: ""
+# 默认关闭表格读取。links 仅打开本轮明示的表格链接，embedded 还读文档内嵌表格，仅限 bot。
+trusted_lark_tables: ""
 
 # 可选。每个技能包只需引用一次，路径相对本配置文件。仅使用本机管理员审过的包。
 # trusted_skill_packs: ["private/diagnostics.yaml"]

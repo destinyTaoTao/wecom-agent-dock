@@ -363,6 +363,8 @@ func FriendlyToolStage(toolName, input string) string {
 
 func friendlyMCPStage(lower string) string {
 	switch {
+	case strings.Contains(lower, "read_lark_sheet"), strings.Contains(lower, "read_lark_base"):
+		return "📊 正在核对飞书表格"
 	case strings.Contains(lower, "fetch_lark_doc"), (strings.Contains(lower, "lark") || strings.Contains(lower, "feishu")) && (strings.Contains(lower, "doc") || strings.Contains(lower, "wiki")):
 		return "📄 正在读取飞书文档"
 	case strings.HasSuffix(lower, "__git_history"):

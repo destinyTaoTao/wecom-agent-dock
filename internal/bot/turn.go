@@ -615,6 +615,7 @@ func (b *Bot) executeTurn(
 		DocNames:             ctxBundle.DocNames,
 		TrustedQueries:       cfg.TrustedQueries,
 		TrustedLarkDocsAs:    cfg.TrustedLarkDocsAs,
+		TrustedLarkTables:    cfg.TrustedLarkTables,
 		StateDirs:            cfg.TrustedStateDirs,
 		OnPreview: func(s string) {
 			if turnCtx.Err() == nil && sameAccess() {
