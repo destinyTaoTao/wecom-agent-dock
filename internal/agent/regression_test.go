@@ -3188,7 +3188,7 @@ func TestOpenCodeScopedPermissionsSanitization(t *testing.T) {
 	work := filepath.Join(base, "repo")
 	extra := filepath.Join(base, "extra")
 
-	// Empty paths skipped; duplicate WorkDir == GroupDir deduplicated to a single JSON key.
+	// Neither a registered path nor any variant may grant native read access.
 	workVariant := work + string(filepath.Separator)
 	if runtime.GOOS == "windows" {
 		workVariant = strings.ToLower(workVariant)
@@ -3205,16 +3205,11 @@ func TestOpenCodeScopedPermissionsSanitization(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		t.Fatalf("invalid JSON %q: %v", raw, err)
 	}
-	if parsed.Wildcard != "deny" || parsed.Read != "allow" {
-		t.Fatalf("unexpected base policy: %+v", parsed)
+	if parsed.Wildcard != "deny" || parsed.Read != "deny" || len(parsed.ExternalDirectory) != 0 || strings.Contains(raw, "allow") {
+		t.Fatalf("unexpected native access: %s", raw)
 	}
-	wantWorkKey := strings.TrimRight(filepath.ToSlash(filepath.Clean(work)), "/") + "/*"
-	wantExtraKey := strings.TrimRight(filepath.ToSlash(filepath.Clean(extra)), "/") + "/*"
-	if len(parsed.ExternalDirectory) != 2 || parsed.ExternalDirectory[wantWorkKey] != "allow" || parsed.ExternalDirectory[wantExtraKey] != "allow" {
-		t.Fatalf("unexpected external_directory map: %+v (raw=%s)", parsed.ExternalDirectory, raw)
-	}
-	if cnt := strings.Count(strings.ToLower(raw), strings.ToLower(wantWorkKey)); cnt != 1 {
-		t.Fatalf("expected deduplicated key count 1 for %q, got %d in %s", wantWorkKey, cnt, raw)
+	if strings.Contains(raw, "repo") || strings.Contains(raw, "extra") {
+		t.Fatal("leaked a directory path into the permission rules")
 	}
 
 	// All-empty input produces valid empty external_directory object.

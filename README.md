@@ -101,6 +101,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Act
 
 网关使用 Go 和 SQLite。`internal/wecom` 处理长连接及流式回复，`internal/bot` 管理授权和上下文，`internal/scheduler` 控制并发，`internal/workspace` 管理群文件与独立工作树。
 
-新引擎通过 `internal/agent` 的 `Adapter` 接入。注册时声明能力，补齐配置、事件解析、权限、续聊和取消测试。现有 OpenCode 适配器的群聊功能较少，暂未接入受控 MCP。[适配与验证](docs/GETTING_STARTED.md#开发验证)
+新引擎通过 `internal/agent` 的 `Adapter` 接入。注册时声明能力，补齐配置、事件解析、权限、续聊和取消测试。OpenCode v2 可用本地只读工具，暂不接入外部 MCP 和原生技能镜像。[适配与验证](docs/GETTING_STARTED.md#开发验证)
 
 本项目独立开发，与企业微信和所接入的 Agent 厂商无隶属关系。[MIT](LICENSE) · [第三方许可](THIRD_PARTY_NOTICES.txt)

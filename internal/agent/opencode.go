@@ -53,7 +53,18 @@ func (a *OpenCodeAdapter) Capabilities() Capabilities {
 }
 
 func (a *OpenCodeAdapter) Check(ctx context.Context) CheckStatus {
-	return CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	st := openCodeVersion(ctx, a.getConfig().Binary)
+	return checkFlags(ctx, st, "run", "--standalone", "--format")
+}
+
+func openCodeVersion(ctx context.Context, binary string) CheckStatus {
+	st := CheckBinaryVersion(ctx, "opencode", binary)
+	version := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(st.Version)), "opencode ")
+	if st.Available && !strings.HasPrefix(strings.TrimPrefix(version, "v"), "2.") {
+		st.Available = false
+		st.Error = "受限会话需要支持 permissions 规则的 OpenCode v2。"
+	}
+	return st
 }
 
 func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
@@ -77,12 +88,12 @@ func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
 	if agentName := strings.TrimSpace(cfg.AgentName); agentName != "" && !req.scoped() {
 		args = append(args, "--agent", agentName)
 	}
-	for _, p := range append(append([]string{}, req.ImagePaths...), req.FilePaths...) {
-		if strings.TrimSpace(p) != "" {
-			args = append(args, "--file", p)
-		}
-	}
 	if !req.scoped() {
+		for _, p := range append(append([]string{}, req.ImagePaths...), req.FilePaths...) {
+			if strings.TrimSpace(p) != "" {
+				args = append(args, "--file", p)
+			}
+		}
 		args = append(args, cfg.ExtraArgs...)
 	}
 	return args
@@ -127,7 +138,8 @@ func (a *OpenCodeAdapter) buildEnv(req TurnRequest) (string, map[string]string, 
 			return "", nil, err
 		}
 		work = filepath.Join(home, "work")
-		for _, dir := range []string{work, filepath.Join(home, "config"), filepath.Join(home, "cache"), filepath.Join(home, "state")} {
+		tmp := filepath.Join(home, "tmp")
+		for _, dir := range []string{work, tmp, filepath.Join(home, "config"), filepath.Join(home, "cache"), filepath.Join(home, "state")} {
 			if err := manageddir.Ensure(home, dir); err != nil {
 				return "", nil, err
 			}
@@ -136,13 +148,40 @@ func (a *OpenCodeAdapter) buildEnv(req TurnRequest) (string, map[string]string, 
 		if err != nil {
 			return "", nil, err
 		}
-		overrides = map[string]string{"PWD": work, "XDG_CONFIG_HOME": filepath.Join(home, "config"), "XDG_DATA_HOME": filepath.Join(home, "data"), "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_STATE_HOME": filepath.Join(home, "state"), "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_PERMISSION": permissions, "OPENCODE_CONFIG_CONTENT": `{"permission":` + permissions + "}"}
+		content, err := openCodeScopedConfig(req.ReadOnlyMCP[localServer])
+		if err != nil {
+			return "", nil, err
+		}
+		overrides = map[string]string{
+			"HOME": home, "USERPROFILE": home, "PWD": work,
+			"TMP": tmp, "TEMP": tmp, "TMPDIR": tmp,
+			"XDG_CONFIG_HOME": filepath.Join(home, "config"), "XDG_DATA_HOME": filepath.Join(home, "data"),
+			"XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_STATE_HOME": filepath.Join(home, "state"),
+			"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+			"OPENCODE_DISABLE_DEFAULT_PLUGINS": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
+			"OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_NO_TELEMETRY": "1",
+			"OPENCODE_PERMISSION": permissions, "OPENCODE_CONFIG_CONTENT": content,
+		}
 	}
 	return work, overrides, nil
 }
 
 func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
 	cfg := a.getConfig()
+	if req.scoped() {
+		// V1 and V2 have different permission semantics. Never run a scoped
+		// turn when the binary cannot interpret the V2 default-deny policy.
+		if st := openCodeVersion(ctx, cfg.Binary); !st.Available {
+			return nil, errors.New(st.Error)
+		}
+		req.TrustedGroup = false
+		req.ReadOnlyMCP = nil
+		stop, err := req.guardScopedTools("")
+		if err != nil {
+			return nil, err
+		}
+		defer stop()
+	}
 	work, overrides, err := a.buildEnv(req)
 	if err != nil {
 		return nil, err
@@ -169,46 +208,34 @@ func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit 
 	return res, err
 }
 
-type openCodeScopedPermissions struct {
-	Wildcard          string            `json:"*"`
-	Read              string            `json:"read"`
-	Glob              string            `json:"glob"`
-	Grep              string            `json:"grep"`
-	List              string            `json:"list"`
-	ExternalDirectory map[string]string `json:"external_directory"`
-}
-
+// Never grant the CLI a directory glob, including the group root (which
+// also contains other users' staged attachments). Keep the legacy permission
+// variable restrictive for wrappers that still inspect it.
 func buildOpenCodeScopedPermissions(dirs ...string) (string, error) {
-	extDirs := make(map[string]string)
-	seen := make(map[string]struct{}, len(dirs))
 	for _, raw := range dirs {
-		d := strings.TrimSpace(raw)
-		if d == "" {
-			continue
-		}
-		if !filepath.IsAbs(d) || strings.ContainsAny(d, "*?[]{}!") {
+		if d := strings.TrimSpace(raw); d != "" && (!filepath.IsAbs(d) || strings.ContainsAny(d, "*?[]{}!")) {
 			return "", errors.New("无效的只读目录")
 		}
-		norm := normalizePathForCompare(d)
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		seen[norm] = struct{}{}
-		cleaned := strings.TrimRight(filepath.ToSlash(filepath.Clean(d)), "/")
-		extDirs[cleaned+"/*"] = "allow"
 	}
-	raw, err := json.Marshal(openCodeScopedPermissions{
-		Wildcard:          "deny",
-		Read:              "allow",
-		Glob:              "allow",
-		Grep:              "allow",
-		List:              "allow",
-		ExternalDirectory: extDirs,
+	return `{"*":"deny","read":"deny","external_directory":{}}`, nil
+}
+
+func openCodeScopedConfig(local config.ReadOnlyServer) (string, error) {
+	if !strings.HasPrefix(local.URL, "http://127.0.0.1:") || len(local.Tools) == 0 {
+		return "", errors.New("未建立本地只读工具连接")
+	}
+	// V2 uses ordered action/resource rules. Do not allow native filesystem
+	// tools, shell, code mode, agents or other servers through a wildcard.
+	rules := []map[string]string{{"action": "*", "resource": "*", "effect": "deny"}}
+	for _, name := range local.Tools {
+		rules = append(rules, map[string]string{"action": localServer + "_" + name, "resource": "*", "effect": "allow"})
+	}
+	server := map[string]any{"type": "remote", "url": local.URL, "oauth": false, "protocol": "legacy"}
+	raw, err := json.Marshal(map[string]any{
+		"permissions": rules, "share": "disabled", "update": "disable",
+		"mcp": map[string]any{"servers": map[string]any{localServer: server}},
 	})
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
+	return string(raw), err
 }
 
 func mergeOpenCodeQuestionDeny(existing string) string {

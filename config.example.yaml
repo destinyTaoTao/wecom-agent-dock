@@ -187,6 +187,7 @@ agents:
     extra_args: []
     env: {}
 
+  # OpenCode 仅支持 v2 受限会话，使用本地只读工具，不挂载外部 MCP。
   opencode:
     binary: "opencode"
     # model: ""               # 留空使用 OpenCode 默认模型（格式：provider/model）

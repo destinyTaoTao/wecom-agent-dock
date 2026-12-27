@@ -301,6 +301,8 @@ func isDefaultFAQOnly(faq string) bool {
 func FriendlyToolStage(toolName, input string) string {
 	lower := strings.ToLower(strings.TrimSpace(toolName))
 	switch {
+	case strings.HasPrefix(lower, localServer+"_"):
+		return friendlyMCPStage(localServer + "__" + strings.TrimPrefix(lower, localServer+"_"))
 	case strings.HasPrefix(lower, "mcp__") || strings.Contains(lower, "toolbox") || strings.Contains(lower, "mcp") || strings.Contains(lower, "gitnexus"):
 		if stage := friendlyMCPStage(lower); stage != "" {
 			return stage
