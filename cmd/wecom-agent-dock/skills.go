@@ -45,6 +45,19 @@ func cmdSkills(args []string, w io.Writer) int {
 	} else {
 		cfg.GroupMode = "trusted"
 	}
+	if mode := cfg.NativeGroupMode(); mode != "" {
+		fmt.Fprintln(w, mode.Notice())
+		fmt.Fprintln(w, "本机 CLI 在每轮启动时发现技能和 MCP，无需登记脚本、维护技能包或配置网关的 MCP 列表。")
+		fmt.Fprintln(w, "本次仅检查群模式，未启动 CLI 或连接服务。具体工具取决于运行账号、工作目录及 CLI 的授权。")
+		if *env != "" {
+			fmt.Fprintln(w, "群环境只作为对话背景，不筛选 CLI 工具。")
+		}
+		if len(packs) > 0 || *inspect != "" {
+			fmt.Fprintln(w, "-pack 和 -inspect 用于受控技能。要单独检查技能包，请去掉 -config 和 -env。")
+			return 2
+		}
+		return 0
+	}
 	if *inspect != "" {
 		hash, err := agent.InspectSkillCode(cfg, *inspect)
 		if err != nil {

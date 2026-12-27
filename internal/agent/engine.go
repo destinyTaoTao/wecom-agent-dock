@@ -167,11 +167,27 @@ func (e *Engine) snapshot() []Adapter {
 }
 
 func (e *Engine) CheckAll(ctx context.Context) []CheckStatus {
+	return e.CheckForConfig(ctx, nil)
+}
+
+// Native-only installations do not depend on the flags for an isolated
+// profile. A gateway accepting member DMs still needs both CLI surfaces.
+func (e *Engine) CheckForConfig(ctx context.Context, cfg *config.Config) []CheckStatus {
 	list := e.snapshot()
 	out := make([]CheckStatus, len(list))
 	var wg sync.WaitGroup
 	for i, a := range list {
-		wg.Go(func() { out[i] = a.Check(ctx) })
+		wg.Go(func() {
+			if mode := cfg.NativeGroupMode(); mode != "" && a.Capabilities().SupportsNativeGroup {
+				if checker, ok := a.(interface {
+					checkNative(context.Context, config.NativeMode, bool) CheckStatus
+				}); ok {
+					out[i] = checker.checkNative(ctx, mode, cfg.DMPolicy != config.DefaultDMPolicy)
+					return
+				}
+			}
+			out[i] = a.Check(ctx)
+		})
 	}
 	wg.Wait()
 	return out

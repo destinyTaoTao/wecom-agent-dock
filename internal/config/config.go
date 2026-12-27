@@ -279,13 +279,10 @@ func LoadPolicy(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Native discovery has no dependency on a previously installed skill pack.
-	// Explicit read_only_mcp settings are still validated for other callers.
-	if cfg.NativeGroupMode() != "" {
-		return cfg, nil
-	}
-	if err := cfg.loadSkillPacks(filepath.Dir(path)); err != nil {
-		return nil, err
+	if cfg.NativeGroupMode() == "" {
+		if err := cfg.loadSkillPacks(filepath.Dir(path)); err != nil {
+			return nil, err
+		}
 	}
 	return cfg, nil
 }
@@ -336,6 +333,9 @@ func Parse(raw []byte) (*Config, error) {
 		}
 	}
 	cfg.ApplyDefaults()
+	if cfg.NativeGroupMode() != "" {
+		cfg.selectNativeTools()
+	}
 	return cfg, nil
 }
 

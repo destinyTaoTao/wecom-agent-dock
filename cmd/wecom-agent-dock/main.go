@@ -220,12 +220,25 @@ func cmdCheck(args []string) int {
 
 	eng := agent.NewEngine(cfg.Agents, agent.PoolOptions{MaxSessions: 0})
 	defer eng.Close()
-	checks := eng.CheckAll(context.Background())
+	if err := eng.ValidateGroupDefaults(cfg); err != nil {
+		fmt.Println("[FAIL]", err)
+		return 1
+	}
+	if mode := cfg.NativeGroupMode(); mode != "" {
+		fmt.Println("[WARN]", mode.Notice())
+	}
+	checks := eng.CheckForConfig(context.Background(), cfg)
 	available := map[string]bool{}
 	for _, c := range checks {
 		caps := eng.Capabilities(c.Name)
 		warmLabel := "one-shot"
-		if caps.PersistentSession {
+		if mode := cfg.NativeGroupMode(); mode != "" {
+			if caps.SupportsNativeGroup {
+				warmLabel = "native"
+			} else {
+				warmLabel = "DM only"
+			}
+		} else if caps.PersistentSession {
 			warmLabel = "warm-pool"
 		}
 		if c.Available {
@@ -374,7 +387,7 @@ func loadStatsConfig(cfgPath string, explicitConfig, envConfigSet bool) (*config
 }
 
 func windowsCodexIsolationWarning(goos string, cfg *config.Config, available map[string]bool) string {
-	if goos != "windows" {
+	if goos != "windows" || cfg.NativeGroupMode() != "" && cfg.DMPolicy == config.DefaultDMPolicy {
 		return ""
 	}
 	usesCodex := available["codex"]

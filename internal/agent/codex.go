@@ -55,7 +55,10 @@ func (a *CodexAdapter) Capabilities() Capabilities {
 }
 
 func (a *CodexAdapter) Check(ctx context.Context) CheckStatus {
-	st := CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	return a.checkScoped(ctx, CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary))
+}
+
+func (a *CodexAdapter) checkScoped(ctx context.Context, st CheckStatus) CheckStatus {
 	common := []string{"--strict-config", "--ignore-rules", "--disable", "--json"}
 	st = checkFlags(ctx, st, "exec", append(common, "--no-subagents")...)
 	return checkFlags(ctx, st, "exec resume", common...)

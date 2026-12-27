@@ -109,3 +109,14 @@ read_only_mcp:
 		}
 	}
 }
+
+func TestSkillsExplainsNativeDiscoveryWithoutReadingPack(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(cfg, []byte("group_mode: native-full\ntrusted_skill_packs: [missing.yaml]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if rc := cmdSkills([]string{"-config", cfg, "-env", "sandbox"}, &out); rc != 0 || !strings.Contains(out.String(), "native-full") || !strings.Contains(out.String(), "无需") || strings.Contains(out.String(), "MCP=0") || !strings.Contains(out.String(), "写入") {
+		t.Fatalf("missing discovery warning %d %s", rc, out.String())
+	}
+}

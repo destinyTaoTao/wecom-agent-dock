@@ -38,9 +38,37 @@ func checkFlags(ctx context.Context, st CheckStatus, command string, flags ...st
 	return st
 }
 
+func (a *CodexAdapter) checkNative(ctx context.Context, mode config.NativeMode, scopedDM bool) CheckStatus {
+	st := CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	if scopedDM {
+		st = a.checkScoped(ctx, st)
+	}
+	flags := []string{"--json", "--skip-git-repo-check"}
+	if mode == config.NativeFull {
+		flags = append(flags, "--dangerously-bypass-approvals-and-sandbox")
+	}
+	st = checkFlags(ctx, st, "exec", flags...)
+	return checkFlags(ctx, st, "exec resume", flags...)
+}
+
+func (a *ClaudeAdapter) checkNative(ctx context.Context, mode config.NativeMode, scopedDM bool) CheckStatus {
+	st := CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	if scopedDM {
+		st = a.checkScoped(ctx, st)
+	}
+	flags := []string{"--resume", "--include-partial-messages", "--output-format", "--verbose"}
+	if mode == config.NativeFull {
+		flags = append(flags, "--dangerously-skip-permissions")
+	}
+	return checkFlags(ctx, st, "", flags...)
+}
+
 // ScopedWarnings checks only local artifacts. Keychain credentials and
 // remote model entitlements cannot be confirmed by a filesystem probe.
 func ScopedWarnings(cfg *config.Config, available map[string]bool) []string {
+	if cfg.NativeGroupMode() != "" && cfg.DMPolicy == config.DefaultDMPolicy {
+		return nil // No login symlinks or private profile in either group or admin DM.
+	}
 	user, err := os.UserHomeDir()
 	if err != nil {
 		return []string{"无法定位用户主目录，请确认服务的运行账号。"}

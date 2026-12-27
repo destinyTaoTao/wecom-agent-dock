@@ -40,3 +40,20 @@ func (m NativeMode) Notice() string {
 	}
 	return ""
 }
+
+// A native group does not use the gateway's skill catalog or remote servers.
+// Drop unused endpoints entirely, before any validation or execution. Keep
+// shared definitions whenever an ordinary DM or explicit admin injection can
+// still reach them. Reload always re-reads and revalidates the original YAML.
+func (c *Config) selectNativeTools() {
+	c.TrustedSkillPacks, c.TrustedQueries, c.TrustedStateDirs = nil, nil, nil
+	c.TrustedLarkDocsAs, c.TrustedLarkTables = "", ""
+	if c.DMPolicy != DefaultDMPolicy {
+		return
+	}
+	c.ReadOnlySkills, c.ReadOnlySkillTriggers = nil, nil
+	c.TrustedSkillExcludePrefixes, c.PrivilegedSkills, c.DelegableSkills, c.TrustedDropEnvVars = nil, nil, nil, nil
+	if !c.Agents.Claude.AdminInjectReadOnlyMCP {
+		c.ReadOnlyMCP = nil
+	}
+}
