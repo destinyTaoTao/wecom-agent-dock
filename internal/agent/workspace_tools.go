@@ -51,6 +51,8 @@ func (a *turnResources) permits(path string, imageOnly bool) bool {
 type readScope struct {
 	work      string
 	trees     []string
+	projects  []string
+	worktrees string
 	files     []string
 	resources *turnResources
 	aliases   map[string]string
@@ -72,6 +74,7 @@ func (r TurnRequest) readScope(source string) readScope {
 		for _, n := range []string{"CONTEXT.md", "FAQ.md"} {
 			scope.files = append(scope.files, filepath.Join(r.GroupDir, n))
 		}
+		scope.worktrees = filepath.Join(r.GroupDir, "worktrees")
 		scope.trees = append(scope.trees, filepath.Join(r.GroupDir, "docs"))
 	}
 	for _, dir := range append([]string{r.WorkDir}, r.ExtraDirs...) {
@@ -81,6 +84,7 @@ func (r TurnRequest) readScope(source string) readScope {
 		if len(r.ExtraDirs) == 1 && normalizePathForCompare(scope.work) == normalizePathForCompare(r.GroupDir) {
 			scope.work = filepath.Clean(dir)
 		}
+		scope.projects = append(scope.projects, filepath.Clean(dir))
 		scope.trees = append(scope.trees, filepath.Clean(dir))
 	}
 	scope.trees = append(scope.trees, r.SkillDirs...)
@@ -362,7 +366,13 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 		for line := range bytes.Lines(data) {
 			lineNo++
 			if re.Match(line) {
-				fmt.Fprintf(&out, "%s:%d: %s\n", path, lineNo, clipLine([]byte(wecom.RedactSecrets(string(line))), 500))
+				// Raw matching is a fast prefilter only. Never reveal that a
+				// particular secret exists via a redacted line or hit count.
+				clean := []byte(wecom.RedactSecrets(string(line)))
+				if !re.Match(clean) {
+					continue
+				}
+				fmt.Fprintf(&out, "%s:%d: %s\n", path, lineNo, clipLine(clean, 500))
 				hits++
 				if hits >= 100 || out.Len() >= maxListingBytes {
 					truncated = true
@@ -387,6 +397,7 @@ func (s readScope) scan(ctx context.Context, args map[string]string) (string, er
 func (s readScope) tools() localTools {
 	return localTools{
 		"read_text":   {description: "Read up to 400 numbered lines of a UTF-8 source, document or SKILL.md. Use an absolute authorized path or one relative to the given project. Optional start_line is a string.", required: []string{"path"}, optional: []string{"start_line"}, run: s.read},
+		"git_history": {description: "Read the latest 20 local commit subjects and dates at HEAD. Optional path must be an authorized project root. Optional file is a single existing visible file relative to that root.", optional: []string{"path", "file"}, run: s.gitHistory},
 		"list_files":  {description: "List visible project files under path. Optional glob matches the filename, e.g. *.go. Paths in the result are relative to the authorized root.", optional: []string{"path", "glob"}, run: s.scan},
 		"search_text": {description: "Search UTF-8 source or documents with a Go regular expression. Optional path (directory or file) and filename glob. Results include line numbers.", required: []string{"pattern"}, optional: []string{"path", "glob"}, run: s.scan},
 	}

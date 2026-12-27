@@ -166,6 +166,10 @@ func runLookup(ctx context.Context, id [32]byte, tool, binary, dir string, args,
 	defer func() {
 		slog.Info("read-only skill query", "session", fmt.Sprintf("%x", id[:8]), "tool", tool, "ok", err == nil, "duration_ms", time.Since(start).Milliseconds())
 	}()
+	return runBoundedLookup(ctx, binary, dir, args, drop, nil)
+}
+
+func runBoundedLookup(ctx context.Context, binary, dir string, args, drop []string, env map[string]string) (string, error) {
 	exe, prefix, err := ResolveCommand(binary)
 	if err != nil || runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(exe), ".exe") {
 		return "", errQueryUnavailable
@@ -177,7 +181,7 @@ func runLookup(ctx context.Context, id [32]byte, tool, binary, dir string, args,
 	}
 	cmd := exec.Command(exe, append(prefix, args...)...)
 	cmd.Dir = dir
-	cmd.Env = processEnv(true, drop, nil)
+	cmd.Env = processEnv(true, drop, env)
 	cmd.WaitDelay = 2 * time.Second
 	var out lookupOutput
 	cmd.Stdout = &out
@@ -195,7 +199,7 @@ func runLookup(ctx context.Context, id [32]byte, tool, binary, dir string, args,
 	if err != nil || out.over || !utf8.Valid(out.buf.Bytes()) {
 		return "", errQueryUnavailable
 	}
-	text = wecom.RedactSecrets(out.buf.String())
+	text := wecom.RedactSecrets(out.buf.String())
 	if len(text) > maxListingBytes {
 		text = clipLine([]byte(text), maxListingBytes) + "\n[结果不完整，请缩小范围或指定关键词]"
 	}
