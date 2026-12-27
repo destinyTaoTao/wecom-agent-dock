@@ -48,8 +48,8 @@ func TestSwapRepositoriesAndFailedRemote(t *testing.T) {
 func TestCleanupPrivateHomes(t *testing.T) {
 	tmp := t.TempDir()
 	m := NewManager(tmp, "x")
-	oldDir := filepath.Join(tmp, "private", "claude", "oldhash")
-	newDir := filepath.Join(tmp, "private", "claude", "newhash")
+	oldDir := filepath.Join(tmp, "private", "claude", "11111111111111111111111111111111")
+	newDir := filepath.Join(tmp, "private", "claude", "22222222222222222222222222222222")
 	if err := os.MkdirAll(oldDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,17 @@ func TestCleanupPrivateHomes(t *testing.T) {
 	_ = os.Chtimes(oldFile, past, past)
 	_ = os.Chtimes(oldDir, past, past)
 
+	manual := filepath.Join(tmp, "private", "claude", "manual-backup")
+	if err := os.Mkdir(manual, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(manual, past, past); err != nil {
+		t.Fatal(err)
+	}
 	n, err := m.CleanupPrivateHomes(24 * time.Hour)
+	if _, err := os.Stat(manual); err != nil {
+		t.Fatal("unmanaged directory removed")
+	}
 	if err != nil || n != 1 {
 		t.Fatalf("expected 1 cleaned private home, got n=%d err=%v", n, err)
 	}
@@ -224,7 +234,7 @@ func TestCleanupPrivateHomesDeepSubdirAndSkipFilter(t *testing.T) {
 	past := time.Now().Add(-48 * time.Hour)
 
 	// 1. Fully expired deep home -> should be removed.
-	oldHome := filepath.Join(tmp, "private", "claude", "expired-deep")
+	oldHome := filepath.Join(tmp, "private", "claude", "33333333333333333333333333333333")
 	oldNested := filepath.Join(oldHome, ".claude", "projects", "projA")
 	if err := os.MkdirAll(oldNested, 0o700); err != nil {
 		t.Fatal(err)
@@ -239,7 +249,7 @@ func TestCleanupPrivateHomesDeepSubdirAndSkipFilter(t *testing.T) {
 
 	// 2. Active deep home whose parent directories have stale mtime (NTFS behavior),
 	//    with only a 4-level deep file recently touched -> MUST be preserved!
-	activeHome := filepath.Join(tmp, "private", "claude", "active-deep")
+	activeHome := filepath.Join(tmp, "private", "claude", "44444444444444444444444444444444")
 	activeNested := filepath.Join(activeHome, ".claude", "projects", "projB")
 	if err := os.MkdirAll(activeNested, 0o700); err != nil {
 		t.Fatal(err)
@@ -254,7 +264,7 @@ func TestCleanupPrivateHomesDeepSubdirAndSkipFilter(t *testing.T) {
 	}
 
 	// 3. Expired home protected by explicit skip filter -> MUST be preserved!
-	skipHome := filepath.Join(tmp, "private", "codex", "protected-home")
+	skipHome := filepath.Join(tmp, "private", "codex", "55555555555555555555555555555555")
 	if err := os.MkdirAll(skipHome, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -315,4 +325,13 @@ func TestSetAdminDisplayNameThreadSafe(t *testing.T) {
 	if tmpl := m.DefaultContextTemplate("proj", "main", ""); !strings.Contains(tmpl, "@研发值班") {
 		t.Fatalf("DefaultContextTemplate missing updated admin name: %q", tmpl)
 	}
+}
+
+func archiveDoc(dir, name string, data []byte) (string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	return archiveIn(root, name, data)
 }

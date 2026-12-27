@@ -551,14 +551,18 @@ func (b *Bot) maintenanceLoop(ctx context.Context) {
 func (b *Bot) runCleanupOnce() {
 	cfg := b.config()
 	tmpAge := time.Duration(cfg.Sync.CleanupTmpDays) * 24 * time.Hour
-	if n, err := b.ws.CleanupOldTmp(tmpAge); err == nil && n > 0 {
+	if n, err := b.ws.CleanupOldTmp(tmpAge); err != nil {
+		slog.Warn("could not fully clean temporary directories", "removed", n, "error", err)
+	} else if n > 0 {
 		slog.Info("cleaned expired tmp dirs", "count", n)
 	}
 	sessAge := time.Duration(cfg.Sync.CleanupSessionDays) * 24 * time.Hour
 	if n, err := b.store.PruneColdSessions(time.Now().Add(-sessAge)); err == nil && n > 0 {
 		slog.Info("pruned cold sessions", "count", n)
 	}
-	if n, err := b.ws.CleanupPrivateHomes(sessAge); err == nil && n > 0 {
+	if n, err := b.ws.CleanupPrivateHomes(sessAge); err != nil {
+		slog.Warn("could not fully clean private session homes", "removed", n, "error", err)
+	} else if n > 0 {
 		slog.Info("cleaned expired private session homes", "count", n)
 	}
 	_, _ = b.store.PruneDedup(time.Now().Add(-7 * 24 * time.Hour))

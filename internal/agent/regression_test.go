@@ -3259,3 +3259,27 @@ func BenchmarkClaudeDeltaStream(b *testing.B) {
 		})
 	}
 }
+
+func TestPrivateLoginRejectsRedirectedParent(t *testing.T) {
+	base := t.TempDir()
+	other := t.TempDir()
+	src := filepath.Join(base, "fixture.json")
+	if err := os.WriteFile(src, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(base, "private")); err != nil {
+		t.Fatal(err)
+	}
+	r := TurnRequest{GroupDir: filepath.Join(base, "groups", "g"), SessionKey: "g:u:claude", ReadOnlyMCP: map[string]config.ReadOnlyServer{
+		"docs": {URL: "http://127.0.0.1:4567/mcp", Tools: []string{"read"}},
+	}}
+	if _, err := r.privateHome("claude", "login", src); err == nil {
+		t.Fatal("linked login outside data directory")
+	}
+	if _, err := r.writeClaudeMCPFile(""); err == nil {
+		t.Fatal("wrote configuration outside data directory")
+	}
+	if entries, err := os.ReadDir(other); err != nil || len(entries) != 0 {
+		t.Fatal("unexpected writes to linked directory")
+	}
+}

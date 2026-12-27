@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/manageddir"
 )
 
 // In group_mode=trusted (company-internal trusted groups), all authorized group
@@ -95,7 +96,7 @@ func (r TurnRequest) privateHome(kind, auth, source string) (string, error) {
 	}
 	dir := r.privateHomePath(kind)
 	dst := filepath.Join(dir, auth)
-	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+	if err := manageddir.Ensure(filepath.Dir(filepath.Dir(r.GroupDir)), filepath.Dir(dst)); err != nil {
 		return "", err
 	}
 	if !filepath.IsAbs(source) {
@@ -705,8 +706,10 @@ func (r TurnRequest) writeClaudeMCPFile(configDir string) (string, error) {
 		}
 		id := sha256.Sum256([]byte(r.SessionKey))
 		dir = filepath.Join(filepath.Dir(filepath.Dir(r.GroupDir)), "private", "claude", fmt.Sprintf("%x", id[:16]))
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+		if err := manageddir.Ensure(filepath.Dir(filepath.Dir(r.GroupDir)), dir); err != nil {
+			return "", err
+		}
+	} else if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, "mcp.json")
@@ -887,7 +890,7 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 		if mirroredSkills == nil {
 			return "", errors.New("无法核验技能镜像，请检查目录冲突与符号链接权限")
 		}
-		if err := os.MkdirAll(filepath.Join(dir, "tmp"), 0700); err != nil {
+		if err := manageddir.Ensure(dir, filepath.Join(dir, "tmp")); err != nil {
 			return "", err
 		}
 	}
@@ -982,10 +985,7 @@ func isolatedWorkDir(home string) (string, error) {
 		return "", errors.New("缺少隔离目录")
 	}
 	dir := filepath.Join(home, "workspace")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	if st, err := os.Lstat(dir); err != nil || !st.IsDir() || st.Mode()&(os.ModeIrregular|os.ModeSymlink) != 0 {
+	if err := manageddir.Ensure(home, dir); err != nil {
 		return "", errors.New("隔离工作目录异常")
 	}
 	return dir, nil

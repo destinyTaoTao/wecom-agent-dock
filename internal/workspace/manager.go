@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/manageddir"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -212,16 +214,32 @@ const initialFAQ = "# 群高频结论与 FAQ\n\n> 通过回复机器人答案并
 
 func (m *Manager) EnsureGroupLayout(chatID string) (string, error) {
 	dir := m.GroupDir(chatID)
-	for _, sub := range []string{dir, m.DocsDir(chatID), m.TmpDir(chatID)} {
-		if err := os.MkdirAll(sub, 0o700); err != nil {
-			return "", fmt.Errorf("mkdir %s: %w", sub, err)
+	root, err := manageddir.Open(m.dataDir, dir, true)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	for _, sub := range []string{m.DocsDir(chatID), m.TmpDir(chatID)} {
+		if err := manageddir.Ensure(m.dataDir, sub); err != nil {
+			return "", err
 		}
 	}
-	faqPath := m.FAQFile(chatID)
-	if _, err := os.Stat(faqPath); errors.Is(err, os.ErrNotExist) {
-		initial := initialFAQ
-		if err := os.WriteFile(faqPath, []byte(initial), 0o600); err != nil {
+	for _, name := range []string{"FAQ.md", "CONTEXT.md"} {
+		info, err := root.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			if name == "CONTEXT.md" {
+				continue
+			}
+			if err := writeNewFile(root, name, []byte(initialFAQ)); err != nil && !errors.Is(err, os.ErrExist) {
+				return "", err
+			}
+			info, err = root.Lstat(name)
+		}
+		if err != nil {
 			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%s 不是普通文件", name)
 		}
 	}
 	return dir, nil
@@ -328,7 +346,7 @@ func formatInlineText(s string) string {
 }
 
 func (m *Manager) ReadContext(chatID string) string {
-	b, err := os.ReadFile(m.ContextFile(chatID))
+	b, err := m.readNote(m.ContextFile(chatID))
 	if err != nil {
 		return ""
 	}
@@ -336,17 +354,9 @@ func (m *Manager) ReadContext(chatID string) string {
 }
 
 func (m *Manager) WriteContext(chatID, content string) (string, error) {
-	if _, err := m.EnsureGroupLayout(chatID); err != nil {
-		return "", err
-	}
-	content = strings.TrimSpace(content)
-	if content != "" {
-		content += "\n"
-	}
-	if err := atomicWriteFile(m.ContextFile(chatID), []byte(content)); err != nil {
-		return "", err
-	}
-	return m.ContextHash(chatID), nil
+	var hash string
+	err := m.CommitContext(chatID, content, func(h string) error { hash = h; return nil })
+	return hash, err
 }
 
 // CommitContext compensates a failed database commit while the caller
@@ -365,7 +375,13 @@ func (m *Manager) commitNote(chatID, file string, edit func(string) (string, err
 	if _, err := m.EnsureGroupLayout(chatID); err != nil {
 		return err
 	}
-	before, err := os.ReadFile(file)
+	dir, err := manageddir.Open(m.dataDir, m.GroupDir(chatID), false)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	name := filepath.Base(file)
+	before, err := readNote(dir, name)
 	missing := errors.Is(err, os.ErrNotExist)
 	if err != nil && !missing {
 		return err
@@ -374,21 +390,21 @@ func (m *Manager) commitNote(chatID, file string, edit func(string) (string, err
 	if err != nil {
 		return err
 	}
-	if err = atomicWriteFile(file, []byte(next)); err != nil {
+	if err = replaceNote(dir, name, []byte(next)); err != nil {
 		return err
 	}
 	if err = commit(m.ContextHash(chatID)); err == nil {
 		return nil
 	}
-	current, readErr := os.ReadFile(file)
+	current, readErr := readNote(dir, name)
 	if readErr != nil || string(current) != next {
 		return errors.Join(err, fmt.Errorf("文件已变化，无法自动恢复，请核对 %s", filepath.Base(file)))
 	}
 	var rollback error
 	if missing {
-		rollback = os.Remove(file)
+		rollback = dir.Remove(name)
 	} else {
-		rollback = atomicWriteFile(file, before)
+		rollback = replaceNote(dir, name, before)
 	}
 	return errors.Join(err, rollback)
 }
@@ -407,7 +423,7 @@ func (m *Manager) AppendContext(chatID, addition string) (string, error) {
 }
 
 func (m *Manager) ReadFAQ(chatID string) string {
-	b, err := os.ReadFile(m.FAQFile(chatID))
+	b, err := m.readNote(m.FAQFile(chatID))
 	if err != nil {
 		return ""
 	}
@@ -468,12 +484,12 @@ func (m *Manager) ClearFAQ(chatID string) (string, error) {
 func (m *Manager) ReadContextBundle(chatID string) ContextBundle {
 	h := sha256.New()
 	var bundle ContextBundle
-	if b, err := os.ReadFile(m.ContextFile(chatID)); err == nil {
+	if b, err := m.readNote(m.ContextFile(chatID)); err == nil {
 		h.Write(b)
 		bundle.ContextMD = strings.TrimSpace(string(b))
 	}
 	h.Write([]byte{0})
-	if b, err := os.ReadFile(m.FAQFile(chatID)); err == nil {
+	if b, err := m.readNote(m.FAQFile(chatID)); err == nil {
 		h.Write(b)
 		bundle.FAQMD = strings.TrimSpace(string(b))
 	}
@@ -930,8 +946,14 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 	if _, err := m.execGit(ctx, repo, "check-ref-format", "refs/heads/"+branch); err != nil {
 		return empty, errors.New("Git 分支名无效")
 	}
-	_, err := os.Lstat(dir)
+	if err := manageddir.Ensure(m.dataDir, filepath.Dir(dir)); err != nil {
+		return empty, err
+	}
+	st, err := os.Lstat(dir)
 	exists := err == nil
+	if exists && st.Mode().Type() != os.ModeDir {
+		return empty, errors.New("工作树不是普通目录")
+	}
 	var existingMeta worktreeMeta
 	if exists {
 		existingMeta, err = m.validateWorktreeFull(ctx, repo, dir)
@@ -995,9 +1017,7 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 	if exists {
 		_, err = m.execGit(ctx, dir, "checkout", "--detach", hash)
 	} else {
-		if err = os.MkdirAll(filepath.Dir(dir), 0700); err == nil {
-			_, err = m.execGit(ctx, repo, "worktree", "add", "--detach", dir, hash)
-		}
+		_, err = m.execGit(ctx, repo, "worktree", "add", "--detach", dir, hash)
 	}
 	if err != nil {
 		m.InvalidateWorktreeCache(dir)
@@ -1088,18 +1108,25 @@ func (m *Manager) StageAttachments(chatID, msgID string, images, files []wecom.M
 		return nil, err
 	}
 	sub := SafeChatDirName(msgID)
-	if sub == "" {
-		sub = fmt.Sprintf("msg_%d", time.Now().UnixMilli())
-	}
 	dir := filepath.Join(m.TmpDir(chatID), sub)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	parent, err := manageddir.Open(m.dataDir, m.TmpDir(chatID), false)
+	if err != nil {
 		return nil, err
 	}
+	defer parent.Close()
+	if err := parent.Mkdir(sub, 0700); err != nil {
+		return nil, err
+	}
+	target, err := parent.OpenRoot(sub)
+	if err != nil {
+		return nil, err
+	}
+	defer target.Close()
 	staged := &StagedMedia{Dir: dir}
 	for i, img := range images {
 		name := fmt.Sprintf("img_%d_%s", i+1, sanitizeBase(img.FileName, "image.png"))
 		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, img.Data, 0o600); err != nil {
+		if err := writeNewFile(target, name, img.Data); err != nil {
 			return nil, err
 		}
 		staged.ImagePaths = append(staged.ImagePaths, p)
@@ -1107,7 +1134,7 @@ func (m *Manager) StageAttachments(chatID, msgID string, images, files []wecom.M
 	for i, f := range files {
 		name := fmt.Sprintf("file_%d_%s", i+1, sanitizeBase(f.FileName, "attachment.bin"))
 		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, f.Data, 0o600); err != nil {
+		if err := writeNewFile(target, name, f.Data); err != nil {
 			return nil, err
 		}
 		staged.FilePaths = append(staged.FilePaths, p)
@@ -1133,7 +1160,11 @@ func (m *Manager) SaveDocs(chatID, customName string, images, files []wecom.Medi
 	if _, err := m.EnsureGroupLayout(chatID); err != nil {
 		return nil, err
 	}
-	docsDir := m.DocsDir(chatID)
+	docsDir, err := manageddir.Open(m.dataDir, m.DocsDir(chatID), false)
+	if err != nil {
+		return nil, err
+	}
+	defer docsDir.Close()
 	customBase := ""
 	if strings.TrimSpace(customName) != "" {
 		customBase = sanitizeBase(customName, "")
@@ -1156,7 +1187,7 @@ func (m *Manager) SaveDocs(chatID, customName string, images, files []wecom.Medi
 				name = customBase
 			}
 		}
-		name, err := archiveDoc(docsDir, name, att.Data)
+		name, err := archiveIn(docsDir, name, att.Data)
 		if err != nil {
 			return saved, err
 		}
@@ -1168,7 +1199,7 @@ func (m *Manager) SaveDocs(chatID, customName string, images, files []wecom.Medi
 // archiveDoc atomically reserves a non-existing target file via O_CREATE|O_EXCL
 // without relying on hard links (compatible with exFAT/FAT32/network shares),
 // and cleans up the placeholder file if writing or closing fails.
-func archiveDoc(dir, name string, data []byte) (string, error) {
+func archiveIn(dir *os.Root, name string, data []byte) (string, error) {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	stamp := time.Now().Format("0102_150405")
@@ -1178,23 +1209,12 @@ func archiveDoc(dir, name string, data []byte) (string, error) {
 		if i > 0 {
 			candidate = fmt.Sprintf("%s_%s_%d%s", stem, stamp, i, ext)
 		}
-		target := filepath.Join(dir, candidate)
-		f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		err := writeNewFile(dir, candidate, data)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
 		if err != nil {
 			return "", err
-		}
-		_, writeErr := f.Write(data)
-		closeErr := f.Close()
-		if writeErr != nil {
-			_ = os.Remove(target)
-			return "", writeErr
-		}
-		if closeErr != nil {
-			_ = os.Remove(target)
-			return "", closeErr
 		}
 		return candidate, nil
 	}
@@ -1202,10 +1222,15 @@ func archiveDoc(dir, name string, data []byte) (string, error) {
 }
 
 func (m *Manager) scanDocs(chatID string) ([]DocInfo, error) {
-	entries, err := os.ReadDir(m.DocsDir(chatID))
+	dir, err := manageddir.Open(m.dataDir, m.DocsDir(chatID), false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
@@ -1245,51 +1270,24 @@ func (m *Manager) DeleteDoc(chatID, name string) error {
 	if base == "" || base != trimmed || strings.ContainsAny(trimmed, `/\`) {
 		return errors.New("无效的文件名")
 	}
-	target := filepath.Join(m.DocsDir(chatID), base)
-	info, err := os.Lstat(target)
+	dir, err := manageddir.Open(m.dataDir, m.DocsDir(chatID), false)
 	if err != nil {
 		return err
 	}
-	if info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	defer dir.Close()
+	info, err := dir.Lstat(base)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
 		return errors.New("目标不是普通文档文件")
 	}
-	return os.Remove(target)
+	return dir.Remove(base)
 }
 
 // CleanupOldTmp deletes per-message temp directories older than maxAge across all groups.
 func (m *Manager) CleanupOldTmp(maxAge time.Duration) (int, error) {
-	groupsRoot := filepath.Join(m.dataDir, "groups")
-	entries, err := os.ReadDir(groupsRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	cutoff := time.Now().Add(-maxAge)
-	removed := 0
-	for _, ge := range entries {
-		if !ge.IsDir() {
-			continue
-		}
-		tmpDir := filepath.Join(groupsRoot, ge.Name(), "tmp")
-		items, err := os.ReadDir(tmpDir)
-		if err != nil {
-			continue
-		}
-		for _, item := range items {
-			info, err := item.Info()
-			if err != nil {
-				continue
-			}
-			if info.ModTime().Before(cutoff) {
-				if err := os.RemoveAll(filepath.Join(tmpDir, item.Name())); err == nil {
-					removed++
-				}
-			}
-		}
-	}
-	return removed, nil
+	return m.cleanupRooms("groups", "tmp", maxAge, nil)
 }
 
 // CleanupPrivateHomes deletes isolated per-session private home directories
@@ -1301,89 +1299,7 @@ func (m *Manager) CleanupPrivateHomes(maxAge time.Duration) (int, error) {
 // CleanupPrivateHomesWithFilter deletes expired private home directories while
 // allowing callers to skip protected/active paths via shouldSkip.
 func (m *Manager) CleanupPrivateHomesWithFilter(maxAge time.Duration, shouldSkip func(homePath string) bool) (int, error) {
-	if maxAge <= 0 {
-		return 0, nil
-	}
-	privateRoot := filepath.Join(m.dataDir, "private")
-	kinds, err := os.ReadDir(privateRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	cutoff := time.Now().Add(-maxAge)
-	removed := 0
-	for _, kind := range kinds {
-		if !kind.IsDir() || kind.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		kindDir := filepath.Join(privateRoot, kind.Name())
-		homes, err := os.ReadDir(kindDir)
-		if err != nil {
-			continue
-		}
-		for _, home := range homes {
-			if !home.IsDir() || home.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			homePath := filepath.Join(kindDir, home.Name())
-			if shouldSkip != nil && shouldSkip(homePath) {
-				continue
-			}
-			latest := latestModTime(homePath)
-			if !latest.IsZero() && latest.Before(cutoff) {
-				if err := os.RemoveAll(homePath); err == nil {
-					removed++
-				}
-			}
-		}
-	}
-	return removed, nil
-}
-
-func latestModTime(dir string) time.Time {
-	return latestModTimeBounded(dir, 5, 4096)
-}
-
-func latestModTimeBounded(dir string, maxDepth, maxEntries int) time.Time {
-	var latest time.Time
-	if info, err := os.Lstat(dir); err == nil {
-		latest = info.ModTime()
-	}
-	visited := 0
-	truncated := false
-	var walk func(cur string, depth int)
-	walk = func(cur string, depth int) {
-		entries, err := os.ReadDir(cur)
-		if err != nil {
-			return
-		}
-		for _, e := range entries {
-			visited++
-			if maxEntries > 0 && visited > maxEntries {
-				truncated = true
-				return
-			}
-			if e.Type()&os.ModeSymlink != 0 {
-				continue
-			}
-			if info, err := e.Info(); err == nil && info.ModTime().After(latest) {
-				latest = info.ModTime()
-			}
-			if e.IsDir() && depth < maxDepth {
-				walk(filepath.Join(cur, e.Name()), depth+1)
-				if truncated {
-					return
-				}
-			}
-		}
-	}
-	walk(dir, 1)
-	if truncated {
-		return time.Now()
-	}
-	return latest
+	return m.cleanupRooms("private", "", maxAge, shouldSkip)
 }
 
 func isWindowsReservedName(stem string) bool {
@@ -1436,29 +1352,6 @@ func sanitizeBase(name, fallback string) string {
 		s = "_" + s
 	}
 	return s
-}
-
-func atomicWriteFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
 }
 
 func singleLine(s string) string {

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/manageddir"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -126,8 +127,10 @@ func (a *OpenCodeAdapter) buildEnv(req TurnRequest) (string, map[string]string, 
 			return "", nil, err
 		}
 		work = filepath.Join(home, "work")
-		if err := os.MkdirAll(work, 0700); err != nil {
-			return "", nil, err
+		for _, dir := range []string{work, filepath.Join(home, "config"), filepath.Join(home, "cache"), filepath.Join(home, "state")} {
+			if err := manageddir.Ensure(home, dir); err != nil {
+				return "", nil, err
+			}
 		}
 		permissions, err := buildOpenCodeScopedPermissions(append(append([]string{req.WorkDir, req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)...)
 		if err != nil {

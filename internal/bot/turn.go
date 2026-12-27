@@ -349,8 +349,13 @@ func (b *Bot) executeTurn(
 		finish("error", "工作目录无效。")
 		return
 	}
-	groupDir, err := filepath.Abs(b.ws.GroupDir(msg.ChatID))
-	if err != nil || os.MkdirAll(groupDir, 0700) != nil {
+	layout, err := b.ws.EnsureGroupLayout(msg.ChatID)
+	if err != nil {
+		finish("error", "群目录不可用，请联系管理员检查文件权限和目录链接。")
+		return
+	}
+	groupDir, err := filepath.Abs(layout)
+	if err != nil {
 		finish("error", "群目录不可用。")
 		return
 	}
