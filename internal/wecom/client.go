@@ -16,19 +16,23 @@ import (
 )
 
 const (
-	wsPingInterval   = 30 * time.Second
-	wsMaxMissedPong  = 2
-	wsMaxBackoff     = 30 * time.Second
-	wsAckTimeout     = 6 * time.Second
-	wsPartWaitBudget = 90 * time.Second
-	wsReconnectWait  = 20 * time.Second
-	wsChunkMaxBytes  = 20480 // UTF-8 bytes per Markdown or stream content field
-	wsMaxMessageAge  = 10 * time.Minute
+	wsPingInterval    = 30 * time.Second
+	wsMaxMissedPong   = 2
+	wsMaxBackoff      = 30 * time.Second
+	wsAckTimeout      = 6 * time.Second
+	wsPartWaitBudget  = 90 * time.Second
+	wsReconnectWait   = 20 * time.Second
+	wsChunkMaxBytes   = 20480 // UTF-8 bytes per Markdown or stream content field
+	wsMaxMessageAge   = 10 * time.Minute
+	wsMaxInboundFrame = 2 << 20 // Message metadata; media is downloaded separately.
 )
 
 var (
 	ErrAckTimeout = errors.New("wecom: ack timeout")
-	errOffline    = errors.New("wecom: offline")
+	// ErrReconnected means a callback was replaced BEFORE writing. An
+	// ambiguous write or a missing ACK must never return this sentinel.
+	ErrReconnected = errors.New("wecom: callback belongs to an earlier subscription")
+	errOffline     = errors.New("wecom: offline")
 )
 
 type MessageHandler func(*Client, *IncomingMessage)
@@ -62,6 +66,7 @@ type Client struct {
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	reqSeq        atomic.Int64
+	subscription  atomic.Uint64
 	missedPong    atomic.Int32
 	connected     atomic.Bool
 	kickedByOther atomic.Bool
@@ -96,25 +101,35 @@ func (c *Client) setOnline(on bool) {
 // WaitConnected blocks until the WebSocket is subscribed or maxWait/ctx expires,
 // preventing final replies from being dropped during brief network/VPN reconnects.
 func (c *Client) WaitConnected(ctx context.Context, maxWait time.Duration) error {
-	if c.connected.Load() {
-		return nil
-	}
-	c.onlineMu.Lock()
-	ch := c.onlineCh
-	already := c.connected.Load()
-	c.onlineMu.Unlock()
-	if already {
-		return nil
+	var stopped <-chan struct{}
+	if c.ctx != nil {
+		stopped = c.ctx.Done()
 	}
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
-	select {
-	case <-ch:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return errors.New("wecom: timed out waiting for websocket reconnect")
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.ctx != nil && c.ctx.Err() != nil {
+			return c.ctx.Err()
+		}
+		c.onlineMu.Lock()
+		ch, connected := c.onlineCh, c.connected.Load()
+		c.onlineMu.Unlock()
+		if connected {
+			return nil
+		}
+		select {
+		case <-ch:
+			// Recheck in case a short-lived subscription already closed.
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stopped:
+			return c.ctx.Err()
+		case <-timer.C:
+			return errors.New("wecom: timed out waiting for websocket reconnect")
+		}
 	}
 }
 
@@ -206,15 +221,17 @@ func (c *Client) runOnce() error {
 	}
 
 	c.writeMu.Lock()
+	conn.SetReadLimit(wsMaxInboundFrame)
 	c.conn = conn
 	c.writeMu.Unlock()
 
 	defer func() {
 		c.writeMu.Lock()
+		c.setOnline(false)
 		c.conn = nil
+		c.drainPendingAcks(errors.New("wecom: connection closed"))
 		c.writeMu.Unlock()
 		_ = conn.Close()
-		c.drainPendingAcks(errors.New("wecom: connection closed"))
 	}()
 
 	subReqID := c.nextReqID("aibot_subscribe")
@@ -249,6 +266,7 @@ func (c *Client) runOnce() error {
 	}
 
 	c.missedPong.Store(0)
+	c.subscription.Add(1)
 	c.setOnline(true)
 	c.emitStatus("connected", nil)
 	slog.Info("wecom ws subscribed", "bot", c.opts.Name, "bot_id", maskBotID(c.opts.BotID))
@@ -381,10 +399,11 @@ func (c *Client) handleMsgCallback(frame Frame) {
 		chatID = body.From.UserID
 	}
 	rctx := ReplyContext{
-		ReqID:    frame.Headers.ReqID,
-		ChatID:   chatID,
-		ChatType: body.ChatType,
-		UserID:   body.From.UserID,
+		subscription: c.subscription.Load(),
+		ReqID:        frame.Headers.ReqID,
+		ChatID:       chatID,
+		ChatType:     body.ChatType,
+		UserID:       body.From.UserID,
 	}
 
 	key := [2]string{chatID, body.From.UserID}
@@ -605,6 +624,10 @@ func (c *Client) writeJSON(ctx context.Context, frame any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.writeJSONLocked(ctx, frame)
+}
+
+func (c *Client) writeJSONLocked(ctx context.Context, frame any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -635,6 +658,9 @@ func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, stream
 			return err
 		}
 	}
+	if rctx.subscription != 0 && rctx.subscription != c.subscription.Load() {
+		return ErrReconnected
+	}
 	if !finish || rctx.statusOnly {
 		if !c.Connected() {
 			return errOffline
@@ -664,7 +690,7 @@ func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, stream
 	// Only reset the shared WS on an ambiguous final-frame ACK; a timed-out
 	// progress frame is isolated to its own StreamResponder instead of dropping
 	// every active group on this connection.
-	return c.writeAndWaitAck(ctx, frame, rctx.ReqID, wsAckTimeout, finish && !rctx.statusOnly)
+	return c.writeAndWaitAck(ctx, frame, rctx.ReqID, rctx.subscription, finish && !rctx.statusOnly)
 }
 
 // ReplyText sends a quick single-frame final stream reply.
@@ -710,7 +736,7 @@ func (c *Client) SendMarkdownConfirmed(ctx context.Context, target ReplyContext,
 			},
 		}
 		partCtx, cancel := context.WithTimeout(ctx, wsPartWaitBudget)
-		err := c.writeAndWaitAck(partCtx, frame, reqID, wsAckTimeout, false)
+		err := c.writeAndWaitAck(partCtx, frame, reqID, 0, false)
 		cancel()
 		if err != nil {
 			return i, len(parts), err
@@ -719,31 +745,54 @@ func (c *Client) SendMarkdownConfirmed(ctx context.Context, target ReplyContext,
 	return len(parts), len(parts), nil
 }
 
-func (c *Client) writeAndWaitAck(ctx context.Context, frame any, reqID string, timeout time.Duration, resetOnExpire bool) error {
-	if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
-		return err
-	}
-	ch := make(chan ackResult, 1)
-	if _, busy := c.pendingAcks.LoadOrStore(reqID, ch); busy {
-		return errors.New("wecom: duplicate pending ACK")
-	}
+// Register the ACK and write under one lock. A reconnect cannot drain
+// the registration for one connection and send its frame on another.
+func (c *Client) writePending(ctx context.Context, frame any, reqID string, subscription uint64, ch chan ackResult) (*websocket.Conn, error) {
 	c.writeMu.Lock()
-	original := c.conn
-	c.writeMu.Unlock()
-	if err := c.writeJSON(ctx, frame); err != nil {
-		c.pendingAcks.Delete(reqID)
-		return err
+	defer c.writeMu.Unlock()
+	if c.conn == nil || !c.Connected() {
+		return nil, errOffline
 	}
-	timer := time.NewTimer(timeout)
+	if subscription != 0 && subscription != c.subscription.Load() {
+		return nil, ErrReconnected
+	}
+	if _, busy := c.pendingAcks.LoadOrStore(reqID, ch); busy {
+		return nil, errors.New("wecom: duplicate pending ACK")
+	}
+	if err := c.writeJSONLocked(ctx, frame); err != nil {
+		c.pendingAcks.CompareAndDelete(reqID, ch)
+		return nil, err
+	}
+	return c.conn, nil
+}
+
+func (c *Client) writeAndWaitAck(ctx context.Context, frame any, reqID string, subscription uint64, resetOnExpire bool) error {
+	ch := make(chan ackResult, 1)
+	var original *websocket.Conn
+	for {
+		if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
+			return err
+		}
+		var err error
+		original, err = c.writePending(ctx, frame, reqID, subscription, ch)
+		if errors.Is(err, errOffline) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		break
+	}
+	timer := time.NewTimer(wsAckTimeout)
 	defer timer.Stop()
 	select {
 	case res := <-ch:
 		return res.err
 	case <-ctx.Done():
-		c.expireAck(reqID, original, resetOnExpire)
+		c.expireAck(reqID, ch, original, resetOnExpire)
 		return ctx.Err()
 	case <-timer.C:
-		c.expireAck(reqID, original, resetOnExpire)
+		c.expireAck(reqID, ch, original, resetOnExpire)
 		return ErrAckTimeout
 	}
 }
@@ -799,8 +848,10 @@ func (m *IncomingMessage) LoadMedia(ctx context.Context) error {
 // Progress and final frames share the callback req_id. Reset the connection
 // only when requested (e.g., an ambiguous final-frame ACK); non-critical
 // progress timeouts detach only their own StreamResponder to proactive send.
-func (c *Client) expireAck(id string, original *websocket.Conn, resetConn bool) {
-	c.pendingAcks.Delete(id)
+func (c *Client) expireAck(id string, ch chan ackResult, original *websocket.Conn, resetConn bool) {
+	if !c.pendingAcks.CompareAndDelete(id, ch) {
+		return
+	}
 	if !resetConn || strings.HasPrefix(id, "aibot_send_msg_") {
 		return
 	}

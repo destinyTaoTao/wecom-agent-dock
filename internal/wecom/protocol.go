@@ -134,11 +134,12 @@ type EventCallbackBody struct {
 }
 
 type ReplyContext struct {
-	statusOnly bool // best-effort status seal, never a final answer
-	ReqID      string
-	ChatID     string
-	ChatType   string
-	UserID     string
+	subscription uint64 // Connection that delivered this callback. Zero in standalone transports.
+	statusOnly   bool   // best-effort status seal, never a final answer
+	ReqID        string
+	ChatID       string
+	ChatType     string
+	UserID       string
 }
 
 type MediaAttachment struct {

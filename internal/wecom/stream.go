@@ -77,7 +77,7 @@ func defaultStreamConfig(progressInterval time.Duration, enableFeedback bool) St
 //   - Emits immediate progress placeholder with feedback_id on frame #1
 //   - Throttles live stage updates within WeCom's outbound quota
 //   - Seals the stream bubble at the configured cutoff (within WeCom's 10-minute window)
-//     and delivers late or >18KB answers via ACK-confirmed proactive messages
+//     and delivers late or oversized answers via ACK-confirmed proactive messages
 type StreamResponder struct {
 	wire                sync.Mutex // serialize progress, timed detach and final ACK on one req_id
 	mu                  sync.Mutex
@@ -281,6 +281,11 @@ func (s *StreamResponder) sendProgressNow() {
 	if s.done || s.detached {
 		return
 	}
+	if errors.Is(err, ErrReconnected) {
+		s.detached = true
+		s.streamClosed = true
+		return
+	}
 	// After an uncertain write assume the bubble may have opened and seal it.
 	if errors.Is(err, errThrottled) || errors.Is(err, errOffline) {
 		slog.Debug("wecom progress frame skipped", "stream", s.streamID, "err", err)
@@ -408,17 +413,7 @@ func (s *StreamResponder) Finish(parent context.Context, content string) (delive
 			}
 			cancel()
 		}
-		out := content
-		if detached {
-			prefix := s.Tag()
-			if s.cfg.MentionDetached && s.cfg.MentionPrefix != "" {
-				prefix = s.cfg.MentionPrefix + prefix
-			}
-			out = prependMention(prefix, out)
-		} else if s.cfg.MentionInline && s.cfg.MentionPrefix != "" {
-			out = prependMention(s.cfg.MentionPrefix, out)
-		}
-		return false, s.sendProactive(parent, out)
+		return false, s.sendFinalMarkdown(parent, content, detached)
 	}
 
 	ctx, cancel := context.WithTimeout(parent, DefaultReplyTimeout)
@@ -429,9 +424,29 @@ func (s *StreamResponder) Finish(parent context.Context, content string) (delive
 		out = prependMention(s.cfg.MentionPrefix, out)
 	}
 	if err := s.transport.ReplyStreamFrame(ctx, s.rctx, s.streamID, out, true, attachFB); err != nil {
+		if errors.Is(err, ErrReconnected) && parent.Err() == nil {
+			s.mu.Lock()
+			s.detached = true
+			s.streamClosed = true
+			s.mu.Unlock()
+			return false, s.sendFinalMarkdown(parent, content, true)
+		}
 		return false, err
 	}
 	return true, nil
+}
+
+func (s *StreamResponder) sendFinalMarkdown(parent context.Context, out string, detached bool) error {
+	if detached {
+		prefix := s.Tag()
+		if s.cfg.MentionDetached && s.cfg.MentionPrefix != "" {
+			prefix = s.cfg.MentionPrefix + prefix
+		}
+		out = prependMention(prefix, out)
+	} else if s.cfg.MentionInline && s.cfg.MentionPrefix != "" {
+		out = prependMention(s.cfg.MentionPrefix, out)
+	}
+	return s.sendProactive(parent, out)
 }
 
 func (s *StreamResponder) sendProactive(parent context.Context, out string) error {

@@ -956,7 +956,12 @@ func (b *Bot) quickReply(ctx context.Context, tr wecom.Transport, rctx wecom.Rep
 	}
 	id := fmt.Sprintf("cmd_%d", time.Now().UnixNano())
 	if err := tr.ReplyStreamFrame(c, rctx, id, content, true, false); err != nil {
-		slog.Warn("quick reply failed", "chat_id", rctx.ChatID, "err", err)
+		if errors.Is(err, wecom.ErrReconnected) && c.Err() == nil {
+			_, _, err = tr.SendMarkdownConfirmed(c, rctx, content, "")
+		}
+		if err != nil {
+			slog.Warn("quick reply failed", "chat_id", rctx.ChatID, "err", err)
+		}
 	}
 }
 
