@@ -141,35 +141,42 @@ func ParseContentDispositionFilename(h string) string {
 	}
 	lower := strings.ToLower(h)
 	if idx := strings.Index(lower, "filename*="); idx >= 0 {
-		val := strings.TrimSpace(h[idx+len("filename*="):])
-		if semi := strings.IndexByte(val, ';'); semi >= 0 {
-			val = strings.TrimSpace(val[:semi])
-		}
-		if after, ok := strings.CutPrefix(val, "UTF-8''"); ok {
-			if dec, err := url.QueryUnescape(after); err == nil {
-				return sanitizeFilename(dec)
+		val := extractCDParamValue(h[idx+len("filename*="):])
+		if q1 := strings.IndexByte(val, '\''); q1 >= 0 {
+			if q2 := strings.IndexByte(val[q1+1:], '\''); q2 >= 0 {
+				charset := strings.TrimSpace(val[:q1])
+				encoded := val[q1+1+q2+1:]
+				if strings.EqualFold(charset, "utf-8") || strings.EqualFold(charset, "utf8") {
+					if dec, err := url.PathUnescape(encoded); err == nil {
+						return sanitizeFilename(dec)
+					}
+					return sanitizeFilename(encoded)
+				}
 			}
-			return sanitizeFilename(after)
-		}
-		if after, ok := strings.CutPrefix(val, "utf-8''"); ok {
-			if dec, err := url.QueryUnescape(after); err == nil {
-				return sanitizeFilename(dec)
-			}
-			return sanitizeFilename(after)
 		}
 	}
 	if idx := strings.Index(lower, "filename="); idx >= 0 {
-		val := strings.TrimSpace(h[idx+len("filename="):])
-		if semi := strings.IndexByte(val, ';'); semi >= 0 {
-			val = strings.TrimSpace(val[:semi])
-		}
-		val = strings.Trim(val, `"`)
-		if dec, err := url.QueryUnescape(val); err == nil {
+		val := extractCDParamValue(h[idx+len("filename="):])
+		if dec, err := url.PathUnescape(val); err == nil {
 			return sanitizeFilename(dec)
 		}
 		return sanitizeFilename(val)
 	}
 	return ""
+}
+
+func extractCDParamValue(rest string) string {
+	val := strings.TrimSpace(rest)
+	if strings.HasPrefix(val, `"`) {
+		if end := strings.IndexByte(val[1:], '"'); end >= 0 {
+			return val[1 : 1+end]
+		}
+		return strings.Trim(val, `"`)
+	}
+	if semi := strings.IndexByte(val, ';'); semi >= 0 {
+		val = strings.TrimSpace(val[:semi])
+	}
+	return strings.Trim(val, `"`)
 }
 
 func sanitizeFilename(name string) string {
@@ -254,18 +261,23 @@ func downloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string, o
 
 		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
 		tr.DialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
-			if !redirectedFromPublic.Load() || isProxyAddr(addr) {
+			if isProxyAddr(addr) {
 				return dialer.DialContext(dialCtx, network, addr)
 			}
+			strictRedirect := redirectedFromPublic.Load()
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				return nil, err
 			}
-			if isLocalhostName(host) {
+			if strictRedirect && isLocalhostName(host) {
 				return nil, fmt.Errorf("wecom: refusing media dial to restricted host %q", host)
 			}
+			blockedAddr := isAlwaysBlockedMediaAddr
+			if strictRedirect {
+				blockedAddr = isRestrictedAddr
+			}
 			if parsed, err := netip.ParseAddr(host); err == nil {
-				if isRestrictedAddr(parsed) {
+				if blockedAddr(parsed) {
 					return nil, fmt.Errorf("wecom: refusing media dial to restricted IP %q", host)
 				}
 				return dialer.DialContext(dialCtx, network, addr)
@@ -277,13 +289,13 @@ func downloadMedia(ctx context.Context, mediaURL, aesKey, fallbackName string, o
 			var allowed []netip.Addr
 			for _, ip := range ips {
 				a, ok := netip.AddrFromSlice(ip.IP)
-				if !ok || isRestrictedAddr(a) {
+				if !ok || blockedAddr(a) {
 					return nil, fmt.Errorf("wecom: refusing media dial to restricted IP %s for host %q", ip.IP.String(), host)
 				}
 				allowed = append(allowed, a.Unmap())
 			}
 			if len(allowed) == 0 {
-				return nil, fmt.Errorf("wecom: no public addresses for host %q", host)
+				return nil, fmt.Errorf("wecom: no allowed addresses for host %q", host)
 			}
 			var lastErr error
 			for _, ip := range allowed {
@@ -399,12 +411,23 @@ func validateMediaURL(rawURL string, allowAnyHTTP bool) (*url.URL, error) {
 		return nil, fmt.Errorf("wecom: unsupported media URL scheme %q", u.Scheme)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		a := addr.Unmap()
-		if addr.Zone() != "" || a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsInterfaceLocalMulticast() || a.IsMulticast() || a.IsUnspecified() {
+		if isAlwaysBlockedMediaAddr(addr) {
 			return nil, fmt.Errorf("wecom: refusing media URL targeting restricted IP %q", host)
 		}
 	}
 	return u, nil
+}
+
+func isAlwaysBlockedMediaAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	a := addr.Unmap()
+	return a.IsLinkLocalUnicast() ||
+		a.IsLinkLocalMulticast() ||
+		a.IsInterfaceLocalMulticast() ||
+		a.IsMulticast() ||
+		a.IsUnspecified()
 }
 
 func canonicalProxyAddr(u *url.URL) string {

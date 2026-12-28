@@ -348,6 +348,15 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleInitCommand(ctx, msg, cmd.arg)
 	case "/sync":
 		return b.handleSyncCommand(ctx, msg)
+	case "/dir":
+		room := b.room(msg.ChatID)
+		room.mu.Lock()
+		reply := b.handleDirCommand(msg, cmd.arg)
+		room.mu.Unlock()
+		if strings.TrimSpace(cmd.arg) != "" {
+			b.tryPruneUnusedWorktrees(ctx, msg.ChatID)
+		}
+		return reply
 	}
 
 	room := b.room(msg.ChatID)
@@ -375,8 +384,6 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleRoleCommand(msg, cmd.arg)
 	case "/env":
 		return b.handleEnvCommand(msg, cmd.arg)
-	case "/dir":
-		return b.handleDirCommand(msg, cmd.arg)
 	case "/allow":
 		return b.handleAccessListCommand(msg, cmd.arg, true)
 	case "/deny":

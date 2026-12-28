@@ -21,7 +21,7 @@ const (
 	wsMaxBackoff      = 30 * time.Second
 	wsAckTimeout      = 6 * time.Second
 	wsPartWaitBudget  = 90 * time.Second
-	wsReconnectWait   = 20 * time.Second
+	wsReconnectWait   = 40 * time.Second
 	wsChunkMaxBytes   = 20480 // UTF-8 bytes per Markdown or stream content field
 	wsMaxMessageAge   = 10 * time.Minute
 	wsMaxInboundFrame = 2 << 20 // Message metadata; media is downloaded separately.
@@ -32,7 +32,9 @@ var (
 	// ErrReconnected means a callback was replaced BEFORE writing. An
 	// ambiguous write or a missing ACK must never return this sentinel.
 	ErrReconnected = errors.New("wecom: callback belongs to an earlier subscription")
-	errOffline     = errors.New("wecom: offline")
+	// ErrReconnectTimeout means WaitConnected timed out BEFORE writing any frame.
+	ErrReconnectTimeout = errors.New("wecom: timed out waiting for websocket reconnect")
+	errOffline          = errors.New("wecom: offline")
 )
 
 type MessageHandler func(*Client, *IncomingMessage)
@@ -128,7 +130,7 @@ func (c *Client) WaitConnected(ctx context.Context, maxWait time.Duration) error
 		case <-stopped:
 			return c.ctx.Err()
 		case <-timer.C:
-			return errors.New("wecom: timed out waiting for websocket reconnect")
+			return ErrReconnectTimeout
 		}
 	}
 }
@@ -650,16 +652,23 @@ func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, stream
 	if rctx.ReqID == "" || streamID == "" || content == "" {
 		return errors.New("wecom: invalid stream reply parameters")
 	}
-	if finish && !rctx.statusOnly {
+	if rctx.subscription != 0 && (!c.Connected() || rctx.subscription != c.subscription.Load()) {
+		return ErrReconnected
+	}
+	waitReconnect := finish && !rctx.statusOnly
+	if waitReconnect {
 		if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
 			return err
 		}
-	}
-	if rctx.subscription != 0 && rctx.subscription != c.subscription.Load() {
-		return ErrReconnected
+		if rctx.subscription != 0 && rctx.subscription != c.subscription.Load() {
+			return ErrReconnected
+		}
 	}
 	if !finish || rctx.statusOnly {
 		if !c.Connected() {
+			if rctx.subscription != 0 {
+				return ErrReconnected
+			}
 			return errOffline
 		}
 		if !c.pacer.TryProgress(rctx.conversationID()) {
@@ -687,7 +696,7 @@ func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, stream
 	// Only reset the shared WS on an ambiguous final-frame ACK; a timed-out
 	// progress frame is isolated to its own StreamResponder instead of dropping
 	// every active group on this connection.
-	return c.writeAndWaitAck(ctx, frame, rctx.ReqID, rctx.subscription, finish && !rctx.statusOnly)
+	return c.writeAndWaitAck(ctx, frame, rctx.ReqID, rctx.subscription, waitReconnect, waitReconnect)
 }
 
 // ReplyText sends a quick single-frame final stream reply.
@@ -733,7 +742,7 @@ func (c *Client) SendMarkdownConfirmed(ctx context.Context, target ReplyContext,
 			},
 		}
 		partCtx, cancel := context.WithTimeout(ctx, wsPartWaitBudget)
-		err := c.writeAndWaitAck(partCtx, frame, reqID, 0, false)
+		err := c.writeAndWaitAck(partCtx, frame, reqID, 0, true, false)
 		cancel()
 		if err != nil {
 			return i, len(parts), err
@@ -748,6 +757,9 @@ func (c *Client) writePending(ctx context.Context, frame any, reqID string, subs
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.conn == nil || !c.Connected() {
+		if subscription != 0 {
+			return nil, ErrReconnected
+		}
 		return nil, errOffline
 	}
 	if subscription != 0 && subscription != c.subscription.Load() {
@@ -763,16 +775,18 @@ func (c *Client) writePending(ctx context.Context, frame any, reqID string, subs
 	return c.conn, nil
 }
 
-func (c *Client) writeAndWaitAck(ctx context.Context, frame any, reqID string, subscription uint64, resetOnExpire bool) error {
+func (c *Client) writeAndWaitAck(ctx context.Context, frame any, reqID string, subscription uint64, waitReconnect, resetOnExpire bool) error {
 	ch := make(chan ackResult, 1)
 	var original *websocket.Conn
 	for {
-		if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
-			return err
+		if waitReconnect {
+			if err := c.WaitConnected(ctx, wsReconnectWait); err != nil {
+				return err
+			}
 		}
 		var err error
 		original, err = c.writePending(ctx, frame, reqID, subscription, ch)
-		if errors.Is(err, errOffline) {
+		if errors.Is(err, errOffline) && waitReconnect {
 			continue
 		}
 		if err != nil {

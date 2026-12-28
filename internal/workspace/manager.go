@@ -25,6 +25,7 @@ const (
 	maxContextDocNames     = 20
 	maxInspectCacheEntries = 256
 	maxShortCommitEntries  = 512
+	maxSanitizeBaseBytes   = 120
 )
 
 type worktreeInspectKey struct {
@@ -163,13 +164,16 @@ func (m *Manager) AdminDisplayName() string {
 	return name
 }
 
-func (m *Manager) lockForChat(chatID string) *sync.Mutex {
+func (m *Manager) lockForKey(key string) *sync.Mutex {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	lk, ok := m.syncLocks[chatID]
+	if m.syncLocks == nil {
+		m.syncLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := m.syncLocks[key]
 	if !ok {
 		lk = &sync.Mutex{}
-		m.syncLocks[chatID] = lk
+		m.syncLocks[key] = lk
 	}
 	return lk
 }
@@ -927,9 +931,12 @@ func validateWorktreeCommit(ctx context.Context, repo, dir string) (string, erro
 }
 
 func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch string, last int64, ttl time.Duration, force bool) (SyncResult, error) {
-	lk := m.lockForChat(chatID)
-	lk.Lock()
-	defer lk.Unlock()
+	// Lock hierarchy: always acquire worktree-dir lock before source-repo lock,
+	// so two groups sharing one repo serialize on Git repo locks while one group
+	// syncing multiple distinct repos runs in parallel.
+	dirLock := m.lockForKey("dir:" + normalizeCachePath(dir))
+	dirLock.Lock()
+	defer dirLock.Unlock()
 	var empty SyncResult
 	if dir != m.WorktreeDir(chatID) && dir != m.branchDir(chatID, repo, branch) {
 		return empty, errors.New("工作树路径与项目绑定不符")
@@ -970,6 +977,26 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 	} else if !os.IsNotExist(err) {
 		return empty, err
 	}
+
+	repoLockKey := existingMeta.repoCommonDir
+	if repoLockKey == "" {
+		if cd, _, rerr := m.resolveRepoCommonDir(ctx, repo); rerr == nil && cd != "" {
+			repoLockKey = cd
+		} else {
+			repoLockKey = repo
+		}
+	}
+	repoLock := m.lockForKey("repo:" + normalizeCachePath(repoLockKey))
+	repoLock.Lock()
+	repoLocked := true
+	unlockRepo := func() {
+		if repoLocked {
+			repoLock.Unlock()
+			repoLocked = false
+		}
+	}
+	defer unlockRepo()
+
 	ref := "refs/heads/" + branch
 	remotes, err := m.execGit(ctx, repo, "remote")
 	if err != nil {
@@ -995,6 +1022,7 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 	hash = strings.ToLower(strings.TrimSpace(hash))
 
 	if exists && existingMeta.headSHA == hash {
+		unlockRepo()
 		// Worktree is already verified clean and detached at the exact target commit;
 		// skip redundant `git checkout --detach`.
 		fullHash, res := m.currentCommitInfoFull(ctx, dir, ref)
@@ -1011,9 +1039,14 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 
 	m.InvalidateWorktreeCache(dir)
 	if exists {
+		unlockRepo()
 		_, err = m.execGit(ctx, dir, "checkout", "--detach", hash)
 	} else {
 		_, err = m.execGit(ctx, repo, "worktree", "add", "--detach", dir, hash)
+		if err != nil {
+			m.cleanupFailedNewWorktree(repo, dir)
+		}
+		unlockRepo()
 	}
 	if err != nil {
 		m.InvalidateWorktreeCache(dir)
@@ -1021,24 +1054,213 @@ func (m *Manager) SyncWorktree(ctx context.Context, chatID, repo, dir, branch st
 	}
 	fullHash, res := m.currentCommitInfoFull(ctx, dir, ref)
 	if !strings.EqualFold(fullHash, hash) {
+		if !exists {
+			repoLock.Lock()
+			repoLocked = true
+			m.cleanupFailedNewWorktree(repo, dir)
+			unlockRepo()
+		}
 		m.InvalidateWorktreeCache(dir)
 		return empty, errors.New("工作树提交校验失败")
 	}
 	if res.Commit == "" {
+		if !exists {
+			repoLock.Lock()
+			repoLocked = true
+			m.cleanupFailedNewWorktree(repo, dir)
+			unlockRepo()
+		}
 		m.InvalidateWorktreeCache(dir)
 		return empty, errors.New("工作树提交不可读")
 	}
 	res.Synced = true
 	freshMeta, err := m.validateWorktreeFull(ctx, repo, dir)
 	if err != nil {
+		if !exists {
+			repoLock.Lock()
+			repoLocked = true
+			m.cleanupFailedNewWorktree(repo, dir)
+			unlockRepo()
+		}
 		return empty, err
 	}
 	if freshMeta.headSHA != hash {
+		if !exists {
+			repoLock.Lock()
+			repoLocked = true
+			m.cleanupFailedNewWorktree(repo, dir)
+			unlockRepo()
+		}
 		return empty, errors.New("工作树提交已变化，请重新同步")
 	}
 	m.storeShortCommit(freshMeta.repoCommonDir, hash, res.Commit)
 	m.storeWorktreeCache(repo, dir, branch, freshMeta, res.Commit)
 	return res, nil
+}
+
+// cleanupFailedNewWorktree removes a partial worktree directory created during a
+// failed `git worktree add` so future /init or /sync retries are not bricked.
+// Caller must hold both dirLock and repoLock, and dir must not have existed before.
+func (m *Manager) cleanupFailedNewWorktree(repo, dir string) {
+	m.InvalidateWorktreeCache(dir)
+	if parent, err := manageddir.Open(m.dataDir, filepath.Dir(dir), false); err == nil {
+		_ = parent.RemoveAll(filepath.Base(dir))
+		_ = parent.Close()
+	}
+	pruneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = m.execGit(pruneCtx, repo, "worktree", "prune")
+}
+
+// CleanBranchWorktree cleans the managed detached worktree for (chatID, repo, branch) if present.
+func (m *Manager) CleanBranchWorktree(ctx context.Context, chatID, repo, branch string) error {
+	return m.CleanManagedWorktree(ctx, chatID, repo, m.branchDir(chatID, repo, branch), branch)
+}
+
+// CleanManagedWorktree resets untracked/modified files inside a verified,
+// bot-managed detached worktree (e.g. left behind by native-mode tool execution).
+// It refuses non-managed paths, source repos, mismatched repos, and named branches.
+func (m *Manager) CleanManagedWorktree(ctx context.Context, chatID, repo, dir, branch string) error {
+	dirLock := m.lockForKey("dir:" + normalizeCachePath(dir))
+	dirLock.Lock()
+	defer dirLock.Unlock()
+	if dir != m.branchDir(chatID, repo, branch) {
+		return errors.New("仅允许清理托管 detached worktree")
+	}
+	st, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if st.Mode().Type() != os.ModeDir {
+		return errors.New("工作树不是普通目录")
+	}
+	meta, err := m.readWorktreeMeta(ctx, repo, dir)
+	if err != nil {
+		return err
+	}
+	if err := m.validateWorktreeStatus(ctx, dir, meta); err == nil {
+		return nil
+	}
+	m.InvalidateWorktreeCache(dir)
+	if _, err := m.execGit(ctx, dir, "reset", "--hard", "--quiet", "HEAD"); err != nil {
+		return err
+	}
+	if _, err := m.execGit(ctx, dir, "clean", "-ffdx", "-q"); err != nil {
+		return err
+	}
+	return m.validateWorktreeStatus(ctx, dir, meta)
+}
+
+// PruneGroupWorktrees removes superseded detached worktrees under
+// groups/<chat>/worktrees/ that are not listed in keepDirs and prunes their
+// source repositories' .git/worktrees metadata.
+func (m *Manager) PruneGroupWorktrees(ctx context.Context, chatID string, keepDirs []string) int {
+	wtRoot := filepath.Join(m.GroupDir(chatID), "worktrees")
+	root, err := manageddir.Open(m.dataDir, wtRoot, false)
+	if err != nil {
+		return 0
+	}
+	defer root.Close()
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return 0
+	}
+	keep := make(map[string]struct{}, len(keepDirs))
+	for _, d := range keepDirs {
+		if norm := normalizeCachePath(d); norm != "" {
+			keep[norm] = struct{}{}
+		}
+	}
+	removed := 0
+	pruneRepos := make(map[string]string)
+	for _, e := range entries {
+		name := e.Name()
+		if e.Type() != os.ModeDir || !isManagedWorktreeDirName(name) {
+			continue
+		}
+		childPath := filepath.Join(wtRoot, name)
+		normChild := normalizeCachePath(childPath)
+		if _, ok := keep[normChild]; ok {
+			continue
+		}
+		dirLock := m.lockForKey("dir:" + normChild)
+		dirLock.Lock()
+		canRemove, commonDir := inspectRemovableWorktree(childPath)
+		if canRemove {
+			m.InvalidateWorktreeCache(childPath)
+			if rmErr := root.RemoveAll(name); rmErr == nil {
+				removed++
+				if commonDir != "" {
+					pruneRepos[normalizeCachePath(commonDir)] = commonDir
+				}
+			}
+		}
+		dirLock.Unlock()
+	}
+	if len(pruneRepos) > 0 {
+		pruneCtx := ctx
+		if pruneCtx == nil || pruneCtx.Err() != nil {
+			pruneCtx = context.Background()
+		}
+		pruneCtx, cancel := context.WithTimeout(pruneCtx, 5*time.Second)
+		defer cancel()
+		for normKey, commonDir := range pruneRepos {
+			repoLock := m.lockForKey("repo:" + normKey)
+			repoLock.Lock()
+			_, _ = m.execGit(pruneCtx, commonDir, "worktree", "prune")
+			repoLock.Unlock()
+		}
+	}
+	return removed
+}
+
+func isManagedWorktreeDirName(name string) bool {
+	if len(name) != 24 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func inspectRemovableWorktree(dir string) (bool, string) {
+	gitFile := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(gitFile)
+	if errors.Is(err, os.ErrNotExist) {
+		entries, rerr := os.ReadDir(dir)
+		return rerr == nil && len(entries) == 0, ""
+	}
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > 64*1024 {
+		return false, ""
+	}
+	raw, err := os.ReadFile(gitFile)
+	if err != nil {
+		return false, ""
+	}
+	gitDir, ok := parseGitDirFile(dir, raw)
+	if !ok {
+		return false, ""
+	}
+	commonDir, _, ok := readCommonDirFromGitDir(gitDir)
+	if !ok {
+		return false, ""
+	}
+	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return false, ""
+	}
+	head := strings.TrimSpace(string(headRaw))
+	if strings.HasPrefix(head, "ref:") || !isHexSHA(head) {
+		return false, ""
+	}
+	return true, commonDir
 }
 
 func (m *Manager) currentCommitInfoFull(ctx context.Context, gitDir, ref string) (string, SyncResult) {
@@ -1307,9 +1529,15 @@ func sanitizeBase(name, fallback string) string {
 			}
 		}
 	}
-	s := strings.TrimLeft(b.String(), " ")
+	s := strings.TrimLeft(b.String(), ". ")
 	s = strings.TrimRight(s, ". ")
 	if !hasSafeChar || s == "" || s == "." || s == ".." || strings.Trim(s, "._ ") == "" {
+		return fallback
+	}
+	s = capBaseBytes(s, maxSanitizeBaseBytes)
+	s = strings.TrimLeft(s, ". ")
+	s = strings.TrimRight(s, ". ")
+	if s == "" || s == "." || s == ".." || strings.Trim(s, "._ ") == "" {
 		return fallback
 	}
 	stem := s
@@ -1320,6 +1548,40 @@ func sanitizeBase(name, fallback string) string {
 		s = "_" + s
 	}
 	return s
+}
+
+func capBaseBytes(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	ext := path.Ext(s)
+	if len(ext) > 24 || len(ext) >= limit {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(s, ext)
+	maxStem := limit - len(ext)
+	if maxStem <= 0 {
+		return cutUTF8Bytes(s, limit)
+	}
+	cut := strings.TrimRight(cutUTF8Bytes(stem, maxStem), ". ")
+	if cut == "" {
+		return cutUTF8Bytes(s, limit)
+	}
+	return cut + ext
+}
+
+func cutUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		n = i
+	}
+	return s[:n]
 }
 
 func singleLine(s string) string {
@@ -1360,6 +1622,28 @@ func (m *Manager) InspectWorktree(ctx context.Context, repo, dir, branch string)
 	}
 	if freshMeta, ferr := m.readWorktreeMeta(ctx, repo, dir); ferr == nil && freshMeta.headSHA == meta.headSHA {
 		m.storeWorktreeCache(repo, dir, branch, freshMeta, commit)
+	}
+	return SyncResult{Commit: commit, Ref: branch}, nil
+}
+
+// InspectWorktreeAllowDirty verifies structural detached-HEAD identity and
+// source repository ownership without rejecting untracked/modified files left
+// by concurrent native-mode turns.
+func (m *Manager) InspectWorktreeAllowDirty(ctx context.Context, repo, dir, branch string) (SyncResult, error) {
+	if err := ctx.Err(); err != nil {
+		return SyncResult{}, err
+	}
+	meta, err := m.readWorktreeMeta(ctx, repo, dir)
+	if err != nil {
+		m.InvalidateWorktreeCache(dir)
+		return SyncResult{}, err
+	}
+	commit, err := m.resolveShortCommit(ctx, dir, meta)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	if commit == "" {
+		return SyncResult{}, errors.New("Git 提交不可读")
 	}
 	return SyncResult{Commit: commit, Ref: branch}, nil
 }

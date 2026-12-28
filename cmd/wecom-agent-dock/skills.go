@@ -56,6 +56,21 @@ func cmdSkills(args []string, w io.Writer) int {
 			fmt.Fprintln(w, "-pack 和 -inspect 用于受控技能。要单独检查技能包，请去掉 -config 和 -env。")
 			return 2
 		}
+		if len(cfg.ReadOnlyMCP) > 0 {
+			issues := 0
+			for _, name := range slices.Sorted(maps.Keys(cfg.ReadOnlyMCP)) {
+				server := cfg.ReadOnlyMCP[name]
+				if err := server.Validate(name); err != nil {
+					issues++
+					fmt.Fprintln(w, "[!] MCP", err)
+					continue
+				}
+				fmt.Fprintf(w, "[ok] MCP %s  %d 个工具\n", name, len(server.Tools))
+			}
+			if issues > 0 {
+				return 1
+			}
+		}
 		return 0
 	}
 	if *inspect != "" {

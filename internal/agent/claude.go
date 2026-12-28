@@ -146,7 +146,9 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 	seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
 	addDirs := append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)
 	if req.nativeGroup() {
-		addDirs = nil
+		// Grant access to group docs/attachments and extra bound repos without
+		// injecting staged SkillDirs (native CLIs discover host skills themselves).
+		addDirs = append([]string{req.GroupDir}, req.ExtraDirs...)
 	} else if req.scoped() {
 		addDirs = nil
 		if req.trustedOperator() {
@@ -2029,6 +2031,9 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 				}
 				if !isSubagent {
 					flushRun("")
+					if d.pem.state.inPEM || d.pem.state.pending == "" {
+						d.segmentStartState = d.pem.state
+					}
 				}
 			}
 		}
@@ -2056,6 +2061,19 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 		}
 		if isErr {
 			d.hasResultErr = true
+			if strings.TrimSpace(d.resultErrRaw) == "" {
+				if errs, ok := evt["errors"].([]any); ok {
+					var parts []string
+					for _, item := range errs {
+						if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+							parts = append(parts, strings.TrimSpace(s))
+						}
+					}
+					if len(parts) > 0 {
+						d.resultErrRaw = strings.Join(parts, "; ")
+					}
+				}
+			}
 		}
 		d.finalize()
 		return true, d.finalErr()

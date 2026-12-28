@@ -426,6 +426,8 @@ func setupLogging(cfg *config.Config) func() {
 	if w, err := observability.NewRotatingFileWriter(logFile, cfg.Logging.MaxSizeMB, cfg.Logging.MaxBackups); err == nil {
 		rot = w
 		writers = append(writers, rot)
+	} else {
+		fmt.Fprintf(os.Stderr, "[WARN] 无法打开日志文件 %s：%v（仅输出到标准输出）\n", logFile, err)
 	}
 	handler := slog.NewTextHandler(io.MultiWriter(writers...), &slog.HandlerOptions{Level: level})
 	slog.SetDefault(slog.New(handler))

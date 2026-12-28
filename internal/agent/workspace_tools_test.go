@@ -321,3 +321,26 @@ func TestNativeSkillLinksAndPersonalJournalBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkspaceToolsForwardSlashAttachments(t *testing.T) {
+	base := t.TempDir()
+	group := filepath.Join(base, "data", "groups", "slash")
+	png := putFixture(t, filepath.Join(group, "tmp", "msg-1", "pic.png"), "\x89PNG\r\n\x1a\nfixture")
+	docx := putFixture(t, filepath.Join(group, "tmp", "msg-1", "spec.docx"), testWord(t, `<w:document xmlns:w="urn:sample"><w:body><w:p><w:r><w:t>需求正文内容</w:t></w:r></w:p></w:body></w:document>`))
+	req := TurnRequest{
+		WorkDir:     filepath.Join(base, "project"),
+		GroupDir:    group,
+		SessionKey:  "slash:u:claude",
+		ImagePaths:  []string{png},
+		FilePaths:   []string{docx},
+		PromptInput: PromptInput{IsGroup: true},
+	}
+	scope := req.readScope("")
+	if _, mime, err := scope.attachmentImage(filepath.ToSlash(png)); err != nil || mime != "image/png" {
+		t.Fatalf("attachmentImage with forward slashes failed: mime=%q err=%v", mime, err)
+	}
+	got, err := scope.read(t.Context(), map[string]string{"path": filepath.ToSlash(docx)})
+	if err != nil || !strings.Contains(got, "需求正文内容") {
+		t.Fatalf("read .docx attachment with forward slashes failed: got=%q err=%v", got, err)
+	}
+}

@@ -119,4 +119,22 @@ func TestSkillsExplainsNativeDiscoveryWithoutReadingPack(t *testing.T) {
 	if rc := cmdSkills([]string{"-config", cfg, "-env", "sandbox"}, &out); rc != 0 || !strings.Contains(out.String(), "native-full") || !strings.Contains(out.String(), "无需") || strings.Contains(out.String(), "MCP=0") || !strings.Contains(out.String(), "写入") {
 		t.Fatalf("missing discovery warning %d %s", rc, out.String())
 	}
+
+	// Hybrid config (native-full + read_only_mcp for member DMs or admin injection) must still validate ReadOnlyMCP.
+	hybridBad := filepath.Join(t.TempDir(), "hybrid-bad.yaml")
+	if err := os.WriteFile(hybridBad, []byte("group_mode: native-full\ndm_policy: open\nread_only_mcp:\n  bad: {url: 'http://remote.example.invalid/mcp', tools: [read]}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if rc := cmdSkills([]string{"-config", hybridBad}, &out); rc != 1 || !strings.Contains(out.String(), "[!] MCP") {
+		t.Fatalf("expected invalid ReadOnlyMCP to fail under native-full hybrid config: rc=%d out=%s", rc, out.String())
+	}
+	hybridOK := filepath.Join(t.TempDir(), "hybrid-ok.yaml")
+	if err := os.WriteFile(hybridOK, []byte("group_mode: native-full\ndm_policy: open\nread_only_mcp:\n  ok: {url: 'http://127.0.0.1:8801/mcp', tools: [read]}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if rc := cmdSkills([]string{"-config", hybridOK}, &out); rc != 0 || !strings.Contains(out.String(), "[ok] MCP ok") {
+		t.Fatalf("expected valid ReadOnlyMCP to pass under native-full hybrid config: rc=%d out=%s", rc, out.String())
+	}
 }

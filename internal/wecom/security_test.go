@@ -422,6 +422,32 @@ func TestRedactSecretsHardening(t *testing.T) {
 			want:     "[REDACTED_GITHUB_TOKEN] [REDACTED_GITHUB_TOKEN] [REDACTED_GITHUB_TOKEN]",
 			mustHide: []string{ghpFixture, ghoFixture, ghPatFixture},
 		},
+		{
+			name:     "markdown_backtick_and_bold_kv",
+			in:       "api_key: `secret123456` `password`: `db_pass_123456` **password**: db_pass_654321 **password:** db_pass_999999",
+			want:     "api_key: `[REDACTED]` `password`: `[REDACTED]` **password**: [REDACTED] **password:** [REDACTED]",
+			mustHide: []string{"secret123456", "db_pass_123456", "db_pass_654321", "db_pass_999999"},
+		},
+		{
+			name:     "quoted_secret_with_spaces",
+			in:       `password: "ab cd efgh1234" secret: 'xy zw 987654' next=ok`,
+			want:     `password: "[REDACTED]" secret: '[REDACTED]' next=ok`,
+			mustHide: []string{"ab cd efgh1234", "xy zw 987654"},
+			mustKeep: []string{"next=ok"},
+		},
+		{
+			name:     "authorization_basic_header",
+			in:       `Authorization: Basic dXNlcjpwYXNzMTIz`,
+			want:     `Authorization: Basic [REDACTED]`,
+			mustHide: []string{"dXNlcjpwYXNzMTIz"},
+		},
+		{
+			name:     "multi_pair_cookie_headers",
+			in:       "发现 Cookie: a=1; JSESSIONID=supersecret，以及 Set-Cookie: s=1; sid=tok987654; Path=/; HttpOnly",
+			want:     "发现 Cookie: [REDACTED]，以及 Set-Cookie: [REDACTED]",
+			mustHide: []string{"JSESSIONID", "supersecret", "tok987654"},
+			mustKeep: []string{"发现 ", "，以及 "},
+		},
 	}
 
 	for _, tc := range redactCases {
@@ -457,6 +483,8 @@ func TestRedactSecretsHardening(t *testing.T) {
 		"secret: string",
 		"password: boolean",
 		"token: optional",
+		"Basic authentication is disabled",
+		"cookie: enabled",
 		"bearer_token_env_var: DOCS_MCP_TOKEN",
 		"https://example.invalid:8443/path?email=user@example.invalid",
 		"redis://127.0.0.1:6379/0",
@@ -583,5 +611,78 @@ func TestOutboundPacerPrunesExpiredChats(t *testing.T) {
 	p.mu.Unlock()
 	if hrLenAfter != 1 || !hasFreshHr {
 		t.Fatalf("expected stale hrHits pruned leaving only fresh-hr, got len=%d hasFresh=%v", hrLenAfter, hasFreshHr)
+	}
+}
+
+func TestStripLeadingMentionPreservesProseAndInteriorMentions(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"wecom_slash_path", "@研发助手\u2005请排查 /api/v1/orders 报错", "请排查 /api/v1/orders 报错"},
+		{"wecom_slash_cmd_in_prose", "@研发助手\u2005有人问 /off 会不会影响别的人群", "有人问 /off 会不会影响别的人群"},
+		{"wecom_faq_in_prose", "@研发助手\u2005什么是 /faq clear", "什么是 /faq clear"},
+		{"ascii_space_slash_in_prose", "@研发助手 有人问 /off 会不会影响别的人群", "有人问 /off 会不会影响别的人群"},
+		{"wecom_spaced_bot_name_cmd", "@Claude Code\u2005/init orders main", "/init orders main"},
+		{"wecom_spaced_bot_name_only", "@Claude Code\u2005", ""},
+		{"wecom_preserves_interior_mention", "@研发助手\u2005请问 @同事\u2005在吗", "请问 @同事\u2005在吗"},
+		{"ascii_preserves_interior_wecom_mention", "@研发助手 请问 @同事\u2005在吗", "请问 @同事\u2005在吗"},
+		{"ascii_slash_cmd", "@研发助手 /init orders feat/v1", "/init orders feat/v1"},
+		{"tight_bot_id_cmd", "@bot123/on", "/on"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := StripLeadingMention(tc.raw, "bot123", ""); got != tc.want {
+				t.Fatalf("StripLeadingMention(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMaskBusinessIdentityBoundaries(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"id_110101199001011234", "id_[证件号已隐藏]"},
+		{"110101199001011234_bak", "[证件号已隐藏]_bak"},
+		{"身份证11010119900101123X核对", "身份证[证件号已隐藏]核对"},
+		{"ORD110101199001011234", "ORD110101199001011234"},
+		{"11010119900101123456", "11010119900101123456"},
+	}
+	for _, tc := range cases {
+		if got := MaskBusiness(tc.in); got != tc.want {
+			t.Fatalf("MaskBusiness(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestParseContentDispositionAndHop1MetadataBlock(t *testing.T) {
+	cdCases := []struct {
+		header string
+		want   string
+	}{
+		{`attachment; filename="c++_report+v2.pdf"`, "c++_report+v2.pdf"},
+		{`attachment; filename*=UTF-8'zh-CN'%E6%B5%8B%E8%AF%95+1.txt`, "测试+1.txt"},
+		{`attachment; filename*=UTF-8''foo%20bar+baz.txt`, "foo bar+baz.txt"},
+		{`attachment; filename="a;b+c.txt"; size=12`, "a;b+c.txt"},
+	}
+	for _, tc := range cdCases {
+		if got := ParseContentDispositionFilename(tc.header); got != tc.want {
+			t.Fatalf("ParseContentDispositionFilename(%q) = %q, want %q", tc.header, got, tc.want)
+		}
+	}
+
+	for _, badIP := range []string{"169.254.169.254", "fe80::1", "0.0.0.0"} {
+		_, _, _, err := downloadMedia(context.Background(), "https://meta.example.invalid/file.bin", "", "a.bin", mediaDownloadOptions{
+			skipProxy: true,
+			lookupIP: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+				return []net.IPAddr{{IP: net.ParseIP(badIP)}}, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "restricted IP") {
+			t.Fatalf("hop-1 DNS to %s should be blocked, got %v", badIP, err)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -170,5 +171,175 @@ func TestNativeCommandsReportActualPolicy(t *testing.T) {
 	}
 	if len(a.snapshotCalls()) > 0 {
 		t.Fatal("a policy command reached the model")
+	}
+}
+
+func TestQueuedTurnFencedOnNonNativePolicyReload(t *testing.T) {
+	started := make(chan struct{})
+	b, a, tr := newScenarioHarness(t, func(ctx context.Context, r agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+		if r.PromptInput.Question == "slow" {
+			close(started)
+			<-ctx.Done()
+			return &agent.TurnResult{Answer: "discarded"}, ctx.Err()
+		}
+		return &agent.TurnResult{ThreadID: "tid-1", Answer: "ok"}, nil
+	}, func(c *config.Config) { c.GroupMode = "restricted" })
+
+	send := func(id string) { sendMsg(b, tr, "room", "group", "alice", id, id, "") }
+	sendMsg(b, tr, "room", "group", "admin1", "init", "/init", "")
+
+	done := make(chan struct{}, 2)
+	go func() { send("slow"); done <- struct{}{} }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("active request not dispatched")
+	}
+	go func() { send("queued"); done <- struct{}{} }()
+	deadline := time.Now().Add(2 * time.Second)
+	for b.sched.Stats("room").QueuedInChat == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("second request did not queue")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Reload from restricted -> trusted (both have nativeMode == ""); queued turn must be fenced.
+	setTestGroupMode(t, b, "trusted")
+	for range 2 {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			b.sched.CancelChat("room")
+			t.Fatal("policy change did not stop queued/active turns")
+		}
+	}
+	if len(a.snapshotCalls()) != 1 {
+		t.Fatalf("queued turn escaped restricted->trusted policy fence: calls=%d", len(a.snapshotCalls()))
+	}
+}
+
+func TestNativeStaleSessionClearsDeadThread(t *testing.T) {
+	turn := 0
+	b, a, tr := newScenarioHarness(t, func(_ context.Context, r agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+		turn++
+		switch turn {
+		case 1:
+			return &agent.TurnResult{ThreadID: "dead-thread", Answer: "first ok"}, nil
+		case 2:
+			return &agent.TurnResult{}, agent.ErrStaleSession
+		default:
+			return &agent.TurnResult{ThreadID: "fresh-thread", Answer: "recovered ok"}, nil
+		}
+	}, func(c *config.Config) { c.GroupMode = "native-full" })
+
+	sendMsg(b, tr, "room", "group", "admin1", "init", "/init", "")
+	sendMsg(b, tr, "room", "group", "alice", "m1", "第一个问题", "")
+	sendMsg(b, tr, "room", "group", "alice", "m2", "第二个问题", "")
+	if !strings.Contains(tr.latest(), "原生会话已失效") {
+		t.Fatalf("expected stale session notice, got %q", tr.latest())
+	}
+	// Third ordinary message (without "新问题") must start a fresh session instead of retrying dead-thread.
+	sendMsg(b, tr, "room", "group", "alice", "m3", "第三个问题", "")
+	calls := a.snapshotCalls()
+	if len(calls) != 3 {
+		t.Fatalf("expected 3 calls (no auto replay on stale), got %d", len(calls))
+	}
+	if calls[1].ThreadID != "dead-thread" {
+		t.Fatalf("call 2 should have attempted dead-thread, got %q", calls[1].ThreadID)
+	}
+	if calls[2].ThreadID != "" {
+		t.Fatalf("call 3 reused dead thread %q instead of fresh session", calls[2].ThreadID)
+	}
+}
+
+func TestNativeDirtyWorktreeDoesNotBrickGroupAndPrunesOnSwitch(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "orders")
+	runGitCmd := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "init", "-b", "main")
+	runGitCmd(repo, "config", "user.email", "test@example.com")
+	runGitCmd(repo, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", ".")
+	runGitCmd(repo, "commit", "-m", "v1")
+	runGitCmd(repo, "checkout", "-b", "feat/v2")
+	if err := os.WriteFile(filepath.Join(repo, "v2.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitCmd(repo, "add", ".")
+	runGitCmd(repo, "commit", "-m", "v2")
+	runGitCmd(repo, "checkout", "main")
+
+	b, _, tr := newScenarioHarness(t, func(_ context.Context, r agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+		// Simulate native-full tool execution creating scratch files inside the detached worktree.
+		if err := os.WriteFile(filepath.Join(r.WorkDir, "scratch.tmp"), []byte("temp"), 0o644); err != nil {
+			return nil, err
+		}
+		return &agent.TurnResult{ThreadID: "t1", Answer: "done"}, nil
+	}, func(c *config.Config) {
+		c.GroupMode = "native-full"
+		c.Repos = map[string]string{"orders": repo}
+	})
+
+	sendMsg(b, tr, "room", "group", "admin1", "init", "/init orders main", "")
+	g1, _ := b.store.GetGroup("room")
+	if g1 == nil || g1.WorktreePath == "" {
+		t.Fatalf("init did not create worktree: %q", tr.latest())
+	}
+	wtMain := g1.WorktreePath
+
+	// Turn 1 dirties the detached worktree; post-turn cleanup must restore it cleanly.
+	sendMsg(b, tr, "room", "group", "alice", "q1", "排查问题", "")
+	if !strings.Contains(tr.latest(), "done") {
+		t.Fatalf("turn 1 failed: %q", tr.latest())
+	}
+	if _, err := os.Stat(filepath.Join(wtMain, "scratch.tmp")); !os.IsNotExist(err) {
+		t.Fatal("post-turn native cleanup did not remove scratch file")
+	}
+
+	// Even if a file is left dirty on disk (e.g. after a crash), turn 2 and /sync must not brick.
+	if err := os.WriteFile(filepath.Join(wtMain, "leftover.tmp"), []byte("crash"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sendMsg(b, tr, "room", "group", "alice", "q2", "再次排查", "")
+	if !strings.Contains(tr.latest(), "done") {
+		t.Fatalf("turn 2 bricked on dirty worktree: %q", tr.latest())
+	}
+	if err := os.WriteFile(filepath.Join(wtMain, "leftover2.tmp"), []byte("crash"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sendMsg(b, tr, "room", "group", "admin1", "sync", "/sync", "")
+	if !strings.Contains(tr.latest(), "同步完成") {
+		t.Fatalf("/sync bricked on dirty worktree: %q", tr.latest())
+	}
+
+	// Switching branch via /project add must prune the superseded main worktree.
+	sendMsg(b, tr, "room", "group", "admin1", "switch", "/project add orders feat/v2", "")
+	g2, _ := b.store.GetGroup("room")
+	if g2 == nil || g2.WorktreePath == wtMain {
+		t.Fatalf("branch switch failed: %q", tr.latest())
+	}
+	if _, err := os.Stat(wtMain); !os.IsNotExist(err) {
+		t.Fatal("superseded main worktree was not pruned after branch switch")
+	}
+
+	// /dir reset must prune the remaining detached worktree.
+	wtV2 := g2.WorktreePath
+	sendMsg(b, tr, "room", "group", "admin1", "dirreset", "/dir reset", "")
+	if _, err := os.Stat(wtV2); !os.IsNotExist(err) {
+		t.Fatal("detached worktree was not pruned after /dir reset")
 	}
 }

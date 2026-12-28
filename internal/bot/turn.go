@@ -37,6 +37,7 @@ func (b *Bot) executeTurn(
 	forceFresh bool,
 	adminElevated bool,
 	elevatedMode, authorizationID string,
+	admittedCfg *config.Config,
 	admittedMode config.NativeMode,
 ) {
 	cfg, historicalDropEnvVars := b.configAndDroppedEnvVars()
@@ -101,6 +102,14 @@ func (b *Bot) executeTurn(
 	if admittedMode != nativeMode {
 		finish("cancelled", "排队期间群执行权限已变更，未调用模型。请重新提问。")
 		return
+	}
+	if admittedCfg != nil && admittedCfg != cfg {
+		if !reflect.DeepEqual(admittedCfg.Access, cfg.Access) ||
+			!reflect.DeepEqual(dataPolicy(admittedCfg, effAgent), policy) ||
+			(adminElevated && !cfg.AdminGroupTakeover) {
+			finish("cancelled", "排队期间群执行权限已变更，未调用模型。请重新提问。")
+			return
+		}
 	}
 	if nativeMode != "" && !caps.SupportsNativeGroup {
 		finish("rejected", "当前引擎不支持本机原生群模式，请管理员用 /agent 切换引擎。")
@@ -200,6 +209,14 @@ func (b *Bot) executeTurn(
 		finish("error", "附件保存失败，请重新发送。")
 		return
 	}
+	// Release downloaded attachment bytes once staged on disk while keeping metadata
+	// so msg.HasMedia() remains accurate for subsequent checks in this turn.
+	for i := range msg.Images {
+		msg.Images[i].Data = nil
+	}
+	for i := range msg.Files {
+		msg.Files[i].Data = nil
+	}
 
 	access := b.member(turnCtx, cfg, msg, isAdmin)
 	if turnCtx.Err() != nil || !sameAccess() {
@@ -267,6 +284,19 @@ func (b *Bot) executeTurn(
 	// Elevated admin takeover turns never touch or lock shared detached worktrees.
 	refs := ""
 	locked := false
+	var postTurnClean []store.Project
+	// Run post-turn native worktree cleanup AFTER stream delivery and after
+	// releasing room.mu and room.code so users never wait on git clean.
+	defer func() {
+		if nativeMode != "" && len(postTurnClean) > 0 && room.code.TryLock() {
+			cleanCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			for _, p := range postTurnClean {
+				_ = b.ws.CleanManagedWorktree(cleanCtx, msg.ChatID, p.Repo, p.Dir, p.Branch)
+			}
+			stop()
+			room.code.Unlock()
+		}
+	}()
 	release := func() {
 		if locked {
 			room.code.RUnlock()
@@ -295,7 +325,7 @@ func (b *Bot) executeTurn(
 
 				if needSync {
 					syncCtx, stop := context.WithTimeout(turnCtx, 45*time.Second)
-					_, syncErr = b.syncProjectList(syncCtx, msg.ChatID, syncList, true)
+					_, syncErr = b.syncProjectListMode(syncCtx, msg.ChatID, syncList, true, nativeMode != "")
 					stop()
 					if syncErr == nil {
 						room.mu.Lock()
@@ -328,7 +358,8 @@ func (b *Bot) executeTurn(
 		}
 		room.code.RLock()
 		locked = true
-		refs, err = b.syncProjectList(turnCtx, msg.ChatID, projects(g), false)
+		lockedProjects := projects(g)
+		refs, err = b.syncProjectListMode(turnCtx, msg.ChatID, lockedProjects, false, nativeMode != "")
 		if err != nil {
 			if slotCtx.Err() != nil {
 				finish("cancelled", "⏹️ 本次排查已停止。")
@@ -336,6 +367,9 @@ func (b *Bot) executeTurn(
 			}
 			finish("error", "无法核对工作树，请重新同步。")
 			return
+		}
+		if nativeMode != "" {
+			postTurnClean = lockedProjects
 		}
 	}
 	if _, ok := valid(); !ok {
@@ -767,9 +801,14 @@ func (b *Bot) executeTurn(
 		var reply string
 		switch {
 		case errors.Is(runErr, agent.ErrStaleSession) && nativeMode != "":
+			room.mu.Lock()
+			if _, ok := valid(); ok {
+				_, _ = b.store.DeleteSession(msg.ChatID, msg.UserID, sessionAgent)
+			}
+			room.mu.Unlock()
 			audit.Status = "error"
 			audit.ErrorMsg = "native session expired"
-			reply = "原生会话已失效，本轮没有自动重试。请先核实上次执行结果，再发「新问题 + 问题内容」。"
+			reply = "原生会话已失效，已自动清理失效会话，本轮没有自动重试。请先核实上次执行结果，再重新提问。"
 		case errors.Is(turnCtx.Err(), context.DeadlineExceeded):
 			audit.Status = "timeout"
 			audit.ErrorMsg = "turn timeout"

@@ -660,10 +660,11 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	isAdmin := b.IsAdmin(msg.UserID)
 	isGroup := msg.ChatType == "group"
 	// Capture before admission. A queued question must never inherit a different
-	// native execution mode if the local configuration is reloaded while it waits.
+	// execution or access policy if the local configuration is reloaded while it waits.
+	admittedCfg := b.config()
 	var nativeMode config.NativeMode
 	if isGroup {
-		nativeMode = b.config().NativeGroupMode()
+		nativeMode = admittedCfg.NativeGroupMode()
 	}
 
 	if !isAdmin && !b.allowBotUser(msg.BotName, msg.UserID) {
@@ -891,7 +892,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 				_, _ = stream.Finish(context.Background(), "审计暂不可用，未调用模型，请稍后重试。")
 				return
 			}
-			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode, authorizationID, nativeMode)
+			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode, authorizationID, admittedCfg, nativeMode)
 		},
 	)
 
@@ -975,7 +976,7 @@ func (b *Bot) quickReply(ctx context.Context, tr wecom.Transport, rctx wecom.Rep
 	}
 	id := fmt.Sprintf("cmd_%d", time.Now().UnixNano())
 	if err := tr.ReplyStreamFrame(c, rctx, id, content, true, false); err != nil {
-		if errors.Is(err, wecom.ErrReconnected) && c.Err() == nil {
+		if (errors.Is(err, wecom.ErrReconnected) || errors.Is(err, wecom.ErrReconnectTimeout)) && c.Err() == nil {
 			_, _, err = tr.SendMarkdownConfirmed(c, rctx, content, "")
 		}
 		if err != nil {

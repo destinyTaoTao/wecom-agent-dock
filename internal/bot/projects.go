@@ -211,6 +211,9 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		return err.Error()
 	}
 	defer op.close()
+	if cfg.NativeGroupMode() != "" {
+		_ = b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, repo, branch)
+	}
 	dir, info, err := b.ws.EnsureWorktree(op.ctx, msg.ChatID, repo, branch)
 	if err != nil {
 		if errors.Is(op.ctx.Err(), context.Canceled) {
@@ -220,12 +223,13 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	}
 	room := b.room(msg.ChatID)
 	room.mu.Lock()
-	defer room.mu.Unlock()
 	if err := op.verify(b, msg); err != nil {
+		room.mu.Unlock()
 		return err.Error()
 	}
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 	if err != nil {
+		room.mu.Unlock()
 		return "读取项目失败"
 	}
 	p := store.Project{Alias: alias, Repo: repo, Branch: branch, Dir: dir}
@@ -246,8 +250,12 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	g.RelatedDirs = removeString(g.RelatedDirs, repo)
 	g.LastSyncAt = 0
 	if err = b.replaceWorkspace(g); err != nil {
+		room.mu.Unlock()
 		return "保存绑定失败：" + err.Error()
 	}
+	room.mu.Unlock()
+	// op still holds room.code.Lock(); safely remove any superseded detached worktree.
+	b.pruneUnusedWorktrees(ctx, msg.ChatID, g)
 	return fmt.Sprintf("已绑定 %s @ %s (%s)，开关状态保持不变。", alias, branch, info.Commit)
 }
 
@@ -260,7 +268,7 @@ func (b *Bot) syncProjects(ctx context.Context, msg *wecom.IncomingMessage) stri
 	if op.before == nil || len(projects(op.before)) == 0 {
 		return "当前群未绑定分支。"
 	}
-	refs, err := b.syncProjectList(op.ctx, msg.ChatID, projects(op.before), true)
+	refs, err := b.syncProjectListMode(op.ctx, msg.ChatID, projects(op.before), true, op.cfg.NativeGroupMode() != "")
 	if err != nil {
 		if errors.Is(op.ctx.Err(), context.Canceled) {
 			return "⏹️ 同步已取消。"
@@ -293,7 +301,39 @@ func normalizeRepoSyncKey(repo string) string {
 	return p
 }
 
+func (b *Bot) pruneUnusedWorktrees(ctx context.Context, chatID string, g *store.Group) {
+	if g == nil {
+		return
+	}
+	var keep []string
+	for _, p := range projects(g) {
+		if p.Dir != "" {
+			keep = append(keep, p.Dir)
+		}
+	}
+	b.ws.PruneGroupWorktrees(ctx, chatID, keep)
+}
+
+func (b *Bot) tryPruneUnusedWorktrees(ctx context.Context, chatID string) {
+	room := b.room(chatID)
+	if !room.code.TryLock() {
+		return
+	}
+	defer room.code.Unlock()
+	room.mu.Lock()
+	g, err := b.store.GetGroup(chatID)
+	room.mu.Unlock()
+	if err != nil || g == nil {
+		return
+	}
+	b.pruneUnusedWorktrees(ctx, chatID, g)
+}
+
 func (b *Bot) syncProjectList(ctx context.Context, chatID string, list []store.Project, force bool) (string, error) {
+	return b.syncProjectListMode(ctx, chatID, list, force, false)
+}
+
+func (b *Bot) syncProjectListMode(ctx context.Context, chatID string, list []store.Project, force, native bool) (string, error) {
 	if len(list) == 0 {
 		return "", nil
 	}
@@ -303,7 +343,12 @@ func (b *Bot) syncProjectList(ctx context.Context, chatID string, list []store.P
 			var res workspace.SyncResult
 			var err error
 			if force {
+				if native {
+					_ = b.ws.CleanManagedWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch)
+				}
 				res, err = b.ws.SyncWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch, 0, 0, true)
+			} else if native {
+				res, err = b.ws.InspectWorktreeAllowDirty(ctx, p.Repo, p.Dir, p.Branch)
 			} else {
 				res, err = b.ws.InspectWorktree(ctx, p.Repo, p.Dir, p.Branch)
 			}
@@ -346,6 +391,9 @@ func (b *Bot) syncProjectList(ctx context.Context, chatID string, list []store.P
 			for _, item := range batch {
 				if syncCtx.Err() != nil {
 					return
+				}
+				if native {
+					_ = b.ws.CleanManagedWorktree(syncCtx, chatID, item.p.Repo, item.p.Dir, item.p.Branch)
 				}
 				res, err := b.ws.SyncWorktree(syncCtx, chatID, item.p.Repo, item.p.Dir, item.p.Branch, 0, 0, true)
 				if err != nil {

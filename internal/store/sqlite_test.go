@@ -157,3 +157,71 @@ func TestSQLiteLifecycle(t *testing.T) {
 		t.Fatalf("expected RecoverAbortedRuns=1, got %d, %v", n, err)
 	}
 }
+
+func TestSQLiteOpenSpecialPathsPragmasAndDeleteSession(t *testing.T) {
+	// 1. In-memory DB and path with spaces, #, %, and Chinese characters all open cleanly with PRAGMAs applied.
+	specialDir := filepath.Join(t.TempDir(), "测试 dir #1 %20")
+	for _, tc := range []struct {
+		name    string
+		path    string
+		wantWAL bool
+	}{
+		{"memory", ":memory:", false},
+		{"special_path", filepath.Join(specialDir, "bot#1.db"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := Open(tc.path)
+			if err != nil {
+				t.Fatalf("Open(%q) failed: %v", tc.path, err)
+			}
+			defer st.Close()
+			var busy, fk int
+			var mode string
+			if err := st.db.QueryRow("PRAGMA busy_timeout").Scan(&busy); err != nil || busy != 5000 {
+				t.Fatalf("busy_timeout=%d err=%v, want 5000", busy, err)
+			}
+			if err := st.db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil || fk != 1 {
+				t.Fatalf("foreign_keys=%d err=%v, want 1", fk, err)
+			}
+			if err := st.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+				t.Fatalf("journal_mode scan failed: %v", err)
+			}
+			if tc.wantWAL && mode != "wal" {
+				t.Fatalf("journal_mode=%q, want wal", mode)
+			}
+		})
+	}
+
+	// 2. DeleteSession removes only the targeted agent session & recovery row.
+	st, err := Open(filepath.Join(t.TempDir(), "sess.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, ag := range []string{"codex", "claude"} {
+		if err := st.SaveSession(&Session{
+			ChatID: "c1", UserID: "u1", Agent: ag, ThreadID: "tid-" + ag, LastActiveAt: time.Now().Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveRecovery("c1", "u1", ag, Recovery{Answer: "ans-" + ag, Scope: "scope1", Pending: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deleted, err := st.DeleteSession("c1", "u1", "codex")
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteSession: deleted=%d err=%v", deleted, err)
+	}
+	if s, err := st.GetSession("c1", "u1", "codex"); err != nil || s != nil {
+		t.Fatalf("codex session still exists: %+v %v", s, err)
+	}
+	if r, err := st.Recovery("c1", "u1", "codex"); err != nil || r.Answer != "" {
+		t.Fatalf("codex recovery still exists: %+v %v", r, err)
+	}
+	if s, err := st.GetSession("c1", "u1", "claude"); err != nil || s == nil || s.ThreadID != "tid-claude" {
+		t.Fatalf("claude session should remain intact: %+v %v", s, err)
+	}
+	if r, err := st.Recovery("c1", "u1", "claude"); err != nil || r.Answer != "ans-claude" {
+		t.Fatalf("claude recovery should remain intact: %+v %v", r, err)
+	}
+}

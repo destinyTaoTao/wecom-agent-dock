@@ -3279,3 +3279,26 @@ func TestPrivateLoginRejectsRedirectedParent(t *testing.T) {
 		t.Fatal("unexpected writes to linked directory")
 	}
 }
+
+func TestClaudeResultErrorsArrayAndTextOnlyPEMClose(t *testing.T) {
+	// 1. Error result carrying only `"errors": [...]` without `"result"` must preserve detail & stale detection.
+	errLines := []string{
+		`{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: s-dead"]}`,
+	}
+	_, err := parseClaudeStreamJSON(strings.NewReader(strings.Join(errLines, "\n")), "", nil)
+	if err == nil || !strings.Contains(err.Error(), "No conversation found") || !isStaleClaudeError(err.Error(), "") {
+		t.Fatalf("expected stale error extracted from errors array, got %v", err)
+	}
+
+	// 2. PEM opened before tool_use and closed in a text-only assistant turn (no subsequent tool_use)
+	//    must not cause a fresh post-END result string to be falsely redacted.
+	textOnlyClose := []string{
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"` + fixtureRSAHeader + `\n"},{"type":"tool_use","name":"Read","id":"t1"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"secret-body\n-----END RSA PRIVATE KEY-----\ndone"}]}}`,
+		`{"type":"result","is_error":false,"result":"ok"}`,
+	}
+	res, err := parseClaudeStreamJSON(strings.NewReader(strings.Join(textOnlyClose, "\n")), "", nil)
+	if err != nil || res.Answer != "ok" {
+		t.Fatalf("expected post-END result preserved after text-only close, got res=%+v err=%v", res, err)
+	}
+}

@@ -125,7 +125,7 @@ function Parse-WeComAgentDockExeArguments {
     $subcmd = ''
     $first = [string]$tokList[0]
     switch -Regex ($first.ToLowerInvariant()) {
-        '^(check|stats|init-config|version|help|-v|--version|-h|-help|--help)$' {
+        '^(check|stats|skills|init-config|version|help|-v|--version|-h|-help|--help)$' {
             return [pscustomobject]@{
                 Kind       = 'NonRun'
                 Subcommand = $first
@@ -803,7 +803,7 @@ function Test-WeComAgentDockProcessTarget {
 function Get-WeComAgentDockTaskProbe {
     param(
         [string]$TaskName,
-        [scriptblock]$GetTask = { param($Name) Get-ScheduledTask -TaskName $Name -ErrorAction Stop }
+        [scriptblock]$GetTask = { param($Name) Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop }
     )
     try {
         $t = & $GetTask $TaskName
@@ -939,8 +939,8 @@ function Invoke-WeComAgentDockStopCore {
         [int]$TimeoutSeconds = 8,
         [hashtable]$Hooks = @{}
     )
-    $getTask = if ($Hooks.ContainsKey('GetTask')) { $Hooks.GetTask } else { { param($Name) Get-ScheduledTask -TaskName $Name -ErrorAction Stop } }
-    $stopTask = if ($Hooks.ContainsKey('StopTask')) { $Hooks.StopTask } else { { param($Name) Stop-ScheduledTask -TaskName $Name -ErrorAction Stop } }
+    $getTask = if ($Hooks.ContainsKey('GetTask')) { $Hooks.GetTask } else { { param($Name) Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop } }
+    $stopTask = if ($Hooks.ContainsKey('StopTask')) { $Hooks.StopTask } else { { param($Name) Stop-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop } }
     $getProcs = if ($Hooks.ContainsKey('GetProcesses')) { $Hooks.GetProcesses } else { { Get-CimInstance Win32_Process -Filter "Name='wecom-agent-dock.exe' OR Name='powershell.exe' OR Name='pwsh.exe' OR Name='conhost.exe'" -ErrorAction Stop } }
     $getProcById = if ($Hooks.ContainsKey('GetProcessById')) { $Hooks.GetProcessById } else { { param($PidNum) Get-CimInstance Win32_Process -Filter "ProcessId=$PidNum" -ErrorAction Stop } }
     $killProc = if ($Hooks.ContainsKey('KillProcess')) { $Hooks.KillProcess } else {
@@ -1234,8 +1234,8 @@ function Invoke-WeComAgentDockAutostartCore {
         [string]$ScriptPathForHint = '',
         [hashtable]$Hooks = @{}
     )
-    $getTask = if ($Hooks.ContainsKey('GetTask')) { $Hooks.GetTask } else { { param($Name) Get-ScheduledTask -TaskName $Name -ErrorAction Stop } }
-    $unregisterTask = if ($Hooks.ContainsKey('UnregisterTask')) { $Hooks.UnregisterTask } else { { param($Name) Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction Stop } }
+    $getTask = if ($Hooks.ContainsKey('GetTask')) { $Hooks.GetTask } else { { param($Name) Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop } }
+    $unregisterTask = if ($Hooks.ContainsKey('UnregisterTask')) { $Hooks.UnregisterTask } else { { param($Name) Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false -ErrorAction Stop } }
     $testConfigExists = if ($Hooks.ContainsKey('TestConfigExists')) { $Hooks.TestConfigExists } else { { param($Path) Test-Path -LiteralPath $Path } }
     $registerTask = if ($Hooks.ContainsKey('RegisterTask')) { $Hooks.RegisterTask } else {
         {
@@ -1252,6 +1252,7 @@ function Invoke-WeComAgentDockAutostartCore {
             $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
             Register-ScheduledTask `
                 -TaskName $Spec.TaskName `
+                -TaskPath '\' `
                 -Action $action `
                 -Trigger $trigger `
                 -Settings $settings `
@@ -1260,7 +1261,7 @@ function Invoke-WeComAgentDockAutostartCore {
                 -Force -ErrorAction Stop | Out-Null
         }
     }
-    $startTask = if ($Hooks.ContainsKey('StartTask')) { $Hooks.StartTask } else { { param($Name) Start-ScheduledTask -TaskName $Name -ErrorAction Stop } }
+    $startTask = if ($Hooks.ContainsKey('StartTask')) { $Hooks.StartTask } else { { param($Name) Start-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop } }
 
     $stdout = [System.Collections.Generic.List[string]]::new()
     $stderr = [System.Collections.Generic.List[string]]::new()

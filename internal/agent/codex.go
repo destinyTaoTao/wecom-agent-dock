@@ -135,9 +135,15 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 			args = append(args, "--cd", req.WorkDir)
 		}
 		seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
-		for _, d := range append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...) {
+		var addDirs []string
+		if req.nativeGroup() {
+			addDirs = append([]string{req.GroupDir}, req.ExtraDirs...)
+		} else if !req.scoped() {
+			addDirs = append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)
+		}
+		for _, d := range addDirs {
 			d = strings.TrimSpace(d)
-			if !req.scoped() && !req.nativeGroup() && d != "" && !seenDirs[strings.ToLower(d)] {
+			if d != "" && !seenDirs[strings.ToLower(d)] {
 				args = append(args, "--add-dir", d)
 				seenDirs[strings.ToLower(d)] = true
 			}

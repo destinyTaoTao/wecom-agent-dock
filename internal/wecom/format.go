@@ -11,9 +11,9 @@ import (
 var (
 	reBoldTrailingPunct       = regexp.MustCompile(`\*\*([^*\n]+?)([：；，。！？、…—～·:;,.!?~）】》」』”’)\]]+)\*\*`)
 	reInlineCodeSpan          = regexp.MustCompile("`[^`\n]+`")
-	reLeadingMention          = regexp.MustCompile(`^[@＠](?:[^\r\n\x{2005}]{1,80}\x{2005}|[^\s]{1,80}[ \t\x{3000}]+)`)
-	reLeadingMentionBeforeCmd = regexp.MustCompile(`^[@＠][^/\r\n]{1,80}[ \t\x{2005}\x{3000}]+([/／].*)$`)
-	reOnlyMention             = regexp.MustCompile(`^[@＠][^\r\n\s]{1,80}$`)
+	reLeadingMentionWeCom = regexp.MustCompile(`^[@＠][^\r\n\x{2005}@＠]{1,80}\x{2005}`)
+	reLeadingMention      = regexp.MustCompile(`^[@＠][^\s]{1,80}[ \t\x{3000}]+`)
+	reOnlyMention         = regexp.MustCompile(`^[@＠][^\r\n\s]{1,80}$`)
 	pairedOpeners             = map[rune]rune{
 		'）': '（', '】': '【', '》': '《', '」': '「', '』': '『', '”': '“', '’': '‘',
 		')': '(', ']': '[',
@@ -22,12 +22,14 @@ var (
 	rePEMBlock        = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----`)
 	reUnclosedPEM     = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*$`)
 	reBearerToken     = regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}`)
+	reBasicAuth       = regexp.MustCompile("(?i)\\b(Authorization[\"'`]?\\s*[:=]\\s*[\"'`]?Basic\\s+)[A-Za-z0-9._~+/=-]{8,}")
+	reCookieHeader    = regexp.MustCompile("(?i)\\b((?:set[-_])?cookie\\s*:\\s*)(?:[\\x21\\x23-\\x26\\x28-\\x5f\\x61-\\x7e][\\x20\\x21\\x23-\\x26\\x28-\\x5f\\x61-\\x7e]*=[\\x20\\x21\\x23-\\x26\\x28-\\x5f\\x61-\\x7e]*[\\x21\\x23-\\x26\\x28-\\x5f\\x61-\\x7e])")
 	reOpenAIKey       = regexp.MustCompile(`\b(sk|pk)-[A-Za-z0-9_-]{16,}\b`)
 	reAWSKey          = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
 	reGitHubToken     = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`)
 	reURIEmbeddedPass = regexp.MustCompile(`(?i)\b((?:mysql|postgres(?:ql)?|rediss?|mongodb(?:\+srv)?|amqps?|https?)://[^/\s?"'<>#@:]*:)([^/\s?"'<>#@]+)(@)`)
 	reJWT             = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-	reKeyValueSec     = regexp.MustCompile(`(?i)\b((?:(?:[a-z0-9][a-z0-9_-]*)?(?:password|passwd|secret)|(?:[a-z0-9][a-z0-9_-]*)?(?:secret_?key|api_?key|access_?key(?:_?id)?|private_?key)|bot_id|(?:set[-_])?cookie|(?:(?:access|refresh|auth|api|session|id|private|bearer)[-_]?)?token)["']?\s*[=:]\s*)(?:"([\x21\x23-\x7e]{6,})"|'([\x21-\x26\x28-\x7e]{6,})'|(["']?)([\x21\x23-\x25\x28\x2a\x2b\x2d-\x3a\x3d\x3f-\x5c\x5e\x5f\x61-\x7c\x7e]{6,}))`)
+	reKeyValueSec     = regexp.MustCompile("(?i)\\b((?:(?:[a-z0-9][a-z0-9_-]*)?(?:password|passwd|secret)|(?:[a-z0-9][a-z0-9_-]*)?(?:secret_?key|api_?key|access_?key(?:_?id)?|private_?key)|bot_id|(?:set[-_])?cookie|(?:(?:access|refresh|auth|api|session|id|private|bearer)[-_]?)?token)(?:[\"'`]|\\*{1,2})?\\s*[=:]\\s*(?:\\*{1,2}\\s*)?)(?:\"([\\x21\\x23-\\x7e][\\x20\\x21\\x23-\\x7e]{4,}[\\x21\\x23-\\x7e])\"|'([\\x21-\\x26\\x28-\\x7e][\\x20\\x21-\\x26\\x28-\\x7e]{4,}[\\x21-\\x26\\x28-\\x7e])'|`([\\x21-\\x5f\\x61-\\x7e][\\x20\\x21-\\x5f\\x61-\\x7e]{4,}[\\x21-\\x5f\\x61-\\x7e])`|([\"']?)([\\x21\\x23-\\x25\\x28\\x2a\\x2b\\x2d-\\x3a\\x3d\\x3f-\\x5c\\x5e\\x5f\\x61-\\x7c\\x7e]{6,}))")
 	reGrantURL        = regexp.MustCompile(`(?i)(?:https?:[\\/]*)?work\.weixin\.qq\.com[\\/]+ai[\\/]+aihelper[\\/]+authorizationlist[^\s<>"'）)]*`)
 	reGrantID         = regexp.MustCompile(`(?i)\b((?:str_)?aibotid)["']?\s*(?:[:=]|%3d)\s*["']?[^\s"'&;,)\]}]+`)
 
@@ -59,7 +61,11 @@ func CleanText(s string) string {
 // StripLeadingMention strips a single leading @mention in group messages while
 // keeping interior mentions, indentation, and newlines intact.
 func StripLeadingMention(raw, botID, aibotID string) string {
-	text := CleanText(raw)
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	norm = strings.ReplaceAll(norm, "\u200b", "")
+	leftTrimmed := strings.TrimLeftFunc(norm, unicode.IsSpace)
+	text := strings.TrimSpace(leftTrimmed)
 	if text == "" {
 		return ""
 	}
@@ -81,12 +87,13 @@ func StripLeadingMention(raw, botID, aibotID string) string {
 			}
 		}
 	}
+	// Strip WeCom's \u2005-delimited mention first (including display names with spaces
+	// or bare mentions whose trailing \u2005 would otherwise be trimmed).
+	if loc := reLeadingMentionWeCom.FindStringIndex(leftTrimmed); loc != nil {
+		return strings.TrimSpace(leftTrimmed[loc[1]:])
+	}
 	if reOnlyMention.MatchString(text) {
 		return ""
-	}
-	// Handle display names containing ASCII spaces directly before a /command (e.g. "@Claude Code /init").
-	if m := reLeadingMentionBeforeCmd.FindStringSubmatch(text); len(m) == 2 {
-		return strings.TrimSpace(m[1])
 	}
 	if loc := reLeadingMention.FindStringIndex(text); loc != nil {
 		return strings.TrimSpace(text[loc[1]:])
@@ -106,13 +113,15 @@ func RedactSecrets(s string) string {
 	s = reGrantID.ReplaceAllString(s, "[企微机器人标识已隐藏]")
 	s = reURIEmbeddedPass.ReplaceAllString(s, "${1}[REDACTED]${3}")
 	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reBasicAuth.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reCookieHeader.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reOpenAIKey.ReplaceAllString(s, "${1}-[REDACTED]")
 	s = reAWSKey.ReplaceAllString(s, "[REDACTED_AWS_KEY]")
 	s = reGitHubToken.ReplaceAllString(s, "[REDACTED_GITHUB_TOKEN]")
 	s = reJWT.ReplaceAllString(s, "[REDACTED_JWT]")
 	s = reKeyValueSec.ReplaceAllStringFunc(s, func(match string) string {
 		parts := reKeyValueSec.FindStringSubmatch(match)
-		if len(parts) < 6 {
+		if len(parts) < 7 {
 			return match
 		}
 		prefix := parts[1]
@@ -127,11 +136,16 @@ func RedactSecrets(s string) string {
 				return match
 			}
 			return prefix + `'[REDACTED]'`
-		default:
-			if shouldSkipRedactedKV(parts[5]) {
+		case parts[4] != "":
+			if shouldSkipRedactedKV(parts[4]) {
 				return match
 			}
-			return prefix + parts[4] + "[REDACTED]"
+			return prefix + "`[REDACTED]`"
+		default:
+			if shouldSkipRedactedKV(parts[6]) {
+				return match
+			}
+			return prefix + parts[5] + "[REDACTED]"
 		}
 	})
 	return s

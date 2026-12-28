@@ -138,3 +138,62 @@ func TestReconnectWaitStopsWithClient(t *testing.T) {
 		t.Fatalf("wait ignored client shutdown: %v", err)
 	}
 }
+
+type reconnectTimeoutTransport struct{ fakeTransport }
+
+func (tr *reconnectTimeoutTransport) ReplyStreamFrame(ctx context.Context, r ReplyContext, id, text string, finish, feedback bool) error {
+	if finish {
+		return ErrReconnectTimeout
+	}
+	return tr.fakeTransport.ReplyStreamFrame(ctx, r, id, text, finish, feedback)
+}
+
+func TestFinishFallsBackOnPreWriteReconnectTimeout(t *testing.T) {
+	tr := new(reconnectTimeoutTransport)
+	s := NewStreamResponder(t.Context(), tr, ReplyContext{ChatID: "room", ChatType: "group"}, time.Minute, true)
+	s.Start("working")
+	inline, err := s.Finish(t.Context(), "deliver proactively")
+	if err != nil || inline || len(tr.sentMsgs) != 1 || !strings.Contains(tr.sentMsgs[0], "deliver proactively") {
+		t.Fatalf("expected proactive fallback on pre-write reconnect timeout: inline=%v err=%v sent=%+v", inline, err, tr.sentMsgs)
+	}
+}
+
+type reconnectedSealTransport struct {
+	fakeTransport
+	seals atomic.Int32
+}
+
+func (tr *reconnectedSealTransport) ReplyStreamFrame(_ context.Context, _ ReplyContext, _, _ string, finish, _ bool) error {
+	if finish {
+		tr.seals.Add(1)
+		return ErrReconnected
+	}
+	return nil
+}
+
+func TestDetachSealStopsRetryingOnReconnected(t *testing.T) {
+	tr := &reconnectedSealTransport{}
+	cfg := defaultStreamConfig(time.Second, true)
+	cfg.StreamWindow = 20 * time.Millisecond
+	cfg.StreamGraceWindow = 5 * time.Second
+	s := NewStreamResponderWithConfig(t.Context(), tr, ReplyContext{ReqID: "r1", ChatID: "room", ChatType: "group"}, cfg)
+	s.Start("working")
+	time.Sleep(60 * time.Millisecond)
+	inline, err := s.Finish(t.Context(), "final answer")
+	if err != nil || inline || tr.seals.Load() != 1 || len(tr.sentMsgs) != 1 {
+		t.Fatalf("expected single detach seal attempt and no retry on ErrReconnected: inline=%v err=%v seals=%d sent=%d", inline, err, tr.seals.Load(), len(tr.sentMsgs))
+	}
+}
+
+func TestOfflineProgressFrameDoesNotBlock(t *testing.T) {
+	c := NewClient(ClientOptions{BotID: "fixture", BotSecret: "fixture"})
+	start := time.Now()
+	err := c.ReplyStreamFrame(t.Context(), ReplyContext{ReqID: "r1", ChatID: "room"}, "s1", "working", false, false)
+	if !errors.Is(err, errOffline) || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("offline progress frame blocked or wrong err: err=%v elapsed=%v", err, time.Since(start))
+	}
+	err = c.ReplyStreamFrame(t.Context(), ReplyContext{ReqID: "r2", ChatID: "room", subscription: 1}, "s2", "working", true, false)
+	if !errors.Is(err, ErrReconnected) || time.Since(start) > 400*time.Millisecond {
+		t.Fatalf("dead subscription final frame should return ErrReconnected immediately: err=%v elapsed=%v", err, time.Since(start))
+	}
+}

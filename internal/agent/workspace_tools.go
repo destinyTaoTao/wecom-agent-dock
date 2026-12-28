@@ -59,7 +59,23 @@ func (a *turnResources) permits(path string, imageOnly bool) bool {
 		return false
 	}
 	current := a.active.Load()
-	return current != nil && (slices.Contains(current.images, path) || (!imageOnly && slices.Contains(current.files, path)))
+	if current == nil {
+		return false
+	}
+	norm := normalizePathForCompare(path)
+	for _, p := range current.images {
+		if normalizePathForCompare(p) == norm {
+			return true
+		}
+	}
+	if !imageOnly {
+		for _, p := range current.files {
+			if normalizePathForCompare(p) == norm {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type readScope struct {
@@ -267,11 +283,12 @@ func textFile(root *os.Root, rel string) ([]byte, error) {
 }
 
 func (s readScope) attachmentImage(raw string) ([]byte, string, error) {
-	archived := s.docs != "" && filepath.IsAbs(raw) && normalizePathForCompare(filepath.Dir(raw)) == normalizePathForCompare(s.docs)
-	if !archived && !s.resources.permits(raw, true) {
+	clean := filepath.Clean(raw)
+	archived := s.docs != "" && filepath.IsAbs(clean) && normalizePathForCompare(filepath.Dir(clean)) == normalizePathForCompare(s.docs)
+	if !archived && !s.resources.permits(clean, true) {
 		return nil, "", fs.ErrPermission
 	}
-	root, rel, err := s.open(raw)
+	root, rel, err := s.open(clean)
 	if err != nil {
 		return nil, "", err
 	}
@@ -382,7 +399,8 @@ func (s readScope) read(ctx context.Context, args map[string]string) (string, er
 		return "", fs.ErrPermission
 	}
 	var raw []byte
-	if strings.EqualFold(filepath.Ext(rel), ".docx") && (root.Name() == s.docs || s.resources.permits(args["path"], false)) {
+	resolvedPath := filepath.Join(root.Name(), rel)
+	if strings.EqualFold(filepath.Ext(rel), ".docx") && (normalizePathForCompare(root.Name()) == normalizePathForCompare(s.docs) || s.resources.permits(resolvedPath, false)) {
 		raw, err = readWordText(ctx, root, rel)
 	} else {
 		raw, err = textFile(root, rel)

@@ -576,7 +576,7 @@ EOF
             ipo_cfg_raw=$ipo_arg3
         elif [ "$ipo_argc" -eq 2 ]; then
             case "$ipo_arg2" in
-                check|stats|init-config|version|help|-v|--version|-h|-help|--help)
+                check|stats|skills|init-config|version|help|-v|--version|-h|-help|--help)
                     OWN_STATUS="Foreign"
                     OWN_REASON="非运行子命令: $ipo_arg2"
                     return 0
@@ -672,7 +672,7 @@ verify_process_cmd() {
 
     # Reject non-run subcommands.
     case "$vpc_rest" in
-        check|check\ *|stats|stats\ *|init-config|init-config\ *|version|version\ *|help|help\ *|-v|-v\ *|--version|--version\ *|-h|-h\ *|-help|-help\ *|--help|--help\ *)
+        check|check\ *|stats|stats\ *|skills|skills\ *|init-config|init-config\ *|version|version\ *|help|help\ *|-v|-v\ *|--version|--version\ *|-h|-h\ *|-help|-help\ *|--help|--help\ *)
             VERIFY_REASON="进程处于非运行子命令状态"
             return 1
             ;;

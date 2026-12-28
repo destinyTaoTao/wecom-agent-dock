@@ -2,11 +2,13 @@ package observability
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRotatingFileWriter(t *testing.T) {
@@ -159,4 +161,62 @@ func TestInstanceLockPreventsDuplicate(t *testing.T) {
 		t.Fatalf("lock after Release should succeed: %v", err)
 	}
 	l2.Release()
+}
+
+func TestRotatingFileWriterPreservesBackupsAndCoolsDownOnLock(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "bot.log")
+	if err := os.WriteFile(p+".1", []byte("backup-1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p+".2", []byte("backup-2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	w, err := NewRotatingFileWriter(p, 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	w.maxBytes = 16
+	w.nowFunc = func() time.Time { return now }
+
+	renameAttempts := 0
+	blockActive := true
+	w.renameFunc = func(oldpath, newpath string) error {
+		renameAttempts++
+		if blockActive && oldpath == p {
+			return errors.New("simulated Windows sharing violation")
+		}
+		return os.Rename(oldpath, newpath)
+	}
+
+	if _, err := w.Write([]byte("initial-oversized-line\n")); err != nil {
+		t.Fatal(err)
+	}
+	// Multiple writes while active file is locked must neither wipe .1/.2 nor thrash rename.
+	for i := range 5 {
+		if _, err := w.Write([]byte("more-log-content-" + string(rune('a'+i)) + "\n")); err != nil {
+			t.Fatalf("write %d failed: %v", i, err)
+		}
+	}
+	if renameAttempts != 1 {
+		t.Fatalf("expected 1 rename attempt during cooldown, got %d", renameAttempts)
+	}
+	b1, err1 := os.ReadFile(p + ".1")
+	b2, err2 := os.ReadFile(p + ".2")
+	if err1 != nil || string(b1) != "backup-1" || err2 != nil || string(b2) != "backup-2" {
+		t.Fatalf("backups were damaged on active rename failure: b1=(%q,%v) b2=(%q,%v)", b1, err1, b2, err2)
+	}
+
+	// Once lock clears and cooldown expires, rotation succeeds normally.
+	blockActive = false
+	now = now.Add(rotateRetryCooldown + time.Second)
+	if _, err := w.Write([]byte("post-cooldown-line\n")); err != nil {
+		t.Fatal(err)
+	}
+	if b2After, err := os.ReadFile(p + ".2"); err != nil || string(b2After) != "backup-1" {
+		t.Fatalf("expected previous .1 shifted to .2 after recovery, got (%q,%v)", b2After, err)
+	}
 }

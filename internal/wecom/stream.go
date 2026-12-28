@@ -258,8 +258,10 @@ func (s *StreamResponder) sendProgressNow() {
 			// Retry only the status seal while the callback is still valid. Never
 			// automatically replay a final answer with unknown delivery status.
 			s.mu.Lock()
-			if time.Since(s.started)+2*time.Second < s.cfg.StreamGraceWindow {
-				s.timer = time.AfterFunc(2*time.Second, s.sendProgressNow)
+			if errors.Is(err, ErrReconnected) {
+				s.streamClosed = true
+			} else if !s.done && time.Since(s.started)+2*time.Second < s.cfg.StreamGraceWindow {
+				s.resetTimerLocked(2 * time.Second)
 			}
 			s.mu.Unlock()
 		} else {
@@ -273,6 +275,17 @@ func (s *StreamResponder) sendProgressNow() {
 		s.resetTimerLocked(untilDetach)
 		s.mu.Unlock()
 		return
+	}
+	if s.sent {
+		wait := s.cfg.ProgressInterval
+		if s.rev != s.sentRev {
+			wait = s.updateSpacingLocked()
+		}
+		if rem := time.Until(s.lastSent.Add(wait)); rem > 0 {
+			s.resetTimerLocked(s.clampToWindowLocked(rem))
+			s.mu.Unlock()
+			return
+		}
 	}
 	label := progressLabel(s.stage, s.preview, time.Since(s.started))
 	attachFB := s.cfg.EnableFeedback && !s.sent
@@ -440,7 +453,7 @@ func (s *StreamResponder) FinishAnswer(parent context.Context, content string, r
 		out = prependMention(s.cfg.MentionPrefix, out)
 	}
 	if err := s.transport.ReplyStreamFrame(ctx, s.rctx, s.streamID, out, true, attachFB); err != nil {
-		if errors.Is(err, ErrReconnected) && parent.Err() == nil {
+		if (errors.Is(err, ErrReconnected) || errors.Is(err, ErrReconnectTimeout)) && parent.Err() == nil {
 			s.mu.Lock()
 			s.detached = true
 			s.streamClosed = true

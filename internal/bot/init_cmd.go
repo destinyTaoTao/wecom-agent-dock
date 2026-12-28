@@ -333,6 +333,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 				}
 				defer op.close()
 			}
+			if mode != "" {
+				_ = b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, p.repo, p.branch)
+			}
 			wtDir, sres, wtErr := b.ws.EnsureWorktree(op.ctx, msg.ChatID, p.repo, p.branch)
 			if wtErr != nil {
 				if errors.Is(op.ctx.Err(), context.Canceled) {
@@ -442,6 +445,11 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	role := g.Role
 	defaultEnv := g.DefaultEnv
 	room.mu.Unlock()
+	if op != nil {
+		b.pruneUnusedWorktrees(ctx, msg.ChatID, g)
+	} else {
+		b.tryPruneUnusedWorktrees(ctx, msg.ChatID)
+	}
 
 	var summary strings.Builder
 	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")

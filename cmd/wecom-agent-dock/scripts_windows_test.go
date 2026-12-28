@@ -142,6 +142,9 @@ Assert-Eq (Test-WeComAgentDockProcessTarget -ProcessInfo $pCheck -RepoRoot $root
 $pStats = [pscustomobject]@{ ProcessId = 209; ParentProcessId = 999; Name = 'wecom-agent-dock.exe'; ExecutablePath = "$rootA\wecom-agent-dock.exe"; CreationDate = '20261224110000.000000+480'; CommandLine = "«"$rootA\wecom-agent-dock.exe«" stats -days 7" }
 Assert-Eq (Test-WeComAgentDockProcessTarget -ProcessInfo $pStats -RepoRoot $rootA -ConfigPath '.\config.yaml' -ParentMap @{}).Status 'NonRunSubcommand' 'proc-stats'
 
+$pSkills = [pscustomobject]@{ ProcessId = 210; ParentProcessId = 999; Name = 'wecom-agent-dock.exe'; ExecutablePath = "$rootA\wecom-agent-dock.exe"; CreationDate = '20261224110000.000000+480'; CommandLine = "«"$rootA\wecom-agent-dock.exe«" skills -config «"$rootA\config.yaml«"" }
+Assert-Eq (Test-WeComAgentDockProcessTarget -ProcessInfo $pSkills -RepoRoot $rootA -ConfigPath '.\config.yaml' -ParentMap @{}).Status 'NonRunSubcommand' 'proc-skills'
+
 Write-Output 'MATRIX_OK'
 `
 		out, rc := runPowerShellScript(t, ps)
@@ -479,7 +482,8 @@ Write-Output 'R7_STOP_OK'
 			if name == "instance-lib.ps1" {
 				mockPrefix := psBacktick("\r\n" +
 					"$script:MockReads = 0\r\n" +
-					"function Get-ScheduledTask { param($TaskName,$ErrorAction)\r\n" +
+					"function Get-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction)\r\n" +
+					"  if ($TaskPath -ne '\\') { throw \"unexpected TaskPath: $TaskPath\" }\r\n" +
 					"  $script:MockReads++\r\n" +
 					"  $c = $env:QBOT_TEST_CASE\r\n" +
 					"  if ($c -eq 'none') { throw 'No MSFT_ScheduledTask objects found' }\r\n" +
@@ -494,10 +498,10 @@ Write-Output 'R7_STOP_OK'
 					"  $st = if ($script:MockReads -eq 1) { 'Running' } else { 'Ready' }\r\n" +
 					"  [pscustomobject]@{ Actions=@($act); State=$st }\r\n" +
 					"}\r\n" +
-					"function Stop-ScheduledTask { param($TaskName,$ErrorAction) Write-Host 'MOCK_STOP_CALLED' }\r\n" +
-					"function Unregister-ScheduledTask { param($TaskName,$Confirm,$ErrorAction) Write-Host 'MOCK_UNREG_CALLED' }\r\n" +
-					"function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Principal,$Description,$Force,$ErrorAction) Write-Host 'MOCK_REG_CALLED' }\r\n" +
-					"function Start-ScheduledTask { param($TaskName,$ErrorAction) Write-Host 'MOCK_START_CALLED' }\r\n" +
+					"function Stop-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) if ($TaskPath -ne '\\') { throw \"unexpected TaskPath: $TaskPath\" }; Write-Host 'MOCK_STOP_CALLED' }\r\n" +
+					"function Unregister-ScheduledTask { param($TaskName,$TaskPath,$Confirm,$ErrorAction) if ($TaskPath -ne '\\') { throw \"unexpected TaskPath: $TaskPath\" }; Write-Host 'MOCK_UNREG_CALLED' }\r\n" +
+					"function Register-ScheduledTask { param($TaskName,$TaskPath,$Action,$Trigger,$Settings,$Principal,$Description,$Force,$ErrorAction) if ($TaskPath -ne '\\') { throw \"unexpected TaskPath: $TaskPath\" }; Write-Host 'MOCK_REG_CALLED' }\r\n" +
+					"function Start-ScheduledTask { param($TaskName,$TaskPath,$ErrorAction) if ($TaskPath -ne '\\') { throw \"unexpected TaskPath: $TaskPath\" }; Write-Host 'MOCK_START_CALLED' }\r\n" +
 					"function Get-CimInstance { param($ClassName,$Filter,$ErrorAction) return @() }\r\n" +
 					"function Start-Sleep { param($Milliseconds) }\r\n")
 				body := strings.TrimPrefix(string(raw), "\xef\xbb\xbf")

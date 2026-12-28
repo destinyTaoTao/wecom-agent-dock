@@ -335,3 +335,194 @@ func archiveDoc(dir, name string, data []byte) (string, error) {
 	defer root.Close()
 	return archiveIn(root, name, data)
 }
+
+func TestSyncWorktreeRepoLockSerializesSharedRepoAcrossChats(t *testing.T) {
+	ctx := context.Background()
+	_, origin, dataDir := setupTestRepoWithRemote(t, "feat/shared")
+	mgr := NewManager(dataDir, "负责人")
+
+	var mu sync.Mutex
+	inFetch := 0
+	maxConcurrentFetch := 0
+	mgr.gitRun = func(ctx context.Context, dir string, args ...string) (string, error) {
+		isFetch := len(args) > 0 && args[0] == "fetch"
+		if isFetch {
+			mu.Lock()
+			inFetch++
+			if inFetch > maxConcurrentFetch {
+				maxConcurrentFetch = inFetch
+			}
+			mu.Unlock()
+			time.Sleep(40 * time.Millisecond)
+			defer func() {
+				mu.Lock()
+				inFetch--
+				mu.Unlock()
+			}()
+		}
+		return runGit(ctx, dir, args...)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := range 4 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			chat := "chat-shared-" + string(rune('a'+idx))
+			_, res, err := mgr.EnsureWorktree(ctx, chat, origin, "feat/shared")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !res.Synced || res.Commit == "" {
+				errs <- os.ErrInvalid
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent shared-repo EnsureWorktree failed: %v", err)
+	}
+	if maxConcurrentFetch != 1 {
+		t.Fatalf("expected repo-level lock to serialize concurrent fetches across chats, got maxConcurrentFetch=%d", maxConcurrentFetch)
+	}
+}
+
+func TestSyncWorktreeCleansUpPartialDirOnAddFailure(t *testing.T) {
+	ctx := context.Background()
+	_, origin, dataDir := setupTestRepoWithRemote(t, "feat/retry")
+	mgr := NewManager(dataDir, "负责人")
+
+	var failOnce sync.Once
+	mgr.gitRun = func(ctx context.Context, dir string, args ...string) (string, error) {
+		if len(args) >= 4 && args[0] == "worktree" && args[1] == "add" {
+			var injected error
+			failOnce.Do(func() {
+				wtDir := args[3]
+				_ = os.MkdirAll(wtDir, 0o700)
+				_ = os.WriteFile(filepath.Join(wtDir, "partial.tmp"), []byte("broken"), 0o600)
+				injected = context.Canceled
+			})
+			if injected != nil {
+				return "", injected
+			}
+		}
+		return runGit(ctx, dir, args...)
+	}
+
+	wtDir, _, err := mgr.EnsureWorktree(ctx, "chat-retry", origin, "feat/retry")
+	if err == nil {
+		t.Fatal("expected first EnsureWorktree to fail")
+	}
+	if _, statErr := os.Stat(wtDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected failed worktree add to clean partial dir %s, got statErr=%v", wtDir, statErr)
+	}
+
+	// Retry on the same (chat, repo, branch) must now succeed cleanly.
+	wtDir2, res, err := mgr.EnsureWorktree(ctx, "chat-retry", origin, "feat/retry")
+	if err != nil || wtDir2 != wtDir || !res.Synced {
+		t.Fatalf("retry EnsureWorktree failed: dir=%s res=%+v err=%v", wtDir2, res, err)
+	}
+}
+
+func TestCleanManagedWorktreeAndPruneGroupWorktrees(t *testing.T) {
+	ctx := context.Background()
+	_, origin, dataDir := setupTestRepoWithRemote(t, "feat/a")
+	if _, err := runGit(ctx, origin, "checkout", "-b", "feat/b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(origin, "b.txt"), []byte("branch-b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = runGit(ctx, origin, "add", ".")
+	_, _ = runGit(ctx, origin, "commit", "-m", "branch b")
+	_, _ = runGit(ctx, origin, "push", "-u", "origin", "feat/b")
+
+	mgr := NewManager(dataDir, "负责人")
+	dirA, resA, err := mgr.EnsureWorktree(ctx, "chat-clean", origin, "feat/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirB, _, err := mgr.EnsureWorktree(ctx, "chat-clean", origin, "feat/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty dirA with both untracked file and modified tracked file.
+	if err := os.WriteFile(filepath.Join(dirA, "scratch.tmp"), []byte("junk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "a.txt"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// InspectWorktree rejects dirty; InspectWorktreeAllowDirty still verifies structure.
+	if _, err := mgr.InspectWorktree(ctx, origin, dirA, "feat/a"); err == nil {
+		t.Fatal("InspectWorktree should still reject dirty worktree")
+	}
+	if insp, err := mgr.InspectWorktreeAllowDirty(ctx, origin, dirA, "feat/a"); err != nil || insp.Commit != resA.Commit {
+		t.Fatalf("InspectWorktreeAllowDirty failed: %+v %v", insp, err)
+	}
+	// CleanManagedWorktree refuses source repo.
+	if err := mgr.CleanManagedWorktree(ctx, "chat-clean", origin, origin, "feat/a"); err == nil {
+		t.Fatal("CleanManagedWorktree must refuse source repo")
+	}
+	// CleanManagedWorktree cleans managed detached worktree cleanly.
+	if err := mgr.CleanManagedWorktree(ctx, "chat-clean", origin, dirA, "feat/a"); err != nil {
+		t.Fatalf("CleanManagedWorktree failed: %v", err)
+	}
+	if _, err := mgr.InspectWorktree(ctx, origin, dirA, "feat/a"); err != nil {
+		t.Fatalf("InspectWorktree failed after CleanManagedWorktree: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dirA, "scratch.tmp")); !os.IsNotExist(err) {
+		t.Fatal("untracked file not cleaned")
+	}
+
+	// PruneGroupWorktrees removes dirA while keeping dirB and prunes repo metadata.
+	if n := mgr.PruneGroupWorktrees(ctx, "chat-clean", []string{dirB}); n != 1 {
+		t.Fatalf("expected 1 pruned worktree, got %d", n)
+	}
+	if _, err := os.Stat(dirA); !os.IsNotExist(err) {
+		t.Fatal("superseded worktree dirA was not removed")
+	}
+	if _, err := os.Stat(dirB); err != nil {
+		t.Fatalf("kept worktree dirB was removed: %v", err)
+	}
+	wtList, err := runGit(ctx, origin, "worktree", "list", "--porcelain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(wtList, filepath.Base(dirA)) {
+		t.Fatalf("stale worktree metadata not pruned from repo:\n%s", wtList)
+	}
+}
+
+func TestSanitizeBaseLeadingDotAndLengthCap(t *testing.T) {
+	if got := sanitizeBase(".env", "fb.bin"); got != "env" {
+		t.Fatalf("expected leading dot stripped, got %q", got)
+	}
+	if got := sanitizeBase("..hidden.txt", "fb.bin"); got != "hidden.txt" {
+		t.Fatalf("expected leading dots stripped, got %q", got)
+	}
+	longName := strings.Repeat("需求文档长标题", 30) + ".pdf"
+	got := sanitizeBase(longName, "fb.bin")
+	if len(got) > maxSanitizeBaseBytes {
+		t.Fatalf("sanitized name exceeded %d bytes: %d (%q)", maxSanitizeBaseBytes, len(got), got)
+	}
+	if !strings.HasSuffix(got, ".pdf") {
+		t.Fatalf("expected .pdf extension preserved, got %q", got)
+	}
+
+	m := NewManager(t.TempDir(), "x")
+	saved, err := m.SaveDocs("chat-dot", "", nil, []wecom.MediaAttachment{
+		{Kind: "file", FileName: ".env.sample", Data: []byte("k=v")},
+	})
+	if err != nil || len(saved) != 1 || strings.HasPrefix(saved[0], ".") {
+		t.Fatalf("SaveDocs dotfile failed: %v %v", saved, err)
+	}
+	docs, err := m.ListDocs("chat-dot")
+	if err != nil || len(docs) != 1 || docs[0].Name != saved[0] {
+		t.Fatalf("ListDocs did not find saved dotfile: %+v %v", docs, err)
+	}
+}

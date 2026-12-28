@@ -384,3 +384,48 @@ func TestSlowProgressAndLateAnswerLimitSealDelay(t *testing.T) {
 		t.Fatalf("late finish: %v %v %+v %+v", inline, err, tr.frames, tr.sentMsgs)
 	}
 }
+
+func TestStreamResponderGuardsConcurrentTimerDuplicates(t *testing.T) {
+	tr := &timedTransport{notify: make(chan timedFrame, 16), delay: 25 * time.Millisecond}
+	cfg := StreamConfig{
+		StreamWindow:      5 * time.Second,
+		StreamGraceWindow: 7 * time.Second,
+		StreamDetachGuard: 100 * time.Millisecond,
+		ProgressInterval:  5 * time.Second,
+		MinUpdateSpacing:  120 * time.Millisecond,
+		FirstStageSpacing: 40 * time.Millisecond,
+		MaxStreamBytes:    2000,
+	}
+	sr := NewStreamResponderWithConfig(context.Background(), tr, ReplyContext{ReqID: "r-dup", ChatID: "c-dup"}, cfg)
+	sr.Start("初始")
+	_ = waitFrame(t, tr.notify, time.Second, "initial frame")
+
+	// Trigger concurrent sendProgressNow invocations right after spacing elapses.
+	sr.UpdateStage("阶段一")
+	time.Sleep(45 * time.Millisecond)
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sr.sendProgressNow()
+		}()
+	}
+	wg.Wait()
+	time.Sleep(30 * time.Millisecond)
+	if _, err := sr.Finish(context.Background(), "完成"); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	var progress []timedFrame
+	for _, f := range tr.frames {
+		if !f.finish {
+			progress = append(progress, f)
+		}
+	}
+	if len(progress) != 2 {
+		t.Fatalf("expected exactly 2 progress frames (initial + one stage), got %d: %+v", len(progress), progress)
+	}
+}

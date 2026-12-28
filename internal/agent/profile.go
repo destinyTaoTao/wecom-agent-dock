@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
@@ -115,21 +118,14 @@ func ExecutionPolicy(cfg config.AgentsConfig, name string) any {
 // Do not remove or rewrite these variables in the CLI's environment.
 func ProviderSecrets(cfg config.AgentsConfig) []string {
 	envs := []map[string]string{cfg.Codex.Env, cfg.Claude.Env, cfg.OpenCode.Env}
-	if cfg.Claude.UseModelSettings {
-		if user, err := os.UserHomeDir(); err == nil {
-			if env, err := readSafeClaudeModelEnv(user, false); err == nil {
-				envs = append(envs, env)
-			}
-		}
-	}
 	var values []string
 	add := func(key, value string) {
-		name := "_" + strings.ToUpper(key)
-		for _, suffix := range []string{"_TOKEN", "_API_KEY", "_APIKEY", "_SECRET", "_PASSWORD", "_PASSWD", "_PRIVATE_KEY", "_ACCESS_KEY", "_COOKIE", "_BEARER"} {
-			if strings.HasSuffix(name, suffix) {
-				values = append(values, value)
-				return
-			}
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return
+		}
+		if isSecretKeyName(key) {
+			values = append(values, value)
 		}
 	}
 	for _, entry := range os.Environ() {
@@ -142,5 +138,89 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 			add(key, value)
 		}
 	}
+	user, err := os.UserHomeDir()
+	if err == nil && strings.TrimSpace(user) != "" {
+		// Always read host Claude settings/credentials regardless of UseModelSettings,
+		// since native/native-full and admin turns inherit the host CLI config directly.
+		collectJSONSecrets(filepath.Join(user, ".claude", "settings.json"), add)
+		collectJSONSecrets(filepath.Join(user, ".claude", ".credentials.json"), add)
+	}
+	seenCodexHomes := make(map[string]bool)
+	for _, home := range []string{cfg.Codex.CodexHome, os.Getenv("CODEX_HOME"), filepath.Join(user, ".codex")} {
+		home = strings.TrimSpace(home)
+		if home == "" || (user == "" && home == ".codex") {
+			continue
+		}
+		norm := normalizePathForCompare(home)
+		if seenCodexHomes[norm] {
+			continue
+		}
+		seenCodexHomes[norm] = true
+		collectJSONSecrets(filepath.Join(home, "auth.json"), add)
+	}
 	return values
+}
+
+func isSecretKeyName(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" || upper == "PWD" || upper == "OLDPWD" {
+		return false
+	}
+	name := "_" + upper
+	for _, suffix := range []string{
+		"_TOKEN", "_API_KEY", "_APIKEY", "_SECRET", "_PASSWORD", "_PASSWD",
+		"_PASS", "_PWD", "_PRIVATE_KEY", "_ACCESS_KEY", "_COOKIE", "_BEARER",
+	} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	// Handle camelCase JSON credential keys such as accessToken, refreshToken, apiKey, clientSecret.
+	for _, suffix := range []string{
+		"ACCESSTOKEN", "REFRESHTOKEN", "IDTOKEN", "OAUTHTOKEN", "SESSIONTOKEN",
+		"APIKEY", "SECRETKEY", "CLIENTSECRET", "PRIVATEKEY", "ACCESSKEY",
+	} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectJSONSecrets(path string, add func(key, value string)) {
+	const maxCredentialBytes = 1 << 20
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxCredentialBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxCredentialBytes {
+		return
+	}
+	var root any
+	if json.Unmarshal(raw, &root) != nil {
+		return
+	}
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if depth > 8 {
+			return
+		}
+		switch node := v.(type) {
+		case map[string]any:
+			for k, child := range node {
+				if s, ok := child.(string); ok {
+					add(k, s)
+				} else {
+					walk(child, depth+1)
+				}
+			}
+		case []any:
+			for _, item := range node {
+				walk(item, depth+1)
+			}
+		}
+	}
+	walk(root, 0)
 }

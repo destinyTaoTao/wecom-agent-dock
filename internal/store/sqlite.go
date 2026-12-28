@@ -265,13 +265,30 @@ CREATE TABLE IF NOT EXISTS kv_state (
 );
 `
 
+func sqliteDSN(dbPath string) string {
+	const pragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
+	if dbPath == ":memory:" {
+		return "file::memory:?" + pragmas
+	}
+	if abs, err := filepath.Abs(dbPath); err == nil {
+		dbPath = abs
+	}
+	slashed := filepath.ToSlash(dbPath)
+	// Escape SQLite URI reserved characters in path components.
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(slashed)
+	if !strings.HasPrefix(escaped, "/") {
+		escaped = "/" + escaped
+	}
+	return "file://" + escaped + "?" + pragmas
+}
+
 func Open(dbPath string) (*Store, error) {
 	if dbPath != ":memory:" {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -280,8 +297,8 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
 		"PRAGMA busy_timeout=5000;",
+		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
 	}
@@ -637,6 +654,11 @@ func (s *Store) Recovery(chat, user, engine string) (Recovery, error) {
 		return Recovery{}, nil
 	}
 	return r, err
+}
+
+func (s *Store) DeleteSession(chatID, userID, agent string) (int64, error) {
+	key := SessionKey(chatID, userID, agent)
+	return s.deleteSessions("session_key=? AND chat_id=? AND user_id=?", key, chatID, userID)
 }
 
 func (s *Store) DeleteUserSessions(chatID, userID string) (int64, error) {

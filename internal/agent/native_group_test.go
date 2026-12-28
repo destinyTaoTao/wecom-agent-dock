@@ -26,7 +26,8 @@ func TestNativeGroupCLIContract(t *testing.T) {
 	claude := NewClaudeAdapter(cfg.Claude)
 	for _, mode := range []config.NativeMode{config.Native, config.NativeFull} {
 		for _, thread := range []string{"", "some-session"} {
-			req := TurnRequest{NativeMode: mode, WorkDir: t.TempDir(), GroupDir: t.TempDir(), ThreadID: thread, TrustedGroup: true,
+			workDir, groupDir, extraDir, skillDir := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			req := TurnRequest{NativeMode: mode, WorkDir: workDir, GroupDir: groupDir, ExtraDirs: []string{extraDir}, SkillDirs: []string{skillDir}, ThreadID: thread, TrustedGroup: true,
 				ReadOnlyMCP: map[string]config.ReadOnlyServer{"other": {URL: "https://example.invalid"}},
 				PromptInput: PromptInput{IsGroup: true}}
 			if req.scoped() || req.adminElevated() || req.trustedOperator() {
@@ -42,14 +43,27 @@ func TestNativeGroupCLIContract(t *testing.T) {
 			}
 			ca, cl := codex.buildArgs(req), claude.buildBaseArgs(req, "system.md", false)
 			for _, args := range [][]string{ca, cl} {
-				for _, bad := range []string{"--disable", "--restricted", "--disable-slash-commands", "--setting-sources", "--settings", "--ignore-rules", "--strict-mcp-config", "--mcp-config", "--tools", "--add-dir", "--no-subagents", "--no-chrome", "--exclude-dynamic-system-prompt-sections", "--permission-mode", "--ignore-user-config", "--bare", "--sandbox", "approval_policy", "sandbox_mode"} {
+				for _, bad := range []string{"--disable", "--restricted", "--disable-slash-commands", "--setting-sources", "--settings", "--ignore-rules", "--strict-mcp-config", "--mcp-config", "--tools", "--no-subagents", "--no-chrome", "--exclude-dynamic-system-prompt-sections", "--permission-mode", "--ignore-user-config", "--bare", "--sandbox", "approval_policy", "sandbox_mode"} {
 					if strings.Contains(strings.Join(args, " "), bad) {
 						t.Fatalf("unexpected %q in %v", bad, args)
 					}
 				}
+				if slices.Contains(args, skillDir) {
+					t.Fatalf("native args must not pass SkillDirs via --add-dir: %v", args)
+				}
 				if thread != "" && !slices.Contains(args, thread) {
 					t.Fatalf("lost resume: %v", args)
 				}
+			}
+			// Native group turns must still grant GroupDir and ExtraDirs (for attachments, docs/, and extra repos).
+			if !slices.Contains(cl, groupDir) || !slices.Contains(cl, extraDir) {
+				t.Fatalf("claude native args missing GroupDir/ExtraDirs: %v", cl)
+			}
+			if thread == "" && (!slices.Contains(ca, groupDir) || !slices.Contains(ca, extraDir)) {
+				t.Fatalf("codex fresh native args missing GroupDir/ExtraDirs: %v", ca)
+			}
+			if thread != "" && slices.Contains(ca, "--add-dir") {
+				t.Fatalf("codex resume args must not include --add-dir: %v", ca)
 			}
 			if slices.Contains(ca, "--dangerously-bypass-approvals-and-sandbox") != (mode == config.NativeFull) || slices.Contains(cl, "--dangerously-skip-permissions") != (mode == config.NativeFull) {
 				t.Fatal("only explicit native-full may override CLI permissions")
