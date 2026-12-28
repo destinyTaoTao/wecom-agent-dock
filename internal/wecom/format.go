@@ -9,12 +9,12 @@ import (
 )
 
 var (
-	reBoldTrailingPunct       = regexp.MustCompile(`\*\*([^*\n]+?)([：；，。！？、…—～·:;,.!?~）】》」』”’)\]]+)\*\*`)
-	reInlineCodeSpan          = regexp.MustCompile("`[^`\n]+`")
+	reBoldTrailingPunct   = regexp.MustCompile(`\*\*([^*\n]+?)([：；，。！？、…—～·:;,.!?~）】》」』”’)\]]+)\*\*`)
+	reInlineCodeSpan      = regexp.MustCompile("`[^`\n]+`")
 	reLeadingMentionWeCom = regexp.MustCompile(`^[@＠][^\r\n\x{2005}@＠]{1,80}\x{2005}`)
-	reLeadingMention      = regexp.MustCompile(`^[@＠][^\s]{1,80}[ \t\x{3000}]+`)
-	reOnlyMention         = regexp.MustCompile(`^[@＠][^\r\n\s]{1,80}$`)
-	pairedOpeners             = map[rune]rune{
+	reLeadingMention      = regexp.MustCompile(`^[@＠][^\s\p{Z}]{1,80}(?:[\s\p{Z}]+|$)`)
+	reLegacySelfStop      = regexp.MustCompile(`^[@＠][A-Z][a-zA-Z0-9_-]{0,39} [A-Z][a-zA-Z0-9_-]{0,39}[ \t\x{3000}]+([/／](?i:stop))$`)
+	pairedOpeners         = map[rune]rune{
 		'）': '（', '】': '【', '》': '《', '」': '「', '』': '『', '”': '“', '’': '‘',
 		')': '(', ']': '[',
 	}
@@ -52,25 +52,34 @@ var (
 
 // CleanText normalizes line endings and removes invisible zero-width spaces.
 func CleanText(s string) string {
+	return strings.TrimSpace(normalizeText(s))
+}
+
+func normalizeText(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
-	s = strings.ReplaceAll(s, "\u200b", "")
-	return strings.TrimSpace(s)
+	return strings.ReplaceAll(s, "\u200b", "")
 }
 
 // StripLeadingMention strips a single leading @mention in group messages while
 // keeping interior mentions, indentation, and newlines intact.
 func StripLeadingMention(raw, botID, aibotID string) string {
-	norm := strings.ReplaceAll(raw, "\r\n", "\n")
-	norm = strings.ReplaceAll(norm, "\r", "\n")
-	norm = strings.ReplaceAll(norm, "\u200b", "")
-	leftTrimmed := strings.TrimLeftFunc(norm, unicode.IsSpace)
+	return stripLeadingMention(raw, botID, aibotID, "")
+}
+
+func stripLeadingMention(raw, botID, aibotID, name string) string {
+	leftTrimmed := strings.TrimLeftFunc(normalizeText(raw), unicode.IsSpace)
 	text := strings.TrimSpace(leftTrimmed)
 	if text == "" {
 		return ""
 	}
-	for _, id := range []string{aibotID, botID} {
-		id = strings.TrimSpace(id)
+	// Match configured multi-word names and exact IDs before interpreting any
+	// whitespace in the remaining prose as part of a display name.
+	aibotID, botID, name = strings.TrimSpace(aibotID), strings.TrimSpace(botID), strings.TrimSpace(name)
+	if !strings.ContainsAny(name, " \t　") {
+		name = "" // Ordinary single-word names are covered by the generic matcher.
+	}
+	for _, id := range []string{name, aibotID, botID} {
 		if id == "" {
 			continue
 		}
@@ -81,19 +90,20 @@ func StripLeadingMention(raw, botID, aibotID string) string {
 					return ""
 				}
 				r, _ := utf8.DecodeRuneInString(rest)
-				if unicode.IsSpace(r) || r == '/' || r == '／' {
+				if unicode.IsSpace(r) || ((id == aibotID || id == botID) && (r == '/' || r == '／')) {
 					return strings.TrimSpace(rest)
 				}
 			}
 		}
 	}
-	// Strip WeCom's \u2005-delimited mention first (including display names with spaces
-	// or bare mentions whose trailing \u2005 would otherwise be trimmed).
 	if loc := reLeadingMentionWeCom.FindStringIndex(leftTrimmed); loc != nil {
 		return strings.TrimSpace(leftTrimmed[loc[1]:])
 	}
-	if reOnlyMention.MatchString(text) {
-		return ""
+	// Some clients send a two-word display name with ordinary spaces.
+	// In this ambiguous form accept only a title-cased name followed by
+	// self-cancellation, never a command with a target or arguments.
+	if match := reLegacySelfStop.FindStringSubmatch(text); match != nil {
+		return match[1]
 	}
 	if loc := reLeadingMention.FindStringIndex(text); loc != nil {
 		return strings.TrimSpace(text[loc[1]:])

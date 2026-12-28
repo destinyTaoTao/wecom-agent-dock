@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -73,12 +74,87 @@ func (s *Store) ReviewEntries(chatID string, since time.Time, code string) ([]Re
 
 func (s *Store) LastPublicStream(chatID, userID string, since time.Time) (string, error) {
 	var id string
-	err := s.db.QueryRow(`SELECT stream_id FROM recent_replies
-		WHERE chat_id=? AND user_id=? AND created_at>=? AND agent NOT LIKE '%:exec'
+	err := s.db.QueryRow(`SELECT CASE WHEN agent LIKE '%:exec' OR EXISTS (
+			SELECT 1 FROM kv_state WHERE key='replay:blocked:' || stream_id
+		) THEN '' ELSE stream_id END FROM recent_replies
+		WHERE chat_id=? AND user_id=? AND created_at>=?
 			AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
 		ORDER BY created_at DESC,rowid DESC LIMIT 1`, chatID, userID, since.Unix()).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
 	return id, err
+}
+
+const blockPreviousFeedbackSQL = `INSERT OR REPLACE INTO kv_state(key,value,updated_at)
+	SELECT 'replay:blocked:' || stream_id,'',? FROM recent_replies
+	WHERE chat_id=? AND user_id=? AND agent NOT LIKE '%:exec'
+		AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
+	ORDER BY created_at DESC,rowid DESC LIMIT 1`
+
+// BlockPreviousFeedback prevents a text vote after an elevated delivery from
+// targeting an earlier public answer. No elevated content or ID is persisted.
+func (s *Store) BlockPreviousFeedback(chatID, userID string) error {
+	_, err := s.db.Exec(blockPreviousFeedbackSQL, time.Now().Unix(), chatID, userID)
+	return err
+}
+
+// ConfirmRecoveredReply makes an acknowledged group replay the latest answer
+// without creating another vote target or reviving a disputed answer.
+func (s *Store) ConfirmRecoveredReply(cached Recovery, r RecentReply) error {
+	if r.StreamID == "" || r.Agent == "" || strings.HasSuffix(r.Agent, ":exec") || cached.Scope == "" {
+		return errors.New("invalid recovered reply")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().Unix()
+	oldScope := cached.storedScope()
+	if cached.Reply == nil {
+		// Legacy caches have no origin ID. Never guess which question was
+		// delivered or let a text vote fall through to the preceding answer.
+		_, err = tx.Exec(blockPreviousFeedbackSQL, now, r.ChatID, r.UserID)
+	} else {
+		var eligible bool
+		err = tx.QueryRow(`SELECT chat_id=? AND user_id=? AND agent=?
+			AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
+			FROM recent_replies WHERE stream_id=?`, r.ChatID, r.UserID, r.Agent, cached.Reply.StreamID).Scan(&eligible)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			// The first delivery was unconfirmed. Only this stream is public.
+			meta := *cached.Reply
+			meta.StreamID = r.StreamID
+			cached.Reply = &meta
+		case err != nil:
+			return err
+		case !eligible:
+			return errors.New("recovered reply no longer eligible")
+		default:
+			if _, err := tx.Exec("INSERT INTO kv_state(key,value,updated_at) VALUES(?,?,?)",
+				"replay:"+r.StreamID, cached.Reply.StreamID, now); err != nil {
+				return err
+			}
+			r.StreamID = cached.Reply.StreamID
+			if _, err := tx.Exec("DELETE FROM kv_state WHERE key=?", "replay:blocked:"+r.StreamID); err != nil {
+				return err
+			}
+		}
+		_, err = tx.Exec(saveReplySQL, r.StreamID, r.ChatID, r.UserID, r.Agent, r.Model, r.Role, r.Question, r.Answer, now)
+	}
+	if err != nil {
+		return err
+	}
+	// Do not extend the recovery TTL or confirm a different answer after reset.
+	update, err := tx.Exec(`UPDATE turn_recovery SET pending=0,scope_hash=?
+		WHERE session_key=? AND chat_id=? AND user_id=? AND scope_hash=? AND answer=?`,
+		cached.storedScope(), SessionKey(r.ChatID, r.UserID, r.Agent), r.ChatID, r.UserID, oldScope, cached.Answer)
+	if err != nil {
+		return err
+	}
+	if n, err := update.RowsAffected(); err != nil || n != 1 {
+		return errors.New("recovered answer changed")
+	}
+	return tx.Commit()
 }

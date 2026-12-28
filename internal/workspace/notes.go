@@ -61,6 +61,10 @@ func replaceNote(dir *os.Root, name string, data []byte) error {
 	if len(data) > maxNoteBytes {
 		return fmt.Errorf("%s 超过 4 MiB 上限", name)
 	}
+	return replaceFile(dir, name, data)
+}
+
+func replaceFile(dir *os.Root, name string, data []byte) error {
 	tmp := ".tmp-" + rand.Text()
 	if err := writeNewFile(dir, tmp, data); err != nil {
 		return err

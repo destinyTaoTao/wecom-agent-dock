@@ -511,6 +511,15 @@ func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) 
 			*dst = append(*dst, t)
 		}
 	}
+	// CleanText trims U+2005, including the delimiter of a standalone
+	// mention in the first mixed item. Keep that item intact for parsing.
+	var firstText string
+	addCurrentText := func(s string) {
+		if len(curTexts) == 0 {
+			firstText = s
+		}
+		addText(&curTexts, s)
+	}
 	addMedia := func(p *MediaPayload, kind string, fromQuote bool) {
 		if p != nil && strings.TrimSpace(p.URL) != "" {
 			refs = append(refs, mediaRef{payload: *p, kind: kind, fromQuote: fromQuote})
@@ -522,7 +531,7 @@ func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) 
 			switch item.MsgType {
 			case "text":
 				if item.Text != nil {
-					addText(&curTexts, item.Text.Content)
+					addCurrentText(item.Text.Content)
 				}
 			case "image":
 				addMedia(item.Image, "image", false)
@@ -540,9 +549,9 @@ func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) 
 	} else {
 		switch body.MsgType {
 		case "voice":
-			addText(&curTexts, body.Voice.EffectiveText())
+			addCurrentText(body.Voice.EffectiveText())
 		default:
-			addText(&curTexts, body.Text.Content)
+			addCurrentText(body.Text.Content)
 		}
 		addMedia(body.Image, "image", false)
 		if body.MsgType == "file" {
@@ -589,10 +598,9 @@ func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) 
 
 	rawText := strings.Join(curTexts, "\n")
 	text := rawText
-	if body.ChatType == "group" {
-		text = StripLeadingMention(rawText, c.opts.BotID, body.AibotID)
-	} else {
-		text = CleanText(rawText)
+	if body.ChatType == "group" && len(curTexts) > 0 {
+		curTexts[0] = firstText
+		text = stripLeadingMention(strings.Join(curTexts, "\n"), c.opts.BotID, body.AibotID, c.opts.Name)
 	}
 	quoteText := strings.Join(quoteTexts, "\n")
 

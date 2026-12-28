@@ -83,13 +83,27 @@ func attachToKillOnCloseJob(pid int) (windows.Handle, error) {
 
 // Kill forcefully terminates the entire child process tree.
 func (g *Guard) Kill() {
+	g.terminate(1)
+}
+
+// A distinct exit status lets the caller distinguish shutdown cleanup from
+// a CLI which already exited unsuccessfully but left a child holding stdout.
+const resultStopCode = 0x444F434B
+
+func (g *Guard) KillAfterResult() bool { return g.terminate(resultStopCode) }
+
+func StoppedAfterResult(state *os.ProcessState) bool {
+	return state != nil && state.ExitCode() == resultStopCode
+}
+
+func (g *Guard) terminate(code uint32) bool {
 	if g == nil {
-		return
+		return false
 	}
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
-		return
+		return false
 	}
 	g.closed = true
 	job := g.job
@@ -98,9 +112,9 @@ func (g *Guard) Kill() {
 	g.mu.Unlock()
 
 	if job != 0 {
-		_ = windows.TerminateJobObject(job, 1)
+		err := windows.TerminateJobObject(job, code)
 		_ = windows.CloseHandle(job)
-		return
+		return err == nil
 	}
 	if pid > 0 {
 		tk := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
@@ -111,6 +125,8 @@ func (g *Guard) Kill() {
 			}
 		}
 	}
+	// taskkill has no attributable exit code. Fail closed.
+	return false
 }
 
 // Close releases the job object handle after normal process exit.

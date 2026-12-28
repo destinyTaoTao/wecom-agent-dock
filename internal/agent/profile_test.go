@@ -40,6 +40,52 @@ func TestRegisteredAgentIsSelectable(t *testing.T) {
 	}
 }
 
+func TestTurnAdapterKeepsOriginalConfigThroughReload(t *testing.T) {
+	cfg := config.DefaultConfig().Agents
+	e := NewEngine(cfg, PoolOptions{})
+	defer e.Close()
+	first := make(map[string]Adapter)
+	for _, name := range e.Names() {
+		a, err := e.turnAdapter(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		first[name] = a
+	}
+	next := cfg
+	next.Codex.Binary = "new-codex"
+	next.Claude.Binary = "new-claude"
+	next.OpenCode.Binary = "new-opencode"
+	e.UpdateConfig(next)
+	if first["codex"].(*CodexAdapter).getConfig().Binary != cfg.Codex.Binary ||
+		first["claude"].(*ClaudeAdapter).getConfig().Binary != cfg.Claude.Binary ||
+		first["opencode"].(*OpenCodeAdapter).getConfig().Binary != cfg.OpenCode.Binary {
+		t.Fatal("an in-flight CLI configuration changed during reload")
+	}
+	second, err := e.turnAdapter("claude")
+	if err != nil || second.(*ClaudeAdapter).getConfig().Binary != next.Claude.Binary {
+		t.Fatal("a new turn retained the old adapter")
+	}
+}
+
+func TestProviderSecretsIncludeOpenCodeAuthFiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, "inherited"))
+	cfg := config.DefaultConfig().Agents
+	cfg.OpenCode.Env = map[string]string{"XDG_DATA_HOME": filepath.Join(home, "configured")}
+	putFixture(t, filepath.Join(home, ".local", "share", "opencode", "auth.json"), `{"example":{"key":"fixture-api-key"}}`)
+	putFixture(t, filepath.Join(home, "inherited", "opencode", "auth.json"), `{"example":{"access":"fixture-access"}}`)
+	putFixture(t, filepath.Join(home, "configured", "opencode", "auth.json"), `{"example":{"refresh":"fixture-refresh"}}`)
+	putFixture(t, filepath.Join(home, ".claude", "settings.json"), `{"key":"ordinary-field"}`)
+	got := ProviderSecrets(cfg)
+	if !slices.Contains(got, "fixture-api-key") || !slices.Contains(got, "fixture-access") ||
+		!slices.Contains(got, "fixture-refresh") || slices.Contains(got, "ordinary-field") {
+		t.Fatal("unexpected credential set for OpenCode")
+	}
+}
+
 func TestProviderSecretsCollectsHostCredentialsAndSkipsPWD(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

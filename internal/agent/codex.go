@@ -34,6 +34,8 @@ func (a *CodexAdapter) getConfig() config.CodexConfig {
 
 func (a *CodexAdapter) ApplyConfig(cfg config.AgentsConfig) { a.UpdateConfig(cfg.Codex) }
 
+func (a *CodexAdapter) snapshotForTurn() Adapter { return NewCodexAdapter(a.getConfig()) }
+
 func (a *CodexAdapter) UpdateConfig(cfg config.CodexConfig) {
 	a.mu.Lock()
 	a.cfg = cfg

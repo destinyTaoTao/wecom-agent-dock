@@ -3,6 +3,7 @@
 package subprocess
 
 import (
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -48,6 +49,15 @@ func (g *Guard) Kill() {
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 	}
 }
+
+// A process group kill cannot distinguish a prior external SIGKILL of
+// the leader. Preserve nonzero exits on platforms without a unique code.
+func (g *Guard) KillAfterResult() bool {
+	g.Kill()
+	return false
+}
+
+func StoppedAfterResult(_ *os.ProcessState) bool { return false }
 
 func (g *Guard) Close() {
 	if g == nil {

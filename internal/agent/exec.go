@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -30,6 +31,8 @@ type ProcessSpec struct {
 	DropEnv         []string
 	ExtraEnv        map[string]string
 	StaleErrorCheck func(parseErrMsg, stderr string) bool
+	// Only used by protocols with an explicit terminal result event.
+	resultExitGrace time.Duration
 }
 
 // CheckBinaryVersion resolves a CLI binary (unwrapping Windows .cmd shims) and
@@ -95,12 +98,29 @@ func RunProcessStream(
 	}
 	cmd.WaitDelay = 2 * time.Second
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
 	}
 	var stderrBuf subprocess.Output
-	cmd.Stderr = &stderrBuf
+	var stderr io.ReadCloser
+	if spec.resultExitGrace > 0 {
+		// A descendant can inherit stderr alone. Drain it under the same
+		// deadline as stdout, before Wait and its independent WaitDelay.
+		stderr, err = cmd.StderrPipe()
+		if err != nil {
+			_ = stdout.Close()
+			if writer, ok := cmd.Stdout.(io.Closer); ok {
+				_ = writer.Close()
+			}
+			return nil, err
+		}
+	} else {
+		cmd.Stderr = &stderrBuf
+	}
 
 	guard, err := subprocess.Start(cmd)
 	if err != nil {
@@ -111,14 +131,34 @@ func RunProcessStream(
 	stop := context.AfterFunc(ctx, guard.Kill)
 	defer stop()
 
+	var copying sync.WaitGroup
+	var stderrErr error
+	if stderr != nil {
+		copying.Go(func() { _, stderrErr = io.Copy(&stderrBuf, stderr) })
+	}
+	drain := func() {
+		_, _ = io.Copy(io.Discard, stdout)
+		copying.Wait()
+	}
+	closePipes := func() {
+		_ = stdout.Close()
+		if stderr != nil {
+			_ = stderr.Close()
+		}
+	}
 	res, parseErr := parseFn(stdout)
+	grace := spec.resultExitGrace
 	if errors.Is(parseErr, errOversizedEvent) {
 		guard.Kill()
+		if stderr != nil {
+			closePipes()
+		}
+		grace = 0
 	}
-	// Drain trailing diagnostics even when the parser stops at a result event.
-	_, _ = io.Copy(io.Discard, stdout)
-	// A CLI may emit its result and then hang during shutdown.
-	waitErr := cmd.Wait()
+	waitErr, interrupted, forced := waitForResultExit(ctx, drain, closePipes, cmd.Wait, guard.KillAfterResult, grace)
+	if waitErr == nil && !interrupted {
+		waitErr = stderrErr
+	}
 	stop()
 	if ctx.Err() != nil {
 		return res, ctx.Err()
@@ -147,6 +187,16 @@ func RunProcessStream(
 	if res == nil {
 		res = &TurnResult{}
 	}
+	// A parent can exit successfully while a child keeps the pipes open.
+	// Preserve an answer only for an explicit, successful terminal result.
+	// Never turn a genuine CLI error into success just because a timer fired.
+	if (interrupted && waitErr == nil) || (forced && subprocess.StoppedAfterResult(cmd.ProcessState)) {
+		if !res.confirmedResult {
+			return res, errors.New("CLI exit timed out without an explicit successful result")
+		}
+		res.ForcedExit = true
+		return res, nil
+	}
 	if waitErr != nil {
 		rawMsg := stderrStr
 		if rawMsg == "" {
@@ -174,6 +224,47 @@ func RunProcessStream(
 		return nil, fmt.Errorf("%s returned empty answer", agentName)
 	}
 	return res, nil
+}
+
+// A CLI may send a terminal event but keep running, leaving even the
+// pipe drains blocked. Bound both the drains and Wait, not model time.
+func waitForResultExit(ctx context.Context, drain, closePipes func(), wait func() error, kill func() bool, grace time.Duration) (waitErr error, interrupted, forced bool) {
+	if grace <= 0 {
+		drain()
+		return wait(), false, false
+	}
+	// Only the drain can need an explicit Close. Once Wait begins it
+	// owns the pipes, even at the deadline.
+	var mu sync.Mutex
+	draining, finished := true, false
+	// Cancellation must release inherited pipes even if the child has
+	// moved out of the process group managed by the guard.
+	shutdown, cancel := context.WithTimeout(ctx, grace)
+	defer cancel()
+	stop := context.AfterFunc(shutdown, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if finished {
+			return
+		}
+		// Stop writers before closing a potentially blocking pipe. A
+		// descendant may release stdout in response to the kill itself.
+		interrupted = draining
+		forced = kill()
+		if draining {
+			closePipes()
+		}
+	})
+	drain()
+	mu.Lock()
+	draining = false
+	mu.Unlock()
+	waitErr = wait()
+	mu.Lock()
+	finished = true
+	mu.Unlock()
+	stop()
+	return waitErr, interrupted, forced
 }
 
 type sanitizedError struct {

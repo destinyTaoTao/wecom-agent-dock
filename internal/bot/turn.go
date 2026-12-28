@@ -22,6 +22,19 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
+// Admission and execution must agree on which requests never use a checkout.
+// Only /last is cache-only. A continuation can still invoke the model.
+func recoveryCommand(msg *wecom.IncomingMessage, forceFresh bool, elevatedMode string) string {
+	if elevatedMode == "exec" || forceFresh || msg.HasMedia() || msg.HasQuote || msg.QuoteText != "" || msg.FromVoice {
+		return ""
+	}
+	switch cmd := strings.TrimSpace(msg.Text); cmd {
+	case "/last", "/continue", "继续":
+		return cmd
+	}
+	return ""
+}
+
 func (b *Bot) executeTurn(
 	slotCtx context.Context,
 	log *slog.Logger,
@@ -80,7 +93,7 @@ func (b *Bot) executeTurn(
 		if current == cfg {
 			return true
 		}
-		if !reflect.DeepEqual(current.Access, cfg.Access) {
+		if b.IsAdmin(msg.UserID) != isAdmin || !reflect.DeepEqual(current.Access, cfg.Access) {
 			return false
 		}
 		if !reflect.DeepEqual(dataPolicy(current, effAgent), policy) {
@@ -93,7 +106,11 @@ func (b *Bot) executeTurn(
 	}
 	slotCtx, stopWatching := b.watchAccess(slotCtx, sameAccess)
 	defer stopWatching()
+	var releaseCheckout func()
 	finish := func(status, text string) {
+		if releaseCheckout != nil {
+			releaseCheckout()
+		}
 		audit.Status = status
 		audit.DurationMS = time.Since(startedAt).Milliseconds()
 		b.recordAudit(audit)
@@ -246,21 +263,51 @@ func (b *Bot) executeTurn(
 		return
 	}
 	answerScope := fmt.Sprintf("%x", sha256.Sum256(scopeBytes))
+	deliver := func(text string, recoverable bool) (bool, error) {
+		start := time.Now()
+		inline, err := stream.FinishAnswer(slotCtx, text, recoverable)
+		audit.Details.DeliveryMS = time.Since(start).Milliseconds()
+		audit.DurationMS = time.Since(startedAt).Milliseconds()
+		if err != nil {
+			audit.ErrorMsg = truncateForLog(b.replyText(err.Error(), false), 500)
+		} else if adminElevated {
+			// Acknowledged elevated replies have no public feedback target.
+			// Suppress fallback even if the window expires just after the ACK.
+			if err := b.store.BlockPreviousFeedback(msg.ChatID, msg.UserID); err != nil {
+				log.Warn("cannot block previous feedback after elevated delivery")
+			}
+		}
+		return inline, err
+	}
 	// A recovery command participates in the same FIFO and authorization checks.
-	recoverCmd := strings.TrimSpace(msg.Text)
 	resumeOnly := false
-	if elevatedMode != "exec" && !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && (recoverCmd == "/last" || recoverCmd == "/continue" || recoverCmd == "继续") {
+	if recoverCmd := recoveryCommand(msg, forceFresh, elevatedMode); recoverCmd != "" {
 		cached, err := b.store.Recovery(msg.ChatID, msg.UserID, sessionAgent)
 		if err != nil {
 			finish("error", "读取历史答案失败。")
 			return
 		}
 		if cached.Scope == answerScope && cached.Answer != "" && (cached.Pending || recoverCmd == "/last") {
-			_, err = stream.FinishAnswer(slotCtx, "（重发最近一次完整答案，部分内容可能已送达）\n"+replyText(cached.Answer), true)
+			answer := replyText(cached.Answer)
+			_, err = deliver("（重发最近一次完整答案，部分内容可能已送达）\n"+answer, true)
 			if err == nil {
 				room.mu.Lock()
 				if _, ok := valid(); ok {
-					_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
+					var saveErr error
+					if msg.ChatType == "group" && !adminElevated {
+						fields := b.credentialFilter.snapshot()
+						r := store.RecentReply{StreamID: stream.StreamID(), ChatID: msg.ChatID, UserID: msg.UserID,
+							Agent: sessionAgent, Answer: truncateForLog(fields.text(answer, false), 4000)}
+						if meta := cached.Reply; meta != nil {
+							r.Question, r.Model, r.Role = fields.text(meta.Question, false), fields.text(meta.Model, false), meta.Role
+						}
+						saveErr = b.store.ConfirmRecoveredReply(cached, r)
+					} else {
+						saveErr = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
+					}
+					if saveErr != nil {
+						log.Warn("cannot record recovered answer delivery")
+					}
 				}
 				room.mu.Unlock()
 			}
@@ -279,38 +326,52 @@ func (b *Bot) executeTurn(
 		msg.Text = "继续上次排查。先核实已完成的步骤和未知结果，禁止重做任何写操作。"
 	}
 
-	// Refresh only with exclusive access; keep the exact checked commits stable
-	// across the model call. Concurrent turns may share a verified checkout.
-	// Elevated admin takeover turns never touch or lock shared detached worktrees.
+	// Scoped readers can share a clean checkout. Native CLIs may write to it,
+	// so hold exclusive access from inspection through post-turn cleanup.
+	// Elevated takeovers do not use these worktrees.
 	refs := ""
 	locked := false
+	exclusive := nativeMode != ""
 	var postTurnClean []store.Project
-	// Run post-turn native worktree cleanup AFTER stream delivery and after
-	// releasing room.mu and room.code so users never wait on git clean.
-	defer func() {
-		if nativeMode != "" && len(postTurnClean) > 0 && room.code.TryLock() {
-			cleanCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-			for _, p := range postTurnClean {
-				_ = b.ws.CleanManagedWorktree(cleanCtx, msg.ChatID, p.Repo, p.Dir, p.Branch)
-			}
-			stop()
-			room.code.Unlock()
+	releaseCheckout = func() {
+		if !locked {
+			return
 		}
-	}()
-	release := func() {
-		if locked {
+		locked = false
+		if !exclusive {
 			room.code.RUnlock()
-			locked = false
+			return
+		}
+		defer room.code.Unlock()
+		if len(postTurnClean) > 0 {
+			cleanCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			for _, p := range postTurnClean {
+				if err := b.ws.CleanManagedWorktree(cleanCtx, msg.ChatID, p.Repo, p.Dir, p.Branch); err != nil {
+					log.Warn("native worktree cleanup failed; next turn must revalidate", "project", p.Alias)
+				}
+			}
 		}
 	}
-	defer release()
+	defer releaseCheckout()
 	if !adminElevated && len(projects(g)) > 0 {
+		if exclusive {
+			if err := room.waitForCheckout(turnCtx, true); err != nil {
+				finish("cancelled", "等待本群工作树时已停止或超时。")
+				return
+			}
+			locked = true
+			if g, ok = valid(); !ok {
+				finish("cancelled", "会话已变更。")
+				return
+			}
+		}
 		ttl := time.Duration(cfg.Sync.TTLMinutes) * time.Minute
 		if ttl > 0 && (g.LastSyncAt == 0 || time.Since(time.Unix(g.LastSyncAt, 0)) >= ttl) {
 			stream.UpdateStage("正在同步项目分支…")
 			var syncErr error
 			validNow := true
-			if room.code.TryLock() {
+			if exclusive || room.code.TryLock() {
 				var needSync bool
 				var syncList []store.Project
 				room.mu.Lock()
@@ -337,7 +398,9 @@ func (b *Bot) executeTurn(
 						room.mu.Unlock()
 					}
 				}
-				room.code.Unlock()
+				if !exclusive {
+					room.code.Unlock()
+				}
 			} else {
 				// Concurrent turn is actively reading this checkout; reuse
 				// the verified snapshot instead of aborting this user's turn.
@@ -356,8 +419,13 @@ func (b *Bot) executeTurn(
 				return
 			}
 		}
-		room.code.RLock()
-		locked = true
+		if !exclusive {
+			if err := room.waitForCheckout(turnCtx, false); err != nil {
+				finish("cancelled", "等待本群工作树时已停止或超时。")
+				return
+			}
+			locked = true
+		}
 		lockedProjects := projects(g)
 		refs, err = b.syncProjectListMode(turnCtx, msg.ChatID, lockedProjects, false, nativeMode != "")
 		if err != nil {
@@ -370,6 +438,11 @@ func (b *Bot) executeTurn(
 		}
 		if nativeMode != "" {
 			postTurnClean = lockedProjects
+			// A timeout may exhaust the cleanup budget on an earlier project.
+			// Never let a later scoped reader reuse the pre-native cache entry.
+			for _, p := range postTurnClean {
+				b.ws.InvalidateWorktreeCache(p.Dir)
+			}
 		}
 	}
 	if _, ok := valid(); !ok {
@@ -556,9 +629,7 @@ func (b *Bot) executeTurn(
 		idleExpired := cfg.Sync.SessionIdleMinutes > 0 &&
 			!msg.HasQuote &&
 			time.Since(time.Unix(sess.LastActiveAt, 0)) > time.Duration(cfg.Sync.SessionIdleMinutes)*time.Minute
-		turnsExceeded := cfg.Sync.SessionMaxTurns > 0 &&
-			sess.TurnCount >= int64(cfg.Sync.SessionMaxTurns)
-		if !idleExpired && !turnsExceeded {
+		if !idleExpired && !turnLimitReached(sess, cfg.Sync) {
 			threadID = sess.ThreadID
 			storedHash, routeJSON, _ := strings.Cut(sess.ContextHash, "\n")
 			contextChanged = storedHash != curHash
@@ -752,9 +823,12 @@ func (b *Bot) executeTurn(
 			stream.UpdateStage(replyText(stage))
 		}
 	})
-	release()
+	// Snapshot the result before bounded Git cleanup. A deadline reached
+	// during cleanup must not turn a completed model response into a timeout.
+	execCtxErr := turnCtx.Err()
 	execDuration := time.Since(execStartedAt)
 	audit.Details.EngineMS = execDuration.Milliseconds()
+	releaseCheckout()
 	audit.DurationMS = time.Since(startedAt).Milliseconds()
 	var next *store.Session
 	if res != nil {
@@ -762,12 +836,7 @@ func (b *Bot) executeTurn(
 		audit.Details.ToolCalls = res.ToolCalls
 		audit.Details.ToolReturns = res.ToolReturns
 		audit.Details.ToolFailures = res.ToolFailures
-		for _, tool := range res.Tools {
-			audit.Details.Tools = append(audit.Details.Tools, b.replyText(tool, false))
-		}
-		if res.Model != "" {
-			audit.Model = b.replyText(res.Model, false)
-		}
+		b.redactResultMetadata(audit, res)
 		next = sessionAfterTurn(sess, res, audit, curHash)
 		next.Agent = sessionAgent
 	}
@@ -784,32 +853,42 @@ func (b *Bot) executeTurn(
 		finish("cancelled", "🔒 本轮技能授权已到期或撤销，排查已停止。请重新提问以使用当前可用的工具。")
 		return
 	}
-	if runErr == nil && turnCtx.Err() != nil {
-		runErr = turnCtx.Err()
+	if runErr == nil {
+		runErr = execCtxErr
+		if runErr == nil {
+			runErr = slotCtx.Err()
+		}
 	}
 	if runErr != nil {
 		// A confirmed thread ID permits manual continuation even if the first
 		// turn timed out. Never publish failed text or replay the original request.
 		canContinue := false
-		if res != nil && res.ThreadID != "" && !errors.Is(runErr, agent.ErrStaleSession) {
+		if failedTurnHasProgress(res, threadID) && !errors.Is(runErr, agent.ErrStaleSession) {
 			room.mu.Lock()
 			if _, ok := valid(); ok {
-				canContinue = b.store.SaveSession(next) == nil
+				if err := b.store.SaveSession(next); err != nil {
+					log.Warn("failed to save interrupted session")
+				} else {
+					canContinue = !turnLimitReached(next, cfg.Sync)
+				}
 			}
 			room.mu.Unlock()
 		}
 		var reply string
 		switch {
 		case errors.Is(runErr, agent.ErrStaleSession) && nativeMode != "":
-			room.mu.Lock()
-			if _, ok := valid(); ok {
-				_, _ = b.store.DeleteSession(msg.ChatID, msg.UserID, sessionAgent)
-			}
-			room.mu.Unlock()
 			audit.Status = "error"
 			audit.ErrorMsg = "native session expired"
-			reply = "原生会话已失效，已自动清理失效会话，本轮没有自动重试。请先核实上次执行结果，再重新提问。"
-		case errors.Is(turnCtx.Err(), context.DeadlineExceeded):
+			reply = "原生会话已失效，本轮没有自动重试。请先核实上次执行结果，再重新提问。"
+			room.mu.Lock()
+			if _, ok := valid(); ok {
+				if err := b.store.ForgetThread(msg.ChatID, msg.UserID, sessionAgent, threadID); err != nil {
+					audit.ErrorMsg = "failed to clear expired native session"
+					reply = "原生会话已失效，清理失败，本轮没有自动重试。请先核实上次执行结果，再发「新问题 + 问题内容」。"
+				}
+			}
+			room.mu.Unlock()
+		case errors.Is(execCtxErr, context.DeadlineExceeded):
 			audit.Status = "timeout"
 			audit.ErrorMsg = "turn timeout"
 			reply = fmt.Sprintf("⏱️ 本次排查已超时（%d 秒），任务已停止。可以缩小范围，补充单号或 TraceId 后再试。", cfg.Concurrency.TurnTimeoutSeconds)
@@ -833,7 +912,11 @@ func (b *Bot) executeTurn(
 			}
 		}
 		if canContinue && elevatedMode != "exec" {
-			reply += " 可在 30 分钟内发 /continue 续接。"
+			minutes := 30
+			if cfg.Sync.SessionIdleMinutes > 0 {
+				minutes = min(minutes, cfg.Sync.SessionIdleMinutes)
+			}
+			reply += fmt.Sprintf(" 可在 %d 分钟内发 /continue 续接。", minutes)
 		}
 		if audit.Status == "partial" || audit.Status == "error" {
 			reply += notice
@@ -867,14 +950,33 @@ func (b *Bot) executeTurn(
 		b.engine.EvictSession(sessionKey)
 	}
 	cleanAnswer := strings.TrimSpace(res.Answer) + notice
+	if res.ForcedExit {
+		log.Warn("CLI stopped after confirmed result exceeded exit grace")
+		cleanAnswer = "⚠️ 已收到完整答案，CLI 退出超时，已停止等待。请核对工具执行结果，避免重复操作。\n\n" + cleanAnswer
+	}
 	evidenceLine := formatEvidenceFooter(res.Tools, refs)
 	if evidenceLine != "" {
 		cleanAnswer += "\n\n> " + evidenceLine
 	}
 	cleanAnswer = replyText(cleanAnswer)
+	var recent *store.RecentReply
+	if !adminElevated {
+		fields := b.credentialFilter.snapshot()
+		recent = &store.RecentReply{
+			StreamID: stream.StreamID(), ChatID: msg.ChatID, UserID: msg.UserID,
+			Agent: effAgent, Model: fields.text(res.Model, false), Role: role,
+			Question: truncateForLog(fields.text(msg.Text, false), 500),
+			Answer:   truncateForLog(wecom.MaskBusiness(cleanAnswer), 4000),
+		}
+	}
 	recoverable := false
 	if elevatedMode != "exec" {
-		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, sessionAgent, store.Recovery{Answer: cleanAnswer, Pending: true, Scope: answerScope}); err != nil {
+		cache := store.Recovery{Answer: cleanAnswer, Pending: true, Scope: answerScope}
+		if msg.ChatType == "group" && recent != nil {
+			cache.Reply = &store.RecoveryReply{StreamID: recent.StreamID, Role: role,
+				Model: recent.Model, Question: recent.Question}
+		}
+		if err = b.store.SaveRecovery(msg.ChatID, msg.UserID, sessionAgent, cache); err != nil {
 			log.Warn("cannot cache answer for recovery")
 		} else {
 			recoverable = true
@@ -919,17 +1021,13 @@ func (b *Bot) executeTurn(
 		deliverText = cleanAnswer + sep + "🛡️ [管理员接管模式]"
 	}
 
-	deliveryStart := time.Now()
-	inline, finishErr := stream.FinishAnswer(slotCtx, deliverText, recoverable)
-	audit.Details.DeliveryMS = time.Since(deliveryStart).Milliseconds()
-	audit.DurationMS = time.Since(startedAt).Milliseconds()
+	inline, finishErr := deliver(deliverText, recoverable)
 	if finishErr != nil {
-		log.Error("deliver final reply failed", "err", b.replyText(finishErr.Error(), false))
+		log.Error("deliver final reply failed", "err", audit.ErrorMsg)
 		audit.Status = "delivery_unknown"
 		if slotCtx.Err() != nil {
 			audit.Status = "cancelled"
 		}
-		audit.ErrorMsg = b.replyText(finishErr.Error(), false)
 	} else {
 		audit.Status = "ok"
 	}
@@ -945,18 +1043,10 @@ func (b *Bot) executeTurn(
 		if recoverable {
 			_ = b.store.ConfirmRecovery(msg.ChatID, msg.UserID, sessionAgent)
 		}
-		if !adminElevated {
-			_ = b.store.SaveRecentReply(&store.RecentReply{
-				StreamID:  stream.StreamID(),
-				ChatID:    msg.ChatID,
-				UserID:    msg.UserID,
-				Agent:     effAgent,
-				Model:     res.Model,
-				Role:      role,
-				Question:  truncateForLog(b.replyText(msg.Text, false), 500),
-				Answer:    truncateForLog(wecom.MaskBusiness(cleanAnswer), 4000),
-				CreatedAt: time.Now().Unix(),
-			})
+		if recent != nil {
+			if err := b.store.SaveRecentReply(recent); err != nil {
+				log.Warn("cannot record delivered answer for feedback")
+			}
 		}
 		if adminElevated {
 			slog.Warn("admin group elevated turn completed",
@@ -1101,6 +1191,18 @@ func loadTurnSkill(dir string) (string, error) {
 		return "", errors.New("invalid skill content")
 	}
 	return filepath.Join(dir, rel) + "\n" + string(raw), nil
+}
+
+func turnLimitReached(s *store.Session, cfg config.SyncConfig) bool {
+	return cfg.SessionMaxTurns > 0 && s.TurnCount >= int64(cfg.SessionMaxTurns)
+}
+
+// A resume parser starts with the caller's ID, even if the CLI exits without
+// a single event. Do not mark new context as seen or advance the turn meter
+// solely because the ID was echoed. A newly issued ID is itself evidence.
+func failedTurnHasProgress(r *agent.TurnResult, requestedID string) bool {
+	return r != nil && r.ThreadID != "" && (r.ThreadID != requestedID || r.Answer != "" ||
+		r.ToolCalls > 0 || len(r.Tools) > 0 || r.Usage.InputTokens > 0 || r.Usage.OutputTokens > 0)
 }
 
 // Persist the meter alongside the thread. A resumed CLI can report cumulative

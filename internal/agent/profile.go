@@ -138,27 +138,58 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 			add(key, value)
 		}
 	}
-	user, err := os.UserHomeDir()
-	if err == nil && strings.TrimSpace(user) != "" {
-		// Always read host Claude settings/credentials regardless of UseModelSettings,
-		// since native/native-full and admin turns inherit the host CLI config directly.
-		collectJSONSecrets(filepath.Join(user, ".claude", "settings.json"), add)
-		collectJSONSecrets(filepath.Join(user, ".claude", ".credentials.json"), add)
-	}
-	seenCodexHomes := make(map[string]bool)
-	for _, home := range []string{cfg.Codex.CodexHome, os.Getenv("CODEX_HOME"), filepath.Join(user, ".codex")} {
-		home = strings.TrimSpace(home)
-		if home == "" || (user == "" && home == ".codex") {
-			continue
-		}
-		norm := normalizePathForCompare(home)
-		if seenCodexHomes[norm] {
-			continue
-		}
-		seenCodexHomes[norm] = true
-		collectJSONSecrets(filepath.Join(home, "auth.json"), add)
+	for _, path := range providerCredentialPaths(cfg) {
+		collectJSONSecrets(path, add)
 	}
 	return values
+}
+
+// providerCredentialPaths includes the host defaults used by scoped profiles
+// as well as the inherited and overridden homes used by native CLIs.
+func providerCredentialPaths(cfg config.AgentsConfig) []string {
+	var paths []string
+	seen := make(map[string]bool)
+	add := func(home string, names ...string) {
+		if strings.TrimSpace(home) == "" {
+			return
+		}
+		for _, name := range names {
+			path := filepath.Join(home, name)
+			key := normalizePathForCompare(path)
+			if !seen[key] {
+				seen[key] = true
+				paths = append(paths, path)
+			}
+		}
+	}
+	claude := func(home string) { add(home, "settings.json", ".credentials.json") }
+	codex := func(home string) { add(home, "auth.json") }
+	openCode := func(data string) { add(data, filepath.Join("opencode", "auth.json")) }
+	if user, err := os.UserHomeDir(); err == nil && user != "" {
+		claude(filepath.Join(user, ".claude"))
+		codex(filepath.Join(user, ".codex"))
+		openCode(filepath.Join(user, ".local", "share"))
+	}
+	claude(os.Getenv("CLAUDE_CONFIG_DIR"))
+	codex(os.Getenv("CODEX_HOME"))
+	openCode(os.Getenv("XDG_DATA_HOME"))
+	codex(cfg.Codex.CodexHome)
+	for name, home := range cfg.Claude.Env {
+		if envKeyNorm(name) == "CLAUDE_CONFIG_DIR" {
+			claude(home)
+		}
+	}
+	for name, home := range cfg.Codex.Env {
+		if envKeyNorm(name) == "CODEX_HOME" {
+			codex(home)
+		}
+	}
+	for name, home := range cfg.OpenCode.Env {
+		if envKeyNorm(name) == "XDG_DATA_HOME" {
+			openCode(home)
+		}
+	}
+	return paths
 }
 
 func isSecretKeyName(key string) bool {
@@ -189,6 +220,9 @@ func isSecretKeyName(key string) bool {
 
 func collectJSONSecrets(path string, add func(key, value string)) {
 	const maxCredentialBytes = 1 << 20
+	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() || st.Size() > maxCredentialBytes {
+		return
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return
@@ -202,6 +236,7 @@ func collectJSONSecrets(path string, add func(key, value string)) {
 	if json.Unmarshal(raw, &root) != nil {
 		return
 	}
+	openCodeAuth := filepath.Base(path) == "auth.json" && filepath.Base(filepath.Dir(path)) == "opencode"
 	var walk func(v any, depth int)
 	walk = func(v any, depth int) {
 		if depth > 8 {
@@ -211,6 +246,10 @@ func collectJSONSecrets(path string, add func(key, value string)) {
 		case map[string]any:
 			for k, child := range node {
 				if s, ok := child.(string); ok {
+					if openCodeAuth && (k == "key" || k == "access" || k == "refresh") {
+						add("token", s)
+						continue
+					}
 					add(k, s)
 				} else {
 					walk(child, depth+1)

@@ -122,7 +122,7 @@ func TestSlowGitAutoTTLSyncStopAndStatusReturnQuickly(t *testing.T) {
 	if stopDur >= 500*time.Millisecond {
 		t.Fatalf("/stop blocked during slow git TTL sync: took %v", stopDur)
 	}
-	if !strings.Contains(trStop.latest(), "已强杀") {
+	if !strings.Contains(trStop.latest(), "已请求停止") {
 		t.Fatalf("expected /stop to cancel active syncing turn, got %q", trStop.latest())
 	}
 
@@ -185,7 +185,7 @@ func TestSlowGitManualSyncStopAndStatusReturnQuickly(t *testing.T) {
 	if d := time.Since(tStop); d >= 500*time.Millisecond {
 		t.Fatalf("/stop blocked during manual /sync: took %v", d)
 	}
-	if !strings.Contains(trStop.latest(), "已强杀") {
+	if !strings.Contains(trStop.latest(), "已请求停止") {
 		t.Fatalf("expected /stop to cancel manual /sync, got %q", trStop.latest())
 	}
 
@@ -237,7 +237,7 @@ func TestSlowGitInitStopAndStatusReturnQuickly(t *testing.T) {
 	if d := time.Since(tStop); d >= 500*time.Millisecond {
 		t.Fatalf("/stop blocked during slow /init: took %v", d)
 	}
-	if !strings.Contains(trStop.latest(), "已强杀") {
+	if !strings.Contains(trStop.latest(), "已请求停止") {
 		t.Fatalf("expected /stop to cancel slow /init, got %q", trStop.latest())
 	}
 

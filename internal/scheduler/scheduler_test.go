@@ -9,6 +9,66 @@ import (
 	"time"
 )
 
+func TestSerialTasksWaitWithoutReservingGlobalCapacity(t *testing.T) {
+	s := New(Options{MaxGlobal: 2, MaxPerGroup: 2})
+	defer s.Close()
+	first := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	opts := SubmitOptions{QueueTimeout: 2 * time.Second, SerializeInChat: true}
+	done := make(chan error, 2)
+	go func() {
+		done <- s.SubmitWithOptions(t.Context(), "one", "alice", false, opts, nil, func(context.Context) {
+			close(first)
+			<-release
+		})
+	}()
+	select {
+	case <-first:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first task failed to start")
+	}
+	queued := make(chan int, 1)
+	go func() {
+		done <- s.SubmitWithOptions(t.Context(), "one", "bob", false, opts, func(pos int) {
+			queued <- pos
+		}, func(context.Context) {
+			select {
+			case <-release:
+			default:
+				t.Error("two serialized tasks overlapped")
+			}
+		})
+	}()
+	select {
+	case pos := <-queued:
+		if pos < 1 {
+			t.Fatal("second serialized task did not queue")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("second task was not admitted")
+	}
+	for _, chat := range []string{"two", "one"} {
+		other := opts
+		other.SerializeInChat = chat == "two"
+		err := s.SubmitWithOptions(t.Context(), chat, "carol", false, other, nil, func(context.Context) {
+			if st := s.Stats("one"); st.QueuedInChat != 1 || st.ActiveGlobal != 2 {
+				t.Errorf("unexpected reservations: %+v", st)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	unblock()
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSameUserSerialDifferentUsersParallel(t *testing.T) {
 	sched := New(Options{MaxGlobal: 4, MaxPerGroup: 3, MaxQueuePerUser: 3, RateLimitPerMin: 20})
 	defer sched.Close()

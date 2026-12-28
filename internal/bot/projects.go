@@ -18,8 +18,8 @@ import (
 )
 
 // mu serializes short administrative read/modify/write and session commits.
-// code protects a checkout across Git syncs (write lock) and agent turns
-// (read lock, allowing concurrent readers).
+// code protects a checkout across Git syncs and native turns (write lock)
+// and scoped turns (read lock, allowing concurrent readers).
 // Lock ordering: never acquire code or perform Git/network I/O while holding mu;
 // mu and syncMu are always short leaf critical sections.
 type roomState struct {
@@ -30,6 +30,33 @@ type roomState struct {
 	syncSeq    uint64
 	syncUserID string
 	syncCancel context.CancelFunc
+}
+
+// sync.RWMutex has no cancellable wait. Avoid a helper goroutine that would
+// outlive /stop and potentially acquire an abandoned lock later.
+func (r *roomState) waitForCheckout(ctx context.Context, exclusive bool) error {
+	try := r.code.TryRLock
+	if exclusive {
+		try = r.code.TryLock
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if try() {
+		return nil
+	}
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			if try() {
+				return nil
+			}
+		}
+	}
 }
 
 func (r *roomState) registerSync(userID string, cancel context.CancelFunc) uint64 {
@@ -212,7 +239,9 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	}
 	defer op.close()
 	if cfg.NativeGroupMode() != "" {
-		_ = b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, repo, branch)
+		if err := b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, repo, branch); err != nil {
+			return "绑定失败，无法确认工作树状态：" + err.Error()
+		}
 	}
 	dir, info, err := b.ws.EnsureWorktree(op.ctx, msg.ChatID, repo, branch)
 	if err != nil {
@@ -232,6 +261,7 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		room.mu.Unlock()
 		return "读取项目失败"
 	}
+	previous := projects(g)
 	p := store.Project{Alias: alias, Repo: repo, Branch: branch, Dir: dir}
 	if g.RepoOriginPath == "" || strings.EqualFold(g.RepoOriginPath, repo) {
 		g.RepoAlias, g.RepoOriginPath, g.Branch, g.WorktreePath = alias, repo, branch, dir
@@ -255,7 +285,7 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	}
 	room.mu.Unlock()
 	// op still holds room.code.Lock(); safely remove any superseded detached worktree.
-	b.pruneUnusedWorktrees(ctx, msg.ChatID, g)
+	b.pruneUnusedWorktrees(ctx, msg.ChatID, g, previous)
 	return fmt.Sprintf("已绑定 %s @ %s (%s)，开关状态保持不变。", alias, branch, info.Commit)
 }
 
@@ -301,20 +331,24 @@ func normalizeRepoSyncKey(repo string) string {
 	return p
 }
 
-func (b *Bot) pruneUnusedWorktrees(ctx context.Context, chatID string, g *store.Group) {
+func (b *Bot) pruneUnusedWorktrees(ctx context.Context, chatID string, g *store.Group, previous []store.Project) {
 	if g == nil {
 		return
 	}
-	var keep []string
+	keep := append([]string{g.RepoOriginPath}, g.RelatedDirs...)
 	for _, p := range projects(g) {
 		if p.Dir != "" {
 			keep = append(keep, p.Dir)
 		}
 	}
-	b.ws.PruneGroupWorktrees(ctx, chatID, keep)
+	var old []workspace.WorktreeBinding
+	for _, p := range previous {
+		old = append(old, workspace.WorktreeBinding{Repo: p.Repo, Dir: p.Dir, Branch: p.Branch})
+	}
+	b.ws.PruneGroupWorktrees(ctx, chatID, keep, old...)
 }
 
-func (b *Bot) tryPruneUnusedWorktrees(ctx context.Context, chatID string) {
+func (b *Bot) tryPruneUnusedWorktrees(ctx context.Context, chatID string, previous []store.Project) {
 	room := b.room(chatID)
 	if !room.code.TryLock() {
 		return
@@ -326,7 +360,7 @@ func (b *Bot) tryPruneUnusedWorktrees(ctx context.Context, chatID string) {
 	if err != nil || g == nil {
 		return
 	}
-	b.pruneUnusedWorktrees(ctx, chatID, g)
+	b.pruneUnusedWorktrees(ctx, chatID, g, previous)
 }
 
 func (b *Bot) syncProjectList(ctx context.Context, chatID string, list []store.Project, force bool) (string, error) {
@@ -337,21 +371,21 @@ func (b *Bot) syncProjectListMode(ctx context.Context, chatID string, list []sto
 	if len(list) == 0 {
 		return "", nil
 	}
+	prepare := func(ctx context.Context, p store.Project) (workspace.SyncResult, error) {
+		if native {
+			if err := b.ws.CleanManagedWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch); err != nil {
+				return workspace.SyncResult{}, err
+			}
+		}
+		if force {
+			return b.ws.SyncWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch, 0, 0, true)
+		}
+		return b.ws.InspectBoundWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch)
+	}
 	if !force || len(list) == 1 {
 		refs := make([]string, 0, len(list))
 		for _, p := range list {
-			var res workspace.SyncResult
-			var err error
-			if force {
-				if native {
-					_ = b.ws.CleanManagedWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch)
-				}
-				res, err = b.ws.SyncWorktree(ctx, chatID, p.Repo, p.Dir, p.Branch, 0, 0, true)
-			} else if native {
-				res, err = b.ws.InspectWorktreeAllowDirty(ctx, p.Repo, p.Dir, p.Branch)
-			} else {
-				res, err = b.ws.InspectWorktree(ctx, p.Repo, p.Dir, p.Branch)
-			}
+			res, err := prepare(ctx, p)
 			if err != nil {
 				return "", fmt.Errorf("%s @ %s：%w", p.Alias, p.Branch, err)
 			}
@@ -392,10 +426,7 @@ func (b *Bot) syncProjectListMode(ctx context.Context, chatID string, list []sto
 				if syncCtx.Err() != nil {
 					return
 				}
-				if native {
-					_ = b.ws.CleanManagedWorktree(syncCtx, chatID, item.p.Repo, item.p.Dir, item.p.Branch)
-				}
-				res, err := b.ws.SyncWorktree(syncCtx, chatID, item.p.Repo, item.p.Dir, item.p.Branch, 0, 0, true)
+				res, err := prepare(syncCtx, item.p)
 				if err != nil {
 					errMu.Lock()
 					if firstErr == nil {

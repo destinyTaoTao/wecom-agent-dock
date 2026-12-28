@@ -79,17 +79,12 @@ func cmdRun(args []string) int {
 		return 1
 	}
 
-	closeLog := setupLogging(cfg)
-	defer closeLog()
-
-	lockPath := filepath.Join(cfg.DataDir, "wecom-agent-dock.lock")
-	instLock, err := observability.AcquireInstanceLock(lockPath)
+	closeInstance, err := setupInstanceLogging(cfg)
 	if err != nil {
-		slog.Error("instance lock rejected", "err", err)
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		return 1
 	}
-	defer instLock.Release()
+	defer closeInstance()
 
 	dbPath := filepath.Join(cfg.DataDir, "bot.db")
 	st, err := store.Open(dbPath)
@@ -405,7 +400,13 @@ func windowsCodexIsolationWarning(goos string, cfg *config.Config, available map
 	return "[WARN] Windows 下 Codex 受限模式无系统级 deny-read 隔离（仅 unelevated sandbox），敏感路径读取隔离弱于非 Windows 环境。"
 }
 
-func setupLogging(cfg *config.Config) func() {
+func setupInstanceLogging(cfg *config.Config) (func(), error) {
+	// Opening the log can recover a staged rotation. Only the instance owner
+	// may touch those files, including during startup and shutdown.
+	instLock, err := observability.AcquireInstanceLock(filepath.Join(cfg.DataDir, "wecom-agent-dock.lock"))
+	if err != nil {
+		return nil, err
+	}
 	level := slog.LevelInfo
 	switch strings.ToLower(cfg.Logging.Level) {
 	case "debug":
@@ -433,7 +434,10 @@ func setupLogging(cfg *config.Config) func() {
 	slog.SetDefault(slog.New(handler))
 	return func() {
 		if rot != nil {
-			_ = rot.Close()
+			if err := rot.Close(); err != nil {
+				fmt.Fprintln(os.Stderr, "[WARN] 日志关闭或过期备份清理失败，请检查日志目录。")
+			}
 		}
-	}
+		instLock.Release()
+	}, nil
 }

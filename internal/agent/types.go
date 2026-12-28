@@ -105,6 +105,8 @@ type TurnResult struct {
 	Model                                string
 	Usage                                TokenUsage
 	WarmHit                              bool // true when served by a reused warm session process
+	ForcedExit                           bool // confirmed answer, but the CLI hung during shutdown
+	confirmedResult                      bool // explicit successful terminal event with nonempty content
 }
 
 type CheckStatus struct {

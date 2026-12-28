@@ -98,7 +98,7 @@ func TestWSStopCanInterruptSameSendersGitCommand(t *testing.T) {
 			t.Fatal("same-sender /stop queued behind the Git operation it must cancel")
 		}
 	}
-	if !strings.Contains(got, "已取消") || !strings.Contains(got, "已强杀") {
+	if !strings.Contains(got, "已取消") || !strings.Contains(got, "已请求停止") {
 		t.Fatalf("missing cancellation %q", got)
 	}
 }

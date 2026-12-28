@@ -334,7 +334,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 				defer op.close()
 			}
 			if mode != "" {
-				_ = b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, p.repo, p.branch)
+				if err := b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, p.repo, p.branch); err != nil {
+					return "初始化失败，无法确认工作树状态：" + err.Error()
+				}
 			}
 			wtDir, sres, wtErr := b.ws.EnsureWorktree(op.ctx, msg.ChatID, p.repo, p.branch)
 			if wtErr != nil {
@@ -378,6 +380,7 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		room.mu.Unlock()
 		return reply + " 原有项目和背景已保留。"
 	}
+	previous := projects(g)
 	g.Enabled = true
 	g.RepoAlias = ""
 	g.RepoOriginPath = ""
@@ -446,9 +449,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	defaultEnv := g.DefaultEnv
 	room.mu.Unlock()
 	if op != nil {
-		b.pruneUnusedWorktrees(ctx, msg.ChatID, g)
+		b.pruneUnusedWorktrees(ctx, msg.ChatID, g, previous)
 	} else {
-		b.tryPruneUnusedWorktrees(ctx, msg.ChatID)
+		b.tryPruneUnusedWorktrees(ctx, msg.ChatID, previous)
 	}
 
 	var summary strings.Builder

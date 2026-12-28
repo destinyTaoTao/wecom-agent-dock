@@ -41,6 +41,8 @@ func (a *ClaudeAdapter) getConfig() config.ClaudeConfig {
 
 func (a *ClaudeAdapter) ApplyConfig(cfg config.AgentsConfig) { a.UpdateConfig(cfg.Claude) }
 
+func (a *ClaudeAdapter) snapshotForTurn() Adapter { return NewClaudeAdapter(a.getConfig()) }
+
 func (a *ClaudeAdapter) UpdateConfig(cfg config.ClaudeConfig) {
 	a.mu.Lock()
 	a.cfg = cfg
@@ -280,6 +282,7 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 	cfg := a.getConfig()
 	model := a.effectiveModel(req)
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
+		resultExitGrace: 8 * time.Second,
 		Restricted:      req.scoped(),
 		Binary:          cfg.Binary,
 		Args:            a.buildBaseArgsWithMCP(req, promptFile, mcpFile, false),
@@ -400,7 +403,10 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 }
 
 // OpenSession launches a warm bidirectional `claude -p --input-format stream-json --output-format stream-json` process.
-func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (PersistentSession, error) {
+func (a *ClaudeAdapter) OpenSession(ctx context.Context, req TurnRequest) (PersistentSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cfg := a.getConfig()
 	fingerprint := a.SessionFingerprint(req)
 	exe, prefix, err := ResolveCommand(cfg.Binary)
@@ -466,6 +472,14 @@ func (a *ClaudeAdapter) OpenSession(_ context.Context, req TurnRequest) (Persist
 	var stderrBuf subprocess.Output
 	cmd.Stderr = &stderrBuf
 
+	if err := ctx.Err(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		if promptFile != "" {
+			_ = os.Remove(promptFile)
+		}
+		return nil, err
+	}
 	guard, err := subprocess.Start(cmd)
 	if err != nil {
 		_ = stdin.Close()
@@ -2046,8 +2060,9 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 			d.res.Usage.OutputTokens = jsonInt64(usage["output_tokens"])
 			d.res.Usage.CachedTokens = jsonInt64(usage["cache_read_input_tokens"])
 		}
-		isErr, _ := evt["is_error"].(bool)
-		if subtype, _ := evt["subtype"].(string); strings.HasPrefix(subtype, "error") {
+		isErr, hasErrorFlag := evt["is_error"].(bool)
+		subtype, _ := evt["subtype"].(string)
+		if strings.HasPrefix(subtype, "error") {
 			isErr = true
 		}
 		if t, ok := evt["result"].(string); ok {
@@ -2076,6 +2091,10 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 			}
 		}
 		d.finalize()
+		// Legacy CLIs can omit fields on a normal exit. Only an explicit
+		// success may survive forced cleanup of a stalled one-shot process.
+		d.res.confirmedResult = subtype == "success" && hasErrorFlag && !isErr &&
+			d.hasResultText && !d.hasResultErr && d.res.Answer != ""
 		return true, d.finalErr()
 	}
 	return false, nil

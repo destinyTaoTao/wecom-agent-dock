@@ -19,6 +19,7 @@ import (
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/testcli"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
@@ -123,22 +124,9 @@ func testGatewayInstalledCLIs(t *testing.T, mode string) {
 	await("C3", "answer-C3")
 	send("last", "reader", "/last")
 	await("last", "answer-C3")
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		stats, err := b.store.QueryStats(time.Time{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if stats.SuccessCount == 5 && stats.ErrorCount == 0 {
-			if stats.InputTokens != 13 || stats.OutputTokens != 10 {
-				t.Errorf("expected per-turn token counts 13/10; got %d/%d", stats.InputTokens, stats.OutputTokens)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("unexpected audit counts: %d success, %d errors", stats.SuccessCount, stats.ErrorCount)
-		}
-		time.Sleep(10 * time.Millisecond)
+	stats := awaitGatewayDelivery(t, b, 5)
+	if stats.InputTokens != 13 || stats.OutputTokens != 10 {
+		t.Errorf("expected per-turn token counts 13/10; got %d/%d", stats.InputTokens, stats.OutputTokens)
 	}
 	if hit := b.engine.PoolStats().Hits > 0; hit != (mode == "restricted") {
 		t.Errorf("unexpected Claude process reuse in %s: %t", mode, hit)
@@ -154,6 +142,31 @@ func testGatewayInstalledCLIs(t *testing.T, mode string) {
 	if strings.Join(requests, ",") != "C1,C2,A1,A2,C3" {
 		t.Errorf("unexpected invocations: %v", requests)
 	}
+}
+
+// Receiving a final frame is not enough. Keep the peer connected until
+// the gateway consumes its ACK and persists the final delivery outcome.
+func awaitGatewayDelivery(t *testing.T, b *Bot, want int) *store.StatsSummary {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap := b.sched.Stats("room")
+		if snap.ActiveGlobal == 0 && snap.QueuedGlobal == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gateway did not finish delivery: %+v", snap)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stats, err := b.store.QueryStats(time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(stats.SuccessCount) != want || stats.ErrorCount != 0 {
+		t.Fatalf("expected %d acknowledged deliveries, got %d successes and %d errors", want, stats.SuccessCount, stats.ErrorCount)
+	}
+	return stats
 }
 
 func writeFixtureAnswer(w http.ResponseWriter, claude bool, tag string) {
@@ -412,6 +425,7 @@ func testGatewayBurst(t *testing.T, name, mode string) {
 		}
 		delete(pending, id)
 	}
+	awaitGatewayDelivery(t, b, 7)
 	threads := map[string]bool{}
 	for _, user := range first + "f" {
 		session, err := b.store.GetSession("room", string(user), name)

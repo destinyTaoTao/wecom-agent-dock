@@ -1,6 +1,7 @@
 package observability
 
 import (
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -19,10 +20,13 @@ type RotatingFileWriter struct {
 	maxBytes   int64
 	maxBackups int
 	file       *os.File
+	closed     bool
+	expired    string // only the oldest file of a successfully committed rotation
 	curSize    int64
 	retryAfter time.Time
 	nowFunc    func() time.Time
 	renameFunc func(oldpath, newpath string) error
+	removeFunc func(string) error
 }
 
 func NewRotatingFileWriter(path string, maxSizeMB, maxBackups int) (*RotatingFileWriter, error) {
@@ -39,6 +43,15 @@ func NewRotatingFileWriter(path string, maxSizeMB, maxBackups int) (*RotatingFil
 		path:       path,
 		maxBytes:   int64(maxSizeMB) * 1024 * 1024,
 		maxBackups: maxBackups,
+		removeFunc: os.Remove,
+	}
+	// A previous process may have stopped after moving the active file.
+	// Only restore into a missing path. If both exist, neither may be discarded.
+	stage := path + ".rotating"
+	if st, err := os.Lstat(stage); err == nil && st.Mode().IsRegular() {
+		if err := w.rename(stage, path); err != nil {
+			fmt.Fprintln(os.Stderr, "[WARN] 发现未完成的日志轮转，已保留原暂存文件，请核对备份。")
+		}
 	}
 	if err := w.openLocked(); err != nil {
 		return nil, err
@@ -54,6 +67,12 @@ func (w *RotatingFileWriter) now() time.Time {
 }
 
 func (w *RotatingFileWriter) rename(oldpath, newpath string) error {
+	// Never overwrite a backup left in place by a failed move or rollback.
+	if _, err := os.Lstat(newpath); err == nil {
+		return os.ErrExist
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if w.renameFunc != nil {
 		return w.renameFunc(oldpath, newpath)
 	}
@@ -78,14 +97,29 @@ func (w *RotatingFileWriter) openLocked() error {
 func (w *RotatingFileWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return 0, os.ErrClosed
+	}
 	if w.file == nil {
 		if err := w.openLocked(); err != nil {
 			return 0, err
 		}
 	}
-	if w.curSize+int64(len(p)) > w.maxBytes && w.curSize > 0 && !w.now().Before(w.retryAfter) {
-		if err := w.rotateLocked(); err != nil && w.file == nil {
-			return 0, err
+	full := w.curSize > 0 && w.curSize+int64(len(p)) > w.maxBytes
+	if (full || w.expired != "") && !w.now().Before(w.retryAfter) {
+		// Never retire another backup while a previous removal is blocked.
+		err := w.removeExpiredLocked()
+		if err == nil && full {
+			err = w.rotateLocked()
+		}
+		if err != nil {
+			w.retryAfter = w.now().Add(rotateRetryCooldown)
+			// slog itself writes here. Report once per attempt without recursion,
+			// paths or OS error text. A successful fallback append still succeeds.
+			fmt.Fprintln(os.Stderr, "[WARN] 日志轮转失败，请检查文件占用、磁盘空间及暂存备份。")
+			if w.file == nil {
+				return 0, err
+			}
 		}
 	}
 	if w.file == nil {
@@ -96,70 +130,96 @@ func (w *RotatingFileWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (w *RotatingFileWriter) removeExpiredLocked() error {
+	if w.expired == "" {
+		return nil
+	}
+	if err := w.removeFunc(w.expired); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	w.expired = ""
+	return nil
+}
+
 func (w *RotatingFileWriter) rotateLocked() error {
-	if w.file != nil {
-		_ = w.file.Close()
-		w.file = nil
-		w.curSize = 0
-	}
-	// Move the active log file aside first so locked-file rename failures on Windows
-	// never delete or shift existing .1/.2/... backups.
-	staging := w.path + ".rotating"
-	if st, err := os.Lstat(staging); err == nil && st.Mode().IsRegular() {
-		_ = os.Remove(staging)
-	}
-	if renameErr := w.rename(w.path, staging); renameErr != nil {
-		w.retryAfter = w.now().Add(rotateRetryCooldown)
-		if openErr := w.openLocked(); openErr != nil {
-			return fmt.Errorf("rotate log %q: %w", w.path, openErr)
+	// Record every successful move, including the oldest backup. Until a new
+	// active handle has opened, the entire rotation must be reversible.
+	type move struct{ from, to string }
+	var moved []move
+	shift := func(from, to string) error {
+		if err := w.rename(from, to); err != nil {
+			return err
 		}
-		return fmt.Errorf("rotate log %q: %w", w.path, renameErr)
+		moved = append(moved, move{from, to})
+		return nil
+	}
+	rollback := func(cause error) error {
+		for i := len(moved) - 1; i >= 0; i-- {
+			if err := w.rename(moved[i].to, moved[i].from); err != nil {
+				cause = errors.Join(cause, err)
+			}
+		}
+		return errors.Join(cause, w.openLocked())
 	}
 
-	oldest := fmt.Sprintf("%s.%d", w.path, w.maxBackups)
-	_ = os.Remove(oldest)
-	shiftedFrom := make([]int, 0, w.maxBackups)
-	for i := w.maxBackups - 1; i >= 1; i-- {
+	closeErr := w.file.Close()
+	w.file = nil
+	w.curSize = 0
+	if closeErr != nil {
+		return rollback(closeErr)
+	}
+	stage := w.path + ".rotating"
+	if _, err := os.Lstat(stage); err == nil {
+		stage += "." + rand.Text()
+	}
+	if err := shift(w.path, stage); err != nil {
+		return rollback(err)
+	}
+	var expired string
+	for i := w.maxBackups; i >= 1; i-- {
 		src := fmt.Sprintf("%s.%d", w.path, i)
+		st, err := os.Lstat(src)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return rollback(err)
+		}
+		if !st.Mode().IsRegular() {
+			return rollback(errors.New("observability: invalid log backup"))
+		}
 		dst := fmt.Sprintf("%s.%d", w.path, i+1)
-		if err := w.rename(src, dst); err == nil {
-			shiftedFrom = append(shiftedFrom, i)
+		if i == w.maxBackups {
+			expired = stage + ".oldest." + rand.Text()
+			dst = expired
+		}
+		if err := shift(src, dst); err != nil {
+			return rollback(err)
 		}
 	}
-	if promoteErr := w.rename(staging, w.path+".1"); promoteErr != nil {
-		// Restore backups in reverse order and move staging back to the active log path.
-		for j := len(shiftedFrom) - 1; j >= 0; j-- {
-			i := shiftedFrom[j]
-			_ = w.rename(fmt.Sprintf("%s.%d", w.path, i+1), fmt.Sprintf("%s.%d", w.path, i))
-		}
-		_ = w.rename(staging, w.path)
-		w.retryAfter = w.now().Add(rotateRetryCooldown)
-		if openErr := w.openLocked(); openErr != nil {
-			return fmt.Errorf("rotate log %q: %w", w.path, openErr)
-		}
-		return fmt.Errorf("rotate log %q: %w", w.path, promoteErr)
+	if err := shift(stage, w.path+".1"); err != nil {
+		return rollback(err)
 	}
-
 	if err := w.openLocked(); err != nil {
-		// If opening a fresh file failed, move .1 back so logging can recover cleanly.
-		_ = w.rename(w.path+".1", w.path)
-		w.retryAfter = w.now().Add(rotateRetryCooldown)
-		if reopenErr := w.openLocked(); reopenErr == nil {
-			return fmt.Errorf("rotate log %q: %w", w.path, err)
-		}
-		return fmt.Errorf("rotate log %q: %w", w.path, err)
+		return rollback(err)
 	}
 	w.retryAfter = time.Time{}
-	return nil
+	w.expired = expired
+	return w.removeExpiredLocked()
 }
 
 func (w *RotatingFileWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.file == nil {
+	if w.closed {
 		return nil
 	}
-	err := w.file.Close()
+	w.closed = true
+	err := w.removeExpiredLocked()
+	if w.file == nil {
+		return err
+	}
+	err = errors.Join(err, w.file.Close())
 	w.file = nil
 	w.curSize = 0
 	return err

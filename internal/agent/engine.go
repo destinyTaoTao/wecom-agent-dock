@@ -201,8 +201,11 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	adapter, err := e.Get(req.Agent)
+	adapter, err := e.turnAdapter(req.Agent)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -281,6 +284,9 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 	}
 
 	execOnce := func(r TurnRequest) (*TurnResult, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Resume by ID in a new CLI so locally installed or updated skills,
 		// settings and MCP services are discovered even on a follow-up.
 		if pa, ok := adapter.(PersistentAdapter); ok && !r.nativeGroup() && e.pool.Enabled() && r.SessionKey != "" {
@@ -316,6 +322,20 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 		return res, errors.New("agent returned no answer")
 	}
 	return res, err
+}
+
+// Capture one immutable CLI configuration for argv, environment, warm
+// fingerprint and any permitted fallback. Reload may revoke this call via
+// its context, but must never change the credentials under an active call.
+func (e *Engine) turnAdapter(name string) (Adapter, error) {
+	a, err := e.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	if s, ok := a.(interface{ snapshotForTurn() Adapter }); ok {
+		return s.snapshotForTurn(), nil
+	}
+	return a, nil
 }
 
 func DefaultPoolOptions() PoolOptions {

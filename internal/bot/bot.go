@@ -36,7 +36,7 @@ type Bot struct {
 	reloadMu           sync.Mutex
 	accessChecks       map[*activeAccess]struct{} // guarded by cfgMu
 	cfgMu              sync.RWMutex
-	credentialFilter   *strings.Replacer
+	credentialFilter   *replyCredentials
 	cfg                *config.Config
 	cfgPath            string
 	knownMCPBearerEnvs map[string]string // normalized env var name -> canonical name (names only, never values)
@@ -110,6 +110,11 @@ func (b *Bot) recordMCPBearerEnvsLocked(names []string) {
 // bearer env var names so deleting or renaming a server via /reload never
 // re-exposes an old host credential variable to scoped subprocesses.
 func (b *Bot) configAndDroppedEnvVars() (*config.Config, []string) {
+	// A reload publishes policy first to revoke running work. New and
+	// previously queued turns must wait for the adapters and pool to catch up.
+	// Never hold this barrier during a turn or while calling access checks.
+	b.reloadMu.Lock()
+	defer b.reloadMu.Unlock()
 	b.cfgMu.RLock()
 	c := b.cfg
 	seen := make(map[string]string, len(b.knownMCPBearerEnvs)+len(c.ReadOnlyMCP))
@@ -141,8 +146,15 @@ func (b *Bot) configAndDroppedEnvVars() (*config.Config, []string) {
 // ReloadConfig reloads non-connection settings from config.yaml on disk without
 // dropping live WeCom WebSocket sessions.
 func (b *Bot) ReloadConfig() (string, error) {
+	return b.reloadConfig("")
+}
+
+func (b *Bot) reloadConfig(actor string) (string, error) {
 	b.reloadMu.Lock()
 	defer b.reloadMu.Unlock()
+	if actor != "" && !b.IsAdmin(actor) {
+		return "", errors.New("管理员权限已变更，未重载配置")
+	}
 	b.cfgMu.RLock()
 	path := b.cfgPath
 	cur := b.cfg
@@ -250,24 +262,16 @@ func (b *Bot) ReloadConfig() (string, error) {
 		}
 	}
 
+	b.credentialFilter.configure(fresh, nextLiveBots)
 	b.cfgMu.Lock()
 	b.recordMCPBearerEnvsLocked(b.cfg.ReadOnlyMCPBearerEnvVars())
 	b.recordMCPBearerEnvsLocked(fresh.ReadOnlyMCPBearerEnvVars())
-	b.credentialFilter = credentialFilter(fresh, nextLiveBots)
 	b.cfg = fresh
 	b.liveBots = nextLiveBots
 	checks := make([]*activeAccess, 0, len(b.accessChecks))
 	for check := range b.accessChecks {
 		checks = append(checks, check)
 	}
-	b.cfgMu.Unlock()
-	for _, check := range checks {
-		if !check.valid() {
-			check.cancel()
-		}
-	}
-	b.grants.reset()
-
 	var revokedAdmins []string
 	b.adminMu.Lock()
 	for uid := range b.configAdmins {
@@ -288,6 +292,13 @@ func (b *Bot) ReloadConfig() (string, error) {
 		b.pairFailures = 0
 	}
 	b.adminMu.Unlock()
+	b.cfgMu.Unlock()
+	for _, check := range checks {
+		if !check.valid() {
+			check.cancel()
+		}
+	}
+	b.grants.reset()
 
 	for _, uid := range revokedAdmins {
 		b.evictExecUserAllChats(uid)
@@ -418,10 +429,41 @@ func New(cfg *config.Config, st *store.Store, wsMgr *workspace.Manager, eng *age
 	return b, nil
 }
 
+// Before the first message can fetch a shared branch, give every persisted
+// pre-upgrade binding a chance to verify its still-local tracking ref.
+func (b *Bot) bootstrapWorktrees(parent context.Context) {
+	groups, err := b.store.ListGroups()
+	if err != nil {
+		slog.Warn("could not load groups for worktree verification")
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	failed := 0
+	for _, g := range groups {
+		for _, p := range projects(g) {
+			if p.Dir == "" || p.Branch == "" || p.Repo == "" {
+				continue
+			}
+			if ctx.Err() != nil {
+				slog.Warn("startup worktree verification interrupted")
+				return
+			}
+			if err := b.ws.BootstrapSnapshot(ctx, g.ChatID, p.Repo, p.Dir, p.Branch); err != nil {
+				failed++
+			}
+		}
+	}
+	if failed > 0 {
+		slog.Warn("worktrees require verification at next use", "count", failed)
+	}
+}
+
 // Start connects all configured WeCom bots and starts background maintenance.
 func (b *Bot) Start(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	b.cancel = cancel
+	b.bootstrapWorktrees(ctx)
 
 	for _, bc := range b.cfg.Bots {
 		bc := bc
@@ -598,7 +640,7 @@ func (b *Bot) HandleFeedback(ev *wecom.FeedbackEvent) {
 	}
 	inserted, err := b.store.RecordFeedback(&store.FeedbackLog{
 		EventKey:  eventKey,
-		StreamID:  ev.StreamID,
+		StreamID:  reply.StreamID,
 		ChatID:    reply.ChatID,
 		Voter:     ev.Voter,
 		Rating:    ev.Rating,
@@ -657,11 +699,13 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			b.recordAudit(receipt)
 		}
 	}()
-	isAdmin := b.IsAdmin(msg.UserID)
 	isGroup := msg.ChatType == "group"
 	// Capture before admission. A queued question must never inherit a different
 	// execution or access policy if the local configuration is reloaded while it waits.
-	admittedCfg := b.config()
+	b.cfgMu.RLock()
+	admittedCfg := b.cfg
+	isAdmin := b.IsAdmin(msg.UserID)
+	b.cfgMu.RUnlock()
 	var nativeMode config.NativeMode
 	if isGroup {
 		nativeMode = admittedCfg.NativeGroupMode()
@@ -866,7 +910,13 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}
 	audit.Details.NativeMode = string(nativeMode)
 	audit.Details.StreamID = stream.StreamID()
-	schedErr := b.sched.SubmitWithQueueTimeout(ctx, msg.ChatID, msg.UserID, isAdmin, queueTimeout,
+	// A plain /last needs no checkout. Keep it in the same per-user FIFO
+	// and apply the usual rate, group and global limits.
+	opts := scheduler.SubmitOptions{
+		QueueTimeout:    queueTimeout,
+		SerializeInChat: nativeMode != "" && len(projects(g)) > 0 && recoveryCommand(msg, forceFresh, elevatedMode) != "/last",
+	}
+	schedErr := b.sched.SubmitWithOptions(ctx, msg.ChatID, msg.UserID, isAdmin, opts,
 		func(pos int) {
 			admitted = true
 			if !adminElevated && msg.HasMedia() && msg.Text == "" && !msg.HasQuote && cfg.Concurrency.MergeWindowMS > 0 {

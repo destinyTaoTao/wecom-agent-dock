@@ -32,6 +32,13 @@ type StatusSnapshot struct {
 	QueuedInChat int
 }
 
+type SubmitOptions struct {
+	QueueTimeout time.Duration
+	// Only one marked task may run in the same chat. Other chats and
+	// tasks that do not use the shared resource keep their normal limits.
+	SerializeInChat bool
+}
+
 type queuedTask struct {
 	id         uint64
 	chatID     string
@@ -44,6 +51,7 @@ type queuedTask struct {
 	ready      chan struct{}
 	done       chan struct{}
 	active     bool
+	serial     bool
 	doneClosed bool
 	termErr    error
 	queueTimer *time.Timer
@@ -62,6 +70,7 @@ type Scheduler struct {
 	nextID      uint64
 	activeTotal int
 	activeChat  map[string]int
+	serialChat  map[string]bool
 	activeUser  map[string]*queuedTask
 	userQueues  map[string][]*queuedTask
 	waitOrder   []*queuedTask // ready-to-run head tasks waiting on global/group slot
@@ -90,6 +99,7 @@ func New(opts Options) *Scheduler {
 	return &Scheduler{
 		opts:       opts,
 		activeChat: make(map[string]int),
+		serialChat: make(map[string]bool),
 		activeUser: make(map[string]*queuedTask),
 		userQueues: make(map[string][]*queuedTask),
 		rateHits:   make(map[string][]time.Time),
@@ -157,6 +167,10 @@ func (s *Scheduler) Submit(parent context.Context, chatID, userID string, isAdmi
 // or exceeds queueTimeout while still waiting for a slot. Once a slot is granted,
 // queueTimeout is disarmed so the running task keeps its own full execution budget.
 func (s *Scheduler) SubmitWithQueueTimeout(parent context.Context, chatID, userID string, isAdmin bool, queueTimeout time.Duration, onAdmitted func(queuedPos int), fn func(ctx context.Context)) error {
+	return s.SubmitWithOptions(parent, chatID, userID, isAdmin, SubmitOptions{QueueTimeout: queueTimeout}, onAdmitted, fn)
+}
+
+func (s *Scheduler) SubmitWithOptions(parent context.Context, chatID, userID string, isAdmin bool, opts SubmitOptions, onAdmitted func(queuedPos int), fn func(ctx context.Context)) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
@@ -186,6 +200,7 @@ func (s *Scheduler) SubmitWithQueueTimeout(parent context.Context, chatID, userI
 		chatID:   chatID,
 		userID:   userID,
 		userKey:  userKey,
+		serial:   opts.SerializeInChat,
 		runCtx:   runCtx,
 		cancel:   cancel,
 		fn:       fn,
@@ -203,8 +218,8 @@ func (s *Scheduler) SubmitWithQueueTimeout(parent context.Context, chatID, userI
 		}
 	}
 	armQueueWaitLocked := func() {
-		if queueTimeout > 0 {
-			task.queueTimer = time.AfterFunc(queueTimeout, func() {
+		if opts.QueueTimeout > 0 {
+			task.queueTimer = time.AfterFunc(opts.QueueTimeout, func() {
 				s.expireQueuedTask(task, ErrQueueTimeout)
 			})
 		}
@@ -269,6 +284,9 @@ func (s *Scheduler) canStartLocked(t *queuedTask) bool {
 	if s.activeUser[t.userKey] != nil {
 		return false
 	}
+	if t.serial && s.serialChat[t.chatID] {
+		return false
+	}
 	if t.chatID != "" && s.activeChat[t.chatID] >= s.opts.MaxPerGroup {
 		return false
 	}
@@ -283,6 +301,9 @@ func (s *Scheduler) reserveTaskLocked(t *queuedTask) {
 	t.active = true
 	s.activeTotal++
 	s.activeChat[t.chatID]++
+	if t.serial {
+		s.serialChat[t.chatID] = true
+	}
 	s.activeUser[t.userKey] = t
 	s.wg.Add(1)
 }
@@ -311,6 +332,9 @@ func (s *Scheduler) runReservedTask(t *queuedTask) {
 func (s *Scheduler) finishTask(t *queuedTask) {
 	s.mu.Lock()
 	s.activeTotal--
+	if t.serial {
+		delete(s.serialChat, t.chatID)
+	}
 	if s.activeChat[t.chatID] <= 1 {
 		delete(s.activeChat, t.chatID)
 	} else {

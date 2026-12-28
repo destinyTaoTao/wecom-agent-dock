@@ -14,6 +14,7 @@ import (
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -232,6 +233,13 @@ func isStateChangingCommand(cmd parsedCmd) bool {
 
 func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd parsedCmd, isAdmin bool) string {
 	isGroup := msg.ChatType == "group"
+	// A reload can revoke an administrator between message admission and
+	// command dispatch, including while waiting for another room mutation.
+	revoked := func() bool { return isAdmin && !b.IsAdmin(msg.UserID) }
+	const denied = "🔒 管理员权限已变更，未执行指令。"
+	if revoked() {
+		return denied
+	}
 
 	if cmd.name == "/auth" {
 		return b.handleAuthorization(ctx, msg, cmd.arg, isAdmin)
@@ -261,7 +269,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		if msg.FromVoice || msg.HasQuote {
 			return "⚠️ 为避免误操作，管理指令请直接发送文字，不要使用语音或引用消息。"
 		}
-		summary, err := b.ReloadConfig()
+		summary, err := b.reloadConfig(msg.UserID)
 		if err != nil {
 			return "❌ 热重载配置失败：" + err.Error()
 		}
@@ -320,6 +328,9 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 			room := b.room(msg.ChatID)
 			room.mu.Lock()
 			defer room.mu.Unlock()
+			if revoked() {
+				return denied
+			}
 			return b.handleFAQCommand(msg, cmd.arg, isAdmin)
 		}
 		return b.handleFAQCommand(msg, cmd.arg, isAdmin)
@@ -328,6 +339,9 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		room := b.room(msg.ChatID)
 		room.mu.Lock()
 		defer room.mu.Unlock()
+		if revoked() {
+			return denied
+		}
 		return b.handleResetCommand(msg, cmd.arg, isAdmin)
 	}
 
@@ -351,10 +365,14 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 	case "/dir":
 		room := b.room(msg.ChatID)
 		room.mu.Lock()
-		reply := b.handleDirCommand(msg, cmd.arg)
+		if revoked() {
+			room.mu.Unlock()
+			return denied
+		}
+		reply, previous := b.handleDirCommand(msg, cmd.arg)
 		room.mu.Unlock()
-		if strings.TrimSpace(cmd.arg) != "" {
-			b.tryPruneUnusedWorktrees(ctx, msg.ChatID)
+		if len(previous) != 0 {
+			b.tryPruneUnusedWorktrees(ctx, msg.ChatID, previous)
 		}
 		return reply
 	}
@@ -362,6 +380,9 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 	room := b.room(msg.ChatID)
 	room.mu.Lock()
 	defer room.mu.Unlock()
+	if revoked() {
+		return denied
+	}
 
 	switch cmd.name {
 	case "/on":
@@ -735,15 +756,16 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`（未指定环境时按配置挂载对应的只读 MCP，下轮提问生效）。", strings.ToUpper(norm))
 }
 
-func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) string {
+func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, []store.Project) {
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 	if err != nil {
-		return "读取群配置失败：" + err.Error()
+		return "读取群配置失败：" + err.Error(), nil
 	}
 	arg = strings.TrimSpace(arg)
 	if arg == "" {
-		return fmt.Sprintf("📁 当前工作目录：`%s`", b.resolveGroupWorkDir(g))
+		return fmt.Sprintf("📁 当前工作目录：`%s`", b.resolveGroupWorkDir(g)), nil
 	}
+	previous := projects(g)
 	if strings.EqualFold(arg, "reset") || arg == "重置" || arg == "默认" {
 		g.RepoAlias = ""
 		g.RepoOriginPath = ""
@@ -752,9 +774,9 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) string {
 		g.RelatedDirs = nil
 		g.Projects = nil
 		if err := b.replaceWorkspace(g); err != nil {
-			return "保存目录失败：" + err.Error()
+			return "保存目录失败：" + err.Error(), nil
 		}
-		return fmt.Sprintf("✅ 已重置工作目录，恢复默认按需查找 `%s`。", b.resolveGroupWorkDir(g))
+		return fmt.Sprintf("✅ 已重置工作目录，恢复默认按需查找 `%s`。", b.resolveGroupWorkDir(g)), previous
 	}
 
 	tokens := strings.FieldsFunc(arg, func(r rune) bool {
@@ -787,10 +809,10 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) string {
 			dirs = append(dirs, filepath.Clean(abs))
 			continue
 		}
-		return fmt.Sprintf("❌ 未找到目录或仓库别名 `%s`。", tok)
+		return fmt.Sprintf("❌ 未找到目录或仓库别名 `%s`。", tok), nil
 	}
 	if len(dirs) == 0 {
-		return "请提供至少一个有效仓库别名或本地路径。"
+		return "请提供至少一个有效仓库别名或本地路径。", nil
 	}
 	g.RepoAlias = firstAlias
 	g.RepoOriginPath = dirs[0]
@@ -799,9 +821,9 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) string {
 	g.RelatedDirs = dirs[1:]
 	g.Projects = nil
 	if err := b.replaceWorkspace(g); err != nil {
-		return "保存目录失败：" + err.Error()
+		return "保存目录失败：" + err.Error(), nil
 	}
-	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个），下次提问开启新会话。", dirs[0], len(g.RelatedDirs))
+	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个），下次提问开启新会话。", dirs[0], len(g.RelatedDirs)), previous
 }
 
 func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, arg string, allow bool) string {
@@ -886,7 +908,7 @@ func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin 
 		if n == 0 {
 			return "你当前没有正在执行或排队的任务。"
 		}
-		return fmt.Sprintf("⏹️ 已强杀你的 %d 个排查任务并释放并发槽位。", n)
+		return fmt.Sprintf("⏹️ 已请求停止你的 %d 个任务。运行中的任务退出后会释放并发槽位。", n)
 	}
 	if !isAdmin {
 		return "🔒 普通成员仅可停止自己的任务，请直接发送 `/stop`。"
@@ -894,11 +916,11 @@ func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin 
 	if strings.EqualFold(target, "all") {
 		n := b.sched.CancelChat(msg.ChatID) + room.cancelSync("")
 		b.engine.EvictChat(msg.ChatID)
-		return fmt.Sprintf("⏹️ 已停止本群全部 %d 个在途/排队任务。", n)
+		return fmt.Sprintf("⏹️ 已请求停止本群全部 %d 个在途或排队任务。", n)
 	}
 	n := b.sched.CancelUser(msg.ChatID, target) + room.cancelSync(target)
 	b.engine.EvictUser(msg.ChatID, target)
-	return fmt.Sprintf("⏹️ 已停止 `%s` 的 %d 个任务。", target, n)
+	return fmt.Sprintf("⏹️ 已请求停止 `%s` 的 %d 个任务。", target, n)
 }
 
 func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) string {

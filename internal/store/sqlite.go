@@ -633,13 +633,31 @@ func (s *Store) SaveSession(sess *Session) error {
 type Recovery struct {
 	Answer, Scope string
 	Pending       bool
+	Reply         *RecoveryReply
+}
+
+// RecoveryReply contains only the filtered metadata needed when a group's
+// first confirmed delivery happens on /last rather than the original turn.
+type RecoveryReply struct {
+	StreamID, Question, Model, Role string
+}
+
+// As with Session.ContextHash, append optional metadata after a newline.
+// Legacy rows remain readable. Old binaries fail the exact scope check on
+// newer rows rather than displaying an encoded payload as an answer.
+func (r Recovery) storedScope() string {
+	if r.Reply == nil {
+		return r.Scope
+	}
+	raw, _ := json.Marshal(r.Reply)
+	return r.Scope + "\n" + string(raw)
 }
 
 func (s *Store) SaveRecovery(chat, user, engine string, r Recovery) error {
-	if r.Scope == "" {
-		return errors.New("missing recovery scope")
+	if r.Scope == "" || strings.Contains(r.Scope, "\n") || (r.Reply != nil && r.Reply.StreamID == "") {
+		return errors.New("invalid recovery scope or metadata")
 	}
-	_, err := s.db.Exec("INSERT OR REPLACE INTO turn_recovery(session_key,chat_id,user_id,answer,pending,scope_hash,updated_at) VALUES(?,?,?,?,?,?,?)", SessionKey(chat, user, engine), chat, user, r.Answer, r.Pending, r.Scope, time.Now().Unix())
+	_, err := s.db.Exec("INSERT OR REPLACE INTO turn_recovery(session_key,chat_id,user_id,answer,pending,scope_hash,updated_at) VALUES(?,?,?,?,?,?,?)", SessionKey(chat, user, engine), chat, user, r.Answer, r.Pending, r.storedScope(), time.Now().Unix())
 	return err
 }
 
@@ -653,7 +671,21 @@ func (s *Store) Recovery(chat, user, engine string) (Recovery, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return Recovery{}, nil
 	}
+	if scope, metadata, ok := strings.Cut(r.Scope, "\n"); ok {
+		if json.Unmarshal([]byte(metadata), &r.Reply) != nil || r.Reply == nil || r.Reply.StreamID == "" {
+			return Recovery{}, errors.New("invalid recovery metadata")
+		}
+		r.Scope = scope
+	}
 	return r, err
+}
+
+// ForgetThread invalidates only the failed resume. Unlike a user reset, an
+// expired CLI thread must not discard a recoverable answer or a newer thread.
+func (s *Store) ForgetThread(chatID, userID, agent, threadID string) error {
+	_, err := s.db.Exec("DELETE FROM sessions WHERE session_key=? AND chat_id=? AND user_id=? AND agent=? AND thread_id=?",
+		SessionKey(chatID, userID, agent), chatID, userID, agent, threadID)
+	return err
 }
 
 func (s *Store) DeleteSession(chatID, userID, agent string) (int64, error) {
@@ -754,14 +786,16 @@ func (s *Store) PruneOldAudits(olderThan time.Time) (int64, error) {
 
 // --- Recent Replies & Feedback ---
 
+const saveReplySQL = `
+	INSERT OR REPLACE INTO recent_replies (
+		stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
 func (s *Store) SaveRecentReply(r *RecentReply) error {
 	if r.CreatedAt == 0 {
 		r.CreatedAt = time.Now().Unix()
 	}
-	_, err := s.db.Exec(`
-		INSERT OR REPLACE INTO recent_replies (
-			stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := s.db.Exec(saveReplySQL,
 		r.StreamID, r.ChatID, r.UserID, r.Agent, r.Model, r.Role, r.Question, r.Answer, r.CreatedAt,
 	)
 	return err
@@ -770,7 +804,9 @@ func (s *Store) SaveRecentReply(r *RecentReply) error {
 func (s *Store) LatestReplyInChat(chatID string) (*RecentReply, error) {
 	row := s.db.QueryRow(`
 		SELECT stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
-		FROM recent_replies WHERE chat_id = ? AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids) ORDER BY created_at DESC,rowid DESC LIMIT 1`, chatID)
+		FROM recent_replies WHERE chat_id = ? AND agent NOT LIKE '%:exec'
+			AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
+		ORDER BY created_at DESC,rowid DESC LIMIT 1`, chatID)
 	var r RecentReply
 	err := row.Scan(&r.StreamID, &r.ChatID, &r.UserID, &r.Agent, &r.Model, &r.Role, &r.Question, &r.Answer, &r.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -791,7 +827,8 @@ func (s *Store) ListRecentRepliesInChat(chatID string, since time.Time, limit in
 	rows, err := s.db.Query(`
 		SELECT stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
 		FROM recent_replies
-		WHERE chat_id = ? AND created_at >= ? AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
+		WHERE chat_id = ? AND created_at >= ? AND agent NOT LIKE '%:exec'
+			AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
 			AND NOT EXISTS (
 				SELECT 1 FROM feedback_logs f WHERE f.stream_id=recent_replies.stream_id
 				AND f.chat_id=recent_replies.chat_id AND f.rating=2 AND `+latestVote+`
@@ -816,7 +853,9 @@ func (s *Store) ListRecentRepliesInChat(chatID string, since time.Time, limit in
 func (s *Store) GetReplyByStreamID(streamID string) (*RecentReply, error) {
 	row := s.db.QueryRow(`
 		SELECT stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
-		FROM recent_replies WHERE stream_id = ?`, streamID)
+		FROM recent_replies
+		WHERE stream_id = COALESCE((SELECT value FROM kv_state WHERE key='replay:' || ?), ?)
+		AND agent NOT LIKE '%:exec'`, streamID, streamID)
 	var r RecentReply
 	err := row.Scan(&r.StreamID, &r.ChatID, &r.UserID, &r.Agent, &r.Model, &r.Role, &r.Question, &r.Answer, &r.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -847,6 +886,9 @@ func (s *Store) RecordFeedback(f *FeedbackLog) (bool, error) {
 }
 
 func (s *Store) PruneOldReplies(olderThan time.Time) (int64, error) {
+	if _, err := s.db.Exec("DELETE FROM kv_state WHERE key GLOB 'replay:*' AND updated_at < ?", olderThan.Unix()); err != nil {
+		return 0, err
+	}
 	if _, err := s.db.Exec("DELETE FROM archived_reply_ids WHERE stream_id IN (SELECT stream_id FROM recent_replies WHERE created_at < ?)", olderThan.Unix()); err != nil {
 		return 0, err
 	}
