@@ -125,7 +125,7 @@ function Parse-WeComAgentDockExeArguments {
     $subcmd = ''
     $first = [string]$tokList[0]
     switch -Regex ($first.ToLowerInvariant()) {
-        '^(check|stats|skills|init-config|setup|configure|bots|projects|config|version|help|-v|--version|-h|-help|--help)$' {
+        '^(check|stats|skills|init-config|setup|configure|bots|manage|projects|config|version|help|-v|--version|-h|-help|--help)$' {
             return [pscustomobject]@{
                 Kind       = 'NonRun'
                 Subcommand = $first

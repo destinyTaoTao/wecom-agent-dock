@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
@@ -29,9 +30,12 @@ func (e *Engine) ParseSelection(text string) (Selection, error) {
 	}
 	adapter, err := e.Get(strings.ToLower(fields[0]))
 	if err != nil {
-		return Selection{}, err
+		return Selection{}, errors.New("未识别引擎，请发 /agent list 查看本机可用引擎")
 	}
 	s := Selection{Agent: adapter.Name()}
+	if len(fields) == 2 && slices.Contains(config.EffortLevels(s.Agent), strings.ToLower(fields[1])) {
+		return Selection{}, fmt.Errorf("第二项是模型名。如需只改当前引擎的强度，请发 `/effort %s`。切换引擎并指定强度请发 `/agent %s default %s`。如需同名模型请明确填写第三项 default", strings.ToLower(fields[1]), s.Agent, strings.ToLower(fields[1]))
+	}
 	if len(fields) >= 2 && !reset(fields[1]) {
 		s.Model = fields[1]
 	}

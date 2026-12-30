@@ -36,6 +36,7 @@ func (w *setupWizard) manageBots(path string) error {
 		fmt.Fprintf(w.out, "  #%d  %q · %s\n", i+1, label, credentialSource(entry))
 	}
 	fmt.Fprintln(w.out, "1 修改本机显示名   2 更新凭据   3 新增机器人\n4 添加静态管理员   5 移除静态管理员   6 移除机器人")
+	fmt.Fprintln(w.out, "7 查看管理员来源   8 撤销配对   9 重新开启首次配对")
 	fmt.Fprint(w.out, "输入操作序号，回车取消。 ")
 	op, err := w.line()
 	if err != nil {
@@ -47,9 +48,11 @@ func (w *setupWizard) manageBots(path string) error {
 		return nil
 	case "4", "5":
 		return w.editStaticAdmin(path, before, cfg, op == "4")
+	case "7", "8", "9":
+		return w.managePairing(path, op, cfg)
 	case "1", "2", "3", "6":
 	default:
-		return errors.New("请输入 1 至 6，未修改配置。")
+		return errors.New("请输入 1 至 9，未修改配置。")
 	}
 	index := 0
 	if op != "3" && len(cfg.Bots) > 1 {
@@ -166,8 +169,8 @@ func (w *setupWizard) editStaticAdmin(path string, before []byte, cfg *config.Co
 		if err != nil || id == "" {
 			return err
 		}
-		if !validAdminID(id) || strings.HasPrefix(id, "@") {
-			fmt.Fprintln(w.out, "请填写单个有效的 UserID。")
+		if !validAdminID(id) {
+			fmt.Fprintln(w.out, "请填写单个企微 UserID，昵称、@选人或链接无法确认身份。可让本人私聊 /whoami 核对。")
 			continue
 		}
 		matches := func(s string) bool { return strings.TrimSpace(s) == id }

@@ -178,19 +178,46 @@ func (e *Engine) CheckForConfig(ctx context.Context, cfg *config.Config) []Check
 	var wg sync.WaitGroup
 	for i, a := range list {
 		wg.Go(func() {
-			if mode := cfg.NativeGroupMode(); mode != "" && a.Capabilities().SupportsNativeGroup {
-				if checker, ok := a.(interface {
-					checkNative(context.Context, config.NativeMode, bool) CheckStatus
-				}); ok {
-					out[i] = checker.checkNative(ctx, mode, cfg.DMPolicy != config.DefaultDMPolicy)
-					return
-				}
-			}
-			out[i] = a.Check(ctx)
+			out[i] = checkAdapter(ctx, a, cfg)
 		})
 	}
 	wg.Wait()
 	return out
+}
+
+func checkAdapter(ctx context.Context, a Adapter, cfg *config.Config) CheckStatus {
+	if mode := cfg.NativeGroupMode(); mode != "" && a.Capabilities().SupportsNativeGroup {
+		if checker, ok := a.(interface {
+			checkNative(context.Context, config.NativeMode, bool) CheckStatus
+		}); ok {
+			return checker.checkNative(ctx, mode, cfg.DMPolicy != config.DefaultDMPolicy)
+		}
+	}
+	return a.Check(ctx)
+}
+
+// CheckSelection probes version and help only. Include the proposed profile's
+// flags without applying any changes to the live adapters or their sessions.
+func (e *Engine) CheckSelection(ctx context.Context, cfg *config.Config, s Selection) CheckStatus {
+	a, err := e.Get(s.Agent)
+	if err != nil || cfg.NativeGroupMode() != "" && !a.Capabilities().SupportsNativeGroup {
+		return CheckStatus{Name: s.Agent}
+	}
+	switch adapter := a.(type) {
+	case *CodexAdapter:
+		c := adapter.getConfig()
+		c.Model, c.Effort = override(s.Model, c.Model), override(s.Effort, c.Effort)
+		a = NewCodexAdapter(c)
+	case *ClaudeAdapter:
+		c := adapter.getConfig()
+		c.Model, c.Effort = override(s.Model, c.Model), override(s.Effort, c.Effort)
+		a = NewClaudeAdapter(c)
+	case *OpenCodeAdapter:
+		c := adapter.getConfig()
+		c.Model = override(s.Model, c.Model)
+		a = NewOpenCodeAdapter(c)
+	}
+	return checkAdapter(ctx, a, cfg)
 }
 
 // RunTurn executes a turn against the selected Adapter, transparently handling:

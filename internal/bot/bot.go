@@ -148,13 +148,13 @@ func (b *Bot) configAndDroppedEnvVars() (*config.Config, []string) {
 // ReloadConfig reloads non-connection settings from config.yaml on disk without
 // dropping live WeCom WebSocket sessions.
 func (b *Bot) ReloadConfig() (string, error) {
-	return b.reloadConfig("")
+	return b.reloadConfig("", "")
 }
 
-func (b *Bot) reloadConfig(actor string) (string, error) {
+func (b *Bot) reloadConfig(actor, botName string) (string, error) {
 	b.reloadMu.Lock()
 	defer b.reloadMu.Unlock()
-	if actor != "" && !b.IsAdmin(actor) {
+	if actor != "" && (!b.IsAdmin(actor) || !b.allowBotUser(botName, actor)) {
 		return "", errors.New("管理员权限已变更，未重载配置")
 	}
 	b.cfgMu.RLock()
@@ -725,7 +725,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		nativeMode = admittedCfg.NativeGroupMode()
 	}
 
-	if !isAdmin && !b.allowBotUser(msg.BotName, msg.UserID) {
+	if !b.allowBotUser(msg.BotName, msg.UserID) {
 		b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前机器人未向你的账号开放使用权限。")
 		return
 	}
@@ -740,7 +740,25 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	adminElevated := false
 	elevatedMode := ""
 	longTurn := false
-	if cmd, ok := parseCommand(msg.Text); ok && cmd.name == "/long" {
+	forceFresh := false
+	cmd, ok := parseCommand(msg.Text)
+	switch cmd.name {
+	case "/last", "/continue", "/agent", "/model", "/effort":
+		if msg.HasMedia() || msg.HasQuote || msg.QuoteText != "" || msg.FromVoice {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "请单独发送文字指令，不要使用引用、语音或附件。本次未执行。")
+			return
+		}
+	}
+	if ok && cmd.name == "/new" {
+		forceFresh = true
+		msg.Text = cmd.arg
+	} else if ok && (cmd.name == "/last" || cmd.name == "/continue") {
+		if cmd.arg != "" {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "请单独发送文字指令 `"+cmd.name+"`，不要附加其他内容。")
+			return
+		}
+		msg.Text = cmd.name
+	} else if ok && cmd.name == "/long" {
 		// A single ordinary question, never a second command dispatch.
 		_, shortcut := parseCommand(cmd.arg)
 		_, reset := extractInlineReset(cmd.arg)
@@ -776,7 +794,17 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。")
 			return
 		}
-		reply := b.handleCommand(ctx, msg, cmd, isAdmin)
+		commandCtx := ctx
+		// /auth deliberately outlives its reply. The grant manager owns the
+		// QR window and cancels it on reload or shutdown.
+		if cmd.name != "/auth" {
+			var stopWatching func()
+			commandCtx, stopWatching = b.watchAccess(ctx, func() bool {
+				return b.allowBotUser(msg.BotName, msg.UserID)
+			})
+			defer stopWatching()
+		}
+		reply := b.handleCommand(commandCtx, msg, cmd, isAdmin)
 		msg.Admitted()
 		// Administrative commands may echo FAQ or context. Keep credential
 		// redaction independent of business visibility, including mock transports.
@@ -788,11 +816,14 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			}
 			reply = b.replyText(reply, original && cfg == b.config() && b.IsAdmin(msg.UserID) == isAdmin)
 		}
+		if !b.allowBotUser(msg.BotName, msg.UserID) {
+			reply = "🔒 当前机器人已不再向你的账号开放，请联系运行机器的管理员。"
+		}
 		b.quickReply(ctx, tr, msg.ReplyCtx, reply)
 		handled = true
 		// Directory candidates and group membership lists belong only in the reply.
 		var preview string
-		if cmd.name != "/member" && cmd.name != "/allow" && cmd.name != "/deny" {
+		if cmd.name != "/member" && cmd.name != "/allow" && cmd.name != "/deny" && cmd.name != "/unblock" {
 			preview = truncateForLog(b.replyText(reply, false), 300)
 		}
 		b.recordAudit(&store.AuditLog{
@@ -813,7 +844,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		window = b.takeoverWindow(msg.ChatID, msg.UserID)
 	}
 	if window != nil {
-		if !b.IsAdmin(msg.UserID) || !b.config().AdminGroupTakeover {
+		if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) || !b.config().AdminGroupTakeover {
 			b.deactivateTakeover(msg.ChatID, msg.UserID)
 		} else if longTurn {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "接管期间不能使用 /long。请先发 /takeover off 退出接管。")
@@ -878,8 +909,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		}
 	}
 
-	forceFresh := false
-	if elevatedMode != "exec" {
+	if !forceFresh && elevatedMode != "exec" {
 		if rest, ok := extractInlineReset(msg.Text); ok {
 			forceFresh = true
 			msg.Text = rest

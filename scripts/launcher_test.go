@@ -195,12 +195,12 @@ func TestShellManagementLaunchers(t *testing.T) {
 	sh := launcherShell(t)
 	t.Chdir("..")
 	root := filepath.Join(t.TempDir(), "release [中文] & !' space")
-	for _, entry := range []string{"stop.command", "autostart.command"} {
+	for _, entry := range []string{"stop.command", "autostart.command", "manage.command"} {
 		if err := copyPublicFile(entry, root); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, script := range []string{"scripts/stop.sh", "scripts/install-autostart.sh"} {
+	for _, script := range []string{"scripts/stop.sh", "scripts/install-autostart.sh", "manage.command"} {
 		if out, err := exec.Command(sh, "-n", script).CombinedOutput(); err != nil {
 			t.Fatalf("syntax %s: %v %s", script, err, out)
 		}
@@ -251,5 +251,19 @@ esac
 	}
 	for _, tc := range managementCases {
 		invoke(tc.entry, tc.answer, tc.call, tc.exit)
+	}
+	if err := os.WriteFile(filepath.Join(root, project), []byte("#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = manage ] && echo menu\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ arg, want string }{{"", "menu"}, {"--inspect", "off"}} {
+		cmd := exec.Command(sh, filepath.Base(root)+"/manage.command")
+		cmd.Dir = filepath.Dir(root)
+		cmd.Env = append(cmd.Environ(), "HOME="+filepath.ToSlash(root))
+		if tc.arg != "" {
+			cmd.Args = append(cmd.Args, tc.arg)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != tc.want {
+			t.Fatalf("manage.command %s: %v %s", tc.arg, err, out)
+		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,7 +33,12 @@ type setupWizard struct {
 	secret          func() (string, error)
 	hasWeComCLI     bool
 	modelReferences map[string]bool
+	navigating      bool
+	editStep        int
+	section         string
 }
+
+var errWizardBack = errors.New("返回上一步")
 
 func cmdSetup(args []string) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
@@ -63,7 +69,11 @@ func (w *setupWizard) line() (string, error) {
 	if !w.in.Scan() {
 		return "", errors.New("输入已结束。请在本机终端运行 setup。")
 	}
-	return strings.TrimSpace(w.in.Text()), nil
+	value := strings.TrimSpace(w.in.Text())
+	if w.navigating && strings.EqualFold(value, "back") {
+		return "", errWizardBack
+	}
+	return value, nil
 }
 
 func (w *setupWizard) hiddenLine() (string, error) {
@@ -144,6 +154,10 @@ func (w *setupWizard) readBotName(fallback string) (string, error) {
 		if name == "" {
 			name = fallback
 		}
+		if looksLikeBotURL(name) {
+			fmt.Fprintln(w.out, "请填写机器人显示名，请勿粘贴 URL 或群机器人 Webhook。")
+			continue
+		}
 		if name != "" && !strings.Contains(name, "${") && strings.IndexFunc(name, unicode.IsControl) < 0 {
 			return name, nil
 		}
@@ -151,17 +165,36 @@ func (w *setupWizard) readBotName(fallback string) (string, error) {
 	}
 }
 
-func validAdminID(s string) bool {
-	return s != "" && !strings.HasPrefix(s, "@") && !strings.Contains(s, "${") && !strings.ContainsAny(s, ",，") &&
-		strings.IndexFunc(s, unicode.IsSpace) < 0 && strings.IndexFunc(s, unicode.IsControl) < 0
+func looksLikeBotURL(s string) bool {
+	return strings.Contains(s, "://") || strings.Contains(strings.ToLower(s), "qyapi.weixin.qq.com/")
 }
 
+// Apply the same explicit ID syntax as /member. Names cannot identify a user.
+var adminIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-][a-zA-Z0-9_.@-]{0,127}$`)
+
+func validAdminID(s string) bool { return adminIDPattern.MatchString(s) }
+
 func (w *setupWizard) readCredential(label string) (string, error) {
+	return w.credentialInput(label, "")
+}
+
+func (w *setupWizard) credentialInput(label, current string) (string, error) {
+	hint := "粘贴后回车"
+	if current != "" {
+		hint = "已填写，回车保留"
+	}
 	for {
-		fmt.Fprintf(w.out, "%s（粘贴后回车，输入不回显） ", label)
+		fmt.Fprintf(w.out, "%s（%s，输入不回显） ", label, hint)
 		value, err := w.secret()
 		if err != nil {
 			return "", err
+		}
+		if value == "" && current != "" {
+			return current, nil
+		}
+		if looksLikeBotURL(value) {
+			fmt.Fprintf(w.out, "请填写企微智能机器人「API 模式 → 使用长连接」的 %s，请勿粘贴 URL 或群机器人 Webhook。\n", label)
+			continue
 		}
 		if value != "" && !strings.Contains(value, "${") && strings.IndexFunc(value, unicode.IsSpace) < 0 && strings.IndexFunc(value, unicode.IsControl) < 0 {
 			fmt.Fprintf(w.out, "已收到 %s。\n", label)
@@ -211,7 +244,201 @@ func newSetupDir() (string, error) {
 	return "", errors.New("已有多个数据目录，请核对原有配置。")
 }
 
+func (w *setupWizard) setupAdmin(current []string) ([]string, error) {
+	for {
+		if len(current) == 0 {
+			fmt.Fprint(w.out, "管理员 UserID（推荐留空，启动后由本人私聊 /pair 配对） ")
+		} else {
+			fmt.Fprint(w.out, "管理员 UserID（已填写，回车保留，输入 pair 改用首次配对） ")
+		}
+		id, err := w.line()
+		if err != nil || id == "" {
+			return current, err
+		}
+		if len(current) > 0 && id == "pair" {
+			return nil, nil
+		}
+		if validAdminID(id) {
+			return []string{id}, nil
+		}
+		fmt.Fprintln(w.out, "需要单个企微 UserID，昵称、@选人和链接无法确认身份。不确定时请留空配对。")
+	}
+}
+
+// A draft lives only in memory. Going back never commits a partially read
+// field, and editing a completed section jumps directly back to the review.
+func (w *setupWizard) collectSetup(path string, cfg *config.Config) error {
+	const (
+		mode = iota
+		engine
+		profile
+		role
+		advanced
+		dm
+		turn
+		queue
+		ttl
+		root
+		wecomCLI
+		name
+		admin
+		id
+		secret
+		review
+	)
+	first := []int{mode, role, root, wecomCLI, review}
+	w.navigating = true
+	defer func() { w.navigating = false }()
+	fmt.Fprintln(w.out, "WeCom Agent Dock · 首次设置\n输入 back 返回上一项，回车保留已填内容，Ctrl+C 取消。确认前不会创建文件。")
+	fmt.Fprintf(w.out, "将创建配置 %s\n数据目录 %s\n凭据文件 %s\n", path, cfg.DataDir, filepath.Join(cfg.DataDir, "secrets", "primary.yaml"))
+	// Only a fresh interactive installation defaults to the host's full tools.
+	cfg.GroupMode = string(config.NativeFull)
+	b := config.BotConfig{Name: "main"}
+	var available []string
+	var agentChosen, advancedShown, editing bool
+	for field := mode; ; {
+		prev, next := field-1, field+1
+		draft, bot := *cfg, b
+		var err error
+		switch field {
+		case mode:
+			fmt.Fprintln(w.out, "\n[1/5] 选择群权限和默认 Agent。")
+			draft.GroupMode, err = w.chooseMode(cfg.GroupMode)
+			if err != nil {
+				break
+			}
+			available = w.availableAgents(&draft)
+			if len(available) == 0 && draft.NativeGroupMode() != "" {
+				fmt.Fprintln(w.out, "没有可用的原生群引擎。OpenCode v2 只支持受控模式。")
+				draft.GroupMode, err = w.choose("换用受控模式重新检测", []string{"restricted", "trusted", "cancel"})
+				if err != nil {
+					break
+				}
+				if draft.GroupMode == "cancel" {
+					return errors.New("已取消，未创建配置。")
+				}
+				available = w.availableAgents(&draft)
+			}
+		case engine:
+			current := ""
+			if agentChosen && slices.Contains(available, cfg.DefaultAgent) {
+				current = cfg.DefaultAgent
+			}
+			draft.DefaultAgent, err = w.chooseAgent(available, current)
+			if err == nil {
+				agentChosen = true
+			}
+		case profile:
+			err = w.setupProfile(&draft)
+		case role:
+			fmt.Fprintln(w.out, "\n[2/5] 新群偏好。视角不改变账号权限。")
+			draft.DefaultRole, err = w.chooseRole(cfg.DefaultRole)
+		case advanced:
+			fmt.Fprintf(w.out, "私聊 %s，普通执行 %d 秒，排队 %d 秒。回车沿用，输入 edit 修改（含分支同步）。 ", cfg.DMPolicy, cfg.Concurrency.TurnTimeoutSeconds, cfg.Concurrency.QueueTimeoutSeconds)
+			var value string
+			value, err = w.line()
+			if err == nil {
+				switch strings.ToLower(value) {
+				case "":
+					advancedShown = false
+					next = root
+				case "edit":
+					advancedShown = true
+				default:
+					fmt.Fprintln(w.out, "请按回车沿用，或输入 edit 修改。")
+					continue
+				}
+			}
+		case dm:
+			draft.DMPolicy, err = w.chooseDM(cfg)
+			if err == nil && draft.DMPolicy != config.DefaultDMPolicy && draft.NativeGroupMode() != "" && !slices.Contains(w.availableAgents(&draft), draft.DefaultAgent) {
+				fmt.Fprintln(w.out, "该引擎不支持同时处理原生群和受控私聊。回车改用仅管理员私聊。")
+				draft.DMPolicy = config.DefaultDMPolicy
+				next = dm
+			}
+		case turn:
+			draft.Concurrency.TurnTimeoutSeconds, err = w.chooseNumber("普通执行超时（秒）", cfg.Concurrency.TurnTimeoutSeconds, parseTimeout)
+		case queue:
+			draft.Concurrency.QueueTimeoutSeconds, err = w.chooseNumber("排队超时（秒）", cfg.Concurrency.QueueTimeoutSeconds, parseTimeout)
+		case ttl:
+			draft.Sync.TTLMinutes, err = w.chooseTTL(cfg.Sync.TTLMinutes)
+		case root:
+			if !advancedShown {
+				prev = advanced
+			}
+			fmt.Fprintln(w.out, "\n[3/5] 选择扫描范围。未绑定项目的群可查询发现的项目，请仅选择允许共享的目录。")
+			draft.ProjectRoot, err = w.chooseRoot(cfg.DataDir, cfg.ProjectRoot)
+		case wecomCLI:
+			fmt.Fprintln(w.out, "\n[4/5] 企微长连接机器人。请从智能机器人 API 模式复制 Bot ID 和 Secret，勿填群机器人 Webhook。")
+			if w.hasWeComCLI {
+				fmt.Fprintln(w.out, "检测到 wecom-cli。普通问答不需要它。启用后管理员可私聊 /auth，在本机扫码。按职务识别还需配置 access.positions。")
+				current := cfg.Access.WeComCLI
+				if current == "" {
+					current = "off"
+				}
+				draft.Access.WeComCLI, err = w.chooseDefault("启用企微工具授权？", []string{"off", "wecom-cli"}, current)
+				if draft.Access.WeComCLI == "off" {
+					draft.Access.WeComCLI = ""
+				}
+			}
+		case name:
+			if !w.hasWeComCLI {
+				prev = root
+			}
+			bot.Name, err = w.readBotName(b.Name)
+		case admin:
+			draft.Admins, err = w.setupAdmin(cfg.Admins)
+		case id:
+			bot.BotID, err = w.credentialInput("Bot ID", b.BotID)
+			if err == nil && b.BotID != "" && bot.BotID != b.BotID {
+				fmt.Fprintln(w.out, "Bot ID 已更换，请重新填写对应的 Secret。")
+				bot.BotSecret = ""
+			}
+		case secret:
+			bot.BotSecret, err = w.credentialInput("Bot Secret", b.BotSecret)
+		case review:
+			cfg.Bots = []config.BotConfig{b}
+			if err := cfg.ValidateForRun(); err != nil {
+				return errors.New("机器人配置无效，请检查 Bot ID 和 Secret。")
+			}
+			fmt.Fprintln(w.out, "\n[5/5] 核对设置")
+			w.summary(path, cfg)
+			fmt.Fprintln(w.out, "  独立凭据     "+filepath.Join(cfg.DataDir, "secrets", "primary.yaml")+"（Bot ID 和 Secret 均已填写）")
+			if len(cfg.Admins) == 0 {
+				fmt.Fprintln(w.out, "  首次配对      启动并连接后，由本人私聊 /pair 绑定管理员")
+			}
+			if cfg.DataDir != config.DefaultConfig().DataDir {
+				fmt.Fprintln(w.out, "已有数据将保持原样。升级旧机器人请取消并使用其原配置。")
+			}
+			w.editStep = 4
+			err = w.confirmSave(cfg, nil, true)
+			if !errors.Is(err, errWizardBack) {
+				return err
+			}
+			editing = true
+			field = first[w.editStep-1]
+			continue
+		}
+		if errors.Is(err, errWizardBack) {
+			field = max(mode, prev)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		*cfg, b = draft, bot
+		if editing && slices.Contains(first, next) {
+			next = review
+		}
+		field = next
+	}
+}
+
 func (w *setupWizard) run(path string) error {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return errors.New("请核对目标配置路径。")
+	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("配置已存在或不可访问，未覆盖。用 config show 查看，configure 修改，check 自检。")
 	}
@@ -224,123 +451,7 @@ func (w *setupWizard) run(path string) error {
 	}
 	cfg := config.DefaultConfig()
 	cfg.DataDir = data
-	fmt.Fprintln(w.out, "WeCom Agent Dock · 首次设置\n[1/5] 选择群权限和默认 Agent。保存前可以取消，稍后可用 configure 修改。")
-	// Only a fresh interactive installation defaults to the host's full tools.
-	cfg.GroupMode, err = w.chooseMode(string(config.NativeFull))
-	if err != nil {
-		return err
-	}
-	available := w.availableAgents(cfg)
-	if len(available) == 0 && cfg.NativeGroupMode() != "" {
-		fmt.Fprintln(w.out, "没有可用的原生群引擎。OpenCode v2 只支持受控模式。")
-		cfg.GroupMode, err = w.choose("换用受控模式重新检测", []string{"restricted", "trusted", "cancel"})
-		if err != nil || cfg.GroupMode == "cancel" {
-			return errors.New("已取消，未创建配置。")
-		}
-		available = w.availableAgents(cfg)
-	}
-	cfg.DefaultAgent, err = w.chooseAgent(available, "")
-	if err != nil {
-		return err
-	}
-	if err := w.setupProfile(cfg); err != nil {
-		return err
-	}
-	fmt.Fprintln(w.out, "\n[2/5] 新群偏好。视角不改变账号权限。")
-	cfg.DefaultRole, err = w.chooseRole(cfg.DefaultRole)
-	if err != nil {
-		return err
-	}
-	for {
-		fmt.Fprint(w.out, "私聊仅管理员，普通执行 30 分钟，排队 10 分钟。回车沿用，输入 edit 进入高级设置（含分支同步）。 ")
-		extra, err := w.line()
-		if err != nil {
-			return err
-		}
-		if extra == "" {
-			break
-		}
-		if !strings.EqualFold(extra, "edit") {
-			fmt.Fprintln(w.out, "请按回车沿用，或输入 edit 修改。")
-			continue
-		}
-		for {
-			cfg.DMPolicy, err = w.chooseDM(cfg)
-			if err != nil {
-				return err
-			}
-			if cfg.DMPolicy == config.DefaultDMPolicy || cfg.NativeGroupMode() == "" || slices.Contains(w.availableAgents(cfg), cfg.DefaultAgent) {
-				break
-			}
-			fmt.Fprintln(w.out, "该引擎不支持同时处理原生群和受控私聊。回车改用仅管理员私聊。")
-			cfg.DMPolicy = config.DefaultDMPolicy
-		}
-		cfg.Concurrency.TurnTimeoutSeconds, err = w.chooseNumber("普通执行超时（秒）", cfg.Concurrency.TurnTimeoutSeconds, parseTimeout)
-		if err != nil {
-			return err
-		}
-		cfg.Concurrency.QueueTimeoutSeconds, err = w.chooseNumber("排队超时（秒）", cfg.Concurrency.QueueTimeoutSeconds, parseTimeout)
-		if err != nil {
-			return err
-		}
-		cfg.Sync.TTLMinutes, err = w.chooseTTL(cfg.Sync.TTLMinutes)
-		if err != nil {
-			return err
-		}
-		break
-	}
-	fmt.Fprintln(w.out, "\n[3/5] 选择扫描范围。未绑定项目的群可查询发现的项目，请仅选择允许共享的目录。")
-	cfg.ProjectRoot, err = w.chooseRoot(data, "")
-	if err != nil {
-		return err
-	}
-	fmt.Fprintln(w.out, "\n[4/5] 企微长连接机器人")
-	if w.hasWeComCLI {
-		fmt.Fprintln(w.out, "检测到 wecom-cli。普通问答不需要它。启用后管理员可私聊 /auth，在本机扫码。按职务识别还需配置 access.positions。")
-		if cfg.Access.WeComCLI, err = w.choose("启用企微工具授权？", []string{"off", "wecom-cli"}); err != nil {
-			return err
-		}
-		if cfg.Access.WeComCLI == "off" {
-			cfg.Access.WeComCLI = ""
-		}
-	}
-	name, err := w.readBotName("main")
-	if err != nil {
-		return err
-	}
-	for {
-		fmt.Fprint(w.out, "管理员 UserID（不知道就回车，启动后私聊配对） ")
-		admin, err := w.line()
-		if err != nil {
-			return err
-		}
-		if admin == "" {
-			break
-		}
-		if validAdminID(admin) {
-			cfg.Admins = []string{admin}
-			break
-		}
-		fmt.Fprintln(w.out, "请填写单个管理员 UserID，不要使用 @昵称、空格或逗号。")
-	}
-	id, err := w.readCredential("Bot ID")
-	if err != nil {
-		return err
-	}
-	secret, err := w.readCredential("Bot Secret")
-	if err != nil {
-		return err
-	}
-	cfg.Bots = []config.BotConfig{{Name: name, BotID: id, BotSecret: secret}}
-	if err := cfg.ValidateForRun(); err != nil {
-		return errors.New("机器人配置无效，请检查 Bot ID 和 Secret。")
-	}
-	fmt.Fprintln(w.out, "\n[5/5] 核对设置")
-	w.summary(path, cfg)
-	if data != config.DefaultConfig().DataDir {
-		fmt.Fprintln(w.out, "已有数据将保持原样。升级旧机器人请取消并使用其原配置。")
-	}
-	if err := w.confirmSave(cfg, nil, true); err != nil {
+	if err := w.collectSetup(path, cfg); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

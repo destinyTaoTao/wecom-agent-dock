@@ -181,3 +181,31 @@ func TestAuthFailureNeverExposesDiagnostic(t *testing.T) {
 		t.Fatal("false success without desktop")
 	}
 }
+
+func TestAuthSelectsPendingServiceAndBot(t *testing.T) {
+	b, _, tr := newScenarioHarness(t, nil, authConfig)
+	defer b.grants.reset()
+	doc := wecom.ParseCLIAuthorization(strings.Replace(authFixture, "contact", "doc", 1))
+	meeting := wecom.ParseCLIAuthorization(strings.Replace(authFixture, "contact", "meeting", 1))
+	b.grants.remember("main", "doc", doc)
+	b.grants.remember("main", "meeting", meeting)
+	b.grants.remember("other", "chat", doc)
+	var verified *wecom.CLIAuthorization
+	b.grants.verify = func(_ context.Context, _ string, g *wecom.CLIAuthorization) bool {
+		verified = g
+		return true
+	}
+	b.grants.display = func(ctx context.Context, _ []byte, ready chan<- bool) { ready <- true; <-ctx.Done() }
+	sendMsg(b, tr, "admin1", "single", "admin1", "choose", "/auth", "")
+	if verified != nil || !strings.Contains(tr.latest(), "/auth doc") || !strings.Contains(tr.latest(), "/auth meeting") || strings.Contains(tr.latest(), "chat") {
+		t.Fatal("ambiguous grant must prompt for a service without opening a window")
+	}
+	sendMsg(b, tr, "admin1", "single", "admin1", "wrong", "/auth chat", "")
+	if verified != nil || !strings.Contains(tr.latest(), "没有") {
+		t.Fatal("selected grant from another bot")
+	}
+	sendMsg(b, tr, "admin1", "single", "admin1", "doc", "/auth doc", "")
+	if verified != doc || !strings.Contains(tr.latest(), " doc ") || strings.Contains(tr.latest(), "fixture-agent") {
+		t.Fatal("wrong service selected")
+	}
+}

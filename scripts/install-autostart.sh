@@ -562,7 +562,7 @@ EOF
             return 0
         fi
         case "$ipo_arg2" in
-            check|stats|skills|init-config|setup|configure|bots|projects|config|version|help|-v|--version|-h|-help|--help)
+            check|stats|skills|init-config|setup|configure|bots|manage|projects|config|version|help|-v|--version|-h|-help|--help)
                 OWN_STATUS="Foreign"
                 OWN_REASON="非运行子命令: $ipo_arg2"
                 return 0

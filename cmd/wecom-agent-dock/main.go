@@ -8,9 +8,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,6 +41,8 @@ func main() {
 			os.Exit(cmdSettings(os.Args[1:], os.Stdin, os.Stdout))
 		case "bots":
 			os.Exit(cmdBots(os.Args[2:], os.Stdin, os.Stdout))
+		case "manage":
+			os.Exit(cmdManage(os.Args[2:]))
 		case "projects":
 			os.Exit(cmdProjects(os.Args[2:], os.Stdout))
 		case "skills":
@@ -64,7 +68,8 @@ func printUsage() {
 Usage:
   wecom-agent-dock setup [-config config.yaml]      Detect agents and configure a new installation
   wecom-agent-dock configure [-config config.yaml]  Edit an existing installation interactively
-  wecom-agent-dock bots [-config config.yaml]       Manage bots, local credentials and static administrators
+  wecom-agent-dock manage                           Open the local management menu beside the executable
+  wecom-agent-dock bots [-config config.yaml]       Manage bots, local credentials, admins and pairing
   wecom-agent-dock config show [-config config.yaml]
   wecom-agent-dock config set [-config config.yaml] <key> <value>
   wecom-agent-dock projects [-config config.yaml]   Refresh and list local project aliases and Git remotes
@@ -161,6 +166,7 @@ func cmdRun(args []string) int {
 		hs, herr := observability.StartHealthServer(cfg.Observability.HealthAddr, b.Healthy, func() map[string]any {
 			snap := b.StatusSnapshot()
 			snap["version"] = version
+			snap["instance"] = instanceID(*cfgPath, cfg.DataDir)
 			return snap
 		})
 		if herr != nil {
@@ -216,7 +222,13 @@ func cmdCheck(args []string) int {
 		fmt.Printf("[FAIL] SQLite 打开失败 (%s): %v\n", dbPath, err)
 		return 1
 	}
+	paired, pairErr := pairedIDs(st)
 	_ = st.Close()
+	if pairErr != nil {
+		fmt.Println("[FAIL]", pairErr)
+		return 1
+	}
+	checkAdmission(os.Stdout, cfg, paired)
 	fmt.Printf("[OK]   SQLite 状态库就绪: %s\n", dbPath)
 
 	if cfg.ProjectRoot != "" {
@@ -289,6 +301,29 @@ func cmdCheck(args []string) int {
 	}
 	fmt.Printf("结果：%d/%d 个 Agent CLI 通过本机检查。尚未验证企微连接、模型登录和外部工具权限。\n", len(available), len(checks))
 	return 0
+}
+
+func checkAdmission(out io.Writer, cfg *config.Config, paired []string) {
+	if bin := cfg.Access.WeComCLI; bin != "" {
+		if _, err := exec.LookPath(bin); err != nil {
+			fmt.Fprintln(out, "[WARN] 找不到 wecom-cli，通讯录与扫码授权可能不可用。请在 configure 第 10 项核对运行账号和程序路径。普通问答不受影响。")
+		} else {
+			fmt.Fprintln(out, "[OK]   已找到 wecom-cli。管理员可私聊 /auth contact 核实登录和通讯录授权。")
+		}
+	}
+	admins := append(slices.Clone(cfg.Admins), paired...)
+	for i, bc := range cfg.Bots {
+		if len(bc.AllowFrom) == 0 || slices.Contains(bc.AllowFrom, "*") {
+			continue
+		}
+		if len(admins) == 0 {
+			fmt.Fprintf(out, "[WARN] 机器人 #%d 已限制 allow_from。请确保首次配对的 UserID 在其中。\n", i+1)
+			continue
+		}
+		if slices.ContainsFunc(admins, func(id string) bool { return !slices.Contains(bc.AllowFrom, strings.TrimSpace(id)) }) {
+			fmt.Fprintf(out, "[WARN] 机器人 #%d 的 allow_from 未包含全部管理员。如需管理此机器人，请在本机核对准入名单及管理员 UserID，修改后重启。\n", i+1)
+		}
+	}
 }
 
 func cmdStats(args []string) int {

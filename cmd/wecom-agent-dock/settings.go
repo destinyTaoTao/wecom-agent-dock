@@ -225,6 +225,9 @@ func (w *setupWizard) confirmSave(cfg, prior *config.Config, firstSetup bool) er
 	// An added or replaced bot also has no prior policy. Only setup of a
 	// fresh data directory may use the short confirmation for native-full.
 	initialFull := firstSetup && word == string(config.NativeFull) && cfg.DMPolicy == config.DefaultDMPolicy
+	if firstSetup {
+		fmt.Fprintln(w.out, "输入 1 改权限与模型，2 改群偏好，3 改目录，4 改机器人和凭据。back 返回第 4 步。")
+	}
 	if initialFull {
 		fmt.Fprint(w.out, "确认以 native-full 保存并允许群成员使用本机工具？ [y/N] ")
 	} else if word != "" {
@@ -235,6 +238,10 @@ func (w *setupWizard) confirmSave(cfg, prior *config.Config, firstSetup bool) er
 	s, err := w.line()
 	if err != nil {
 		return err
+	}
+	if firstSetup && len(s) == 1 && s[0] >= '1' && s[0] <= '4' {
+		w.editStep = int(s[0] - '0')
+		return errWizardBack
 	}
 	if word != "" && s == word || (word == "" || initialFull) && slices.Contains([]string{"y", "yes", "是", "确认"}, strings.ToLower(s)) {
 		return nil
@@ -263,17 +270,39 @@ func cmdSettings(args []string, input io.Reader, out io.Writer) int {
 	}
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	path := fs.String("config", defaultConfigPath(), "config file")
-	if fs.Parse(args[1:]) != nil || action == "set" && fs.NArg() != 2 || action != "set" && fs.NArg() != 0 {
-		fmt.Fprintln(out, "用法  config show | config set <key> <value> | configure\n可选键  "+strings.Join(settingKeys, " / "))
+	var section string
+	if action == "configure" {
+		fs.StringVar(&section, "section", "", "agent, access or wecom")
+	}
+	if fs.Parse(args[1:]) != nil || action == "set" && fs.NArg() != 2 || action != "set" && fs.NArg() != 0 ||
+		!slices.Contains([]string{"", "agent", "access", "wecom"}, section) {
+		fmt.Fprintln(out, "用法  config show | config set <key> <value> | configure [-section agent|access|wecom]\n可选键  "+strings.Join(settingKeys, " / "))
 		return 2
 	}
-	w := setupWizard{in: bufio.NewScanner(input), out: out, detect: detectAgents}
+	w := setupWizard{in: bufio.NewScanner(input), out: out, detect: detectAgents, section: section}
 	w.secret = w.hiddenLine
 	if err := w.settings(*path, action, fs.Args()); err != nil {
 		fmt.Fprintln(out, err)
 		return 1
 	}
 	return 0
+}
+
+func (w *setupWizard) settingsMenu() {
+	switch w.section {
+	case "agent":
+		fmt.Fprintln(w.out, "\nAgent 与模型  1 默认 Agent   9 模型和思考强度   12 受控 Claude 读取本机模型与认证设置")
+	case "access":
+		fmt.Fprintln(w.out, "\n访问权限  3 群权限   6 私聊策略   11 机器人和管理员（单独保存）")
+	case "wecom":
+		fmt.Fprintln(w.out, "\n企业微信  10 企微工具授权   11 机器人、凭据和管理员（单独保存）")
+	default:
+		fmt.Fprintln(w.out, "\n常用设置    1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录\n高级设置    5 分支刷新间隔   6 私聊策略   7 普通执行超时   8 排队超时\n模型与企微  9 模型和思考强度   10 企微工具授权   11 机器人和管理员（单独保存）\n            12 受控 Claude 读取本机模型与认证设置")
+	}
+	if w.section != "" {
+		fmt.Fprintln(w.out, "输入 all 查看全部设置。")
+	}
+	fmt.Fprint(w.out, "输入序号或设置键，编辑时 back 返回，回车结束选择，q 取消。 ")
 }
 
 func (w *setupWizard) settings(path, action string, args []string) error {
@@ -300,14 +329,17 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		if action == "set" {
 			pending[args[0]], err = settingValue(next, args[0], strings.TrimSpace(args[1]))
 		} else {
-			fmt.Fprintln(w.out, "\n常用设置    1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录\n高级设置    5 分支刷新间隔   6 私聊策略   7 普通执行超时   8 排队超时\n模型与企微  9 模型和思考强度   10 企微工具授权   11 机器人和管理员（单独保存）\n            12 受控 Claude 读取本机模型与认证设置")
-			fmt.Fprint(w.out, "输入序号或设置键，回车结束选择，q 取消。 ")
+			w.settingsMenu()
 			key, readErr := w.line()
 			if readErr != nil {
 				return readErr
 			}
 			if key == "q" {
 				return errors.New("已取消，未保存配置。")
+			}
+			if key == "all" || key == "back" {
+				w.section = ""
+				continue
 			}
 			if key == "" {
 				if len(changes) > 0 {
@@ -330,11 +362,12 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 				}
 				return w.manageBots(path)
 			case "9":
+				w.navigating = true
 				name, e := w.chooseDefault("设置哪个 Agent 的模型", profileAgents, next.DefaultAgent)
-				if e != nil {
-					return e
+				err = e
+				if err == nil {
+					pending, err = w.promptProfile(next, name)
 				}
-				pending, err = w.promptProfile(next, name)
 			default:
 				if key == "10" {
 					key = "access.wecom_cli"
@@ -345,7 +378,12 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 					fmt.Fprintln(w.out, "未识别的设置，请输入列表中的序号或设置键。")
 					continue
 				}
+				w.navigating = true
 				pending[key], err = w.promptSetting(next, key)
+			}
+			w.navigating = false
+			if errors.Is(err, errWizardBack) {
+				continue
 			}
 		}
 		if err != nil {

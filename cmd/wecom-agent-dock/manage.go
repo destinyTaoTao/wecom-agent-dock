@@ -1,0 +1,278 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+)
+
+// Use the same absolute installation paths as the launchers. A health port
+// alone may belong to another installation. This identifier is informational
+// only; stop and autostart still require independent OS ownership checks.
+func instanceID(path, data string) string {
+	root, _ := os.Executable()
+	path, _ = filepath.Abs(path)
+	data, _ = filepath.Abs(data)
+	id := root + "\x00" + path + "\x00" + data
+	if runtime.GOOS == "windows" {
+		id = strings.ToLower(id)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
+}
+
+func managementStatus(path string, cfg *config.Config) string {
+	const unknown = "未确认运行状态，请检查本机状态端口或查看第 11 项。"
+	addr := cfg.Observability.HealthAddr
+	if addr == "" {
+		return "已关闭状态端口，请查看第 11 项。"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+		return unknown
+	}
+	if host == "localhost" {
+		addr = net.JoinHostPort("127.0.0.1", port)
+	}
+	client := http.Client{Timeout: 1500 * time.Millisecond, Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Get("http://" + addr + "/status")
+	if err != nil {
+		return unknown
+	}
+	defer resp.Body.Close()
+	var state struct {
+		Instance  string
+		Bots      map[string]bool
+		Scheduler struct {
+			Active int `json:"active_global"`
+			Queued int `json:"queued_global"`
+		}
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&state) != nil || state.Instance != instanceID(path, cfg.DataDir) || len(state.Bots) == 0 {
+		return "未确认当前实例，状态端口返回了其他安装或旧版数据。"
+	}
+	online := 0
+	for _, v := range state.Bots {
+		if v {
+			online++
+		}
+	}
+	return fmt.Sprintf("运行中 · 企微在线 %d/%d · 执行 %d · 排队 %d", online, len(state.Bots), state.Scheduler.Active, state.Scheduler.Queued)
+}
+
+// Never copy untrusted server messages, identity fields or raw log lines
+// to the dashboard. Status files can outlive a process.
+func diagnosticTail(dir, name string) string {
+	path := filepath.Join(dir, name)
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	const limit = 64 << 10
+	if info, err := f.Stat(); err == nil && info.Size() > limit {
+		if _, err = f.Seek(-limit, io.SeekEnd); err != nil {
+			return ""
+		}
+	}
+	data, _ := io.ReadAll(io.LimitReader(f, limit))
+	return string(data)
+}
+
+func recentDiagnostics(dir string) string {
+	status := diagnosticTail(dir, "status.txt")
+	log := diagnosticTail(dir, "bot.log")
+	var out strings.Builder
+	out.WriteString("最近一次连接记录（可能已过期）\n")
+	if status == "" {
+		out.WriteString("未找到连接记录，请先在前台启动。\n")
+	}
+	for _, hint := range []string{"企微长连接订阅成功", "企微订阅被拒绝，请核对机器人 ID、Secret 和长连接模式", "企微连接被替换，请关闭重复实例", "无法建立企微长连接，请排查网络和代理", "企微连接或响应超时", "企微连接已中断", "企微连接已停止", "订阅响应不完整", "未完成企微订阅"} {
+		if strings.Contains(status, strings.SplitN(hint, "，", 2)[0]) {
+			fmt.Fprintln(&out, hint)
+		}
+	}
+	if log == "" {
+		out.WriteString("尚无可读日志。")
+		return out.String()
+	}
+	fmt.Fprintf(&out, "最近 64 KiB 日志中，错误 %d，警告 %d，断线 %d 次。请在本机检查 bot.log，勿转发原始内容。",
+		strings.Count(log, "level=ERROR")+strings.Count(log, `"level":"ERROR"`), strings.Count(log, "level=WARN")+strings.Count(log, `"level":"WARN"`), strings.Count(log, "wecom ws disconnected"))
+	return out.String()
+}
+
+func managePower(choice, answer string, run func(string) error) error {
+	if choice == "1" {
+		return run("start")
+	}
+	if !strings.EqualFold(answer, "y") {
+		return nil
+	}
+	if choice == "3" {
+		if err := run("check"); err != nil {
+			return errors.New("自检失败，未停止当前实例。")
+		}
+	}
+	if err := run("stop"); err != nil {
+		return err
+	}
+	if choice == "3" {
+		return run("start")
+	}
+	return nil
+}
+
+func cmdManage(args []string) int {
+	input, e := os.Stdin.Stat()
+	output, o := os.Stdout.Stat()
+	if len(args) != 0 || e != nil || o != nil || input.Mode()&os.ModeCharDevice == 0 || output.Mode()&os.ModeCharDevice == 0 {
+		fmt.Fprintln(os.Stderr, "请在本机终端双击 manage.cmd 或 manage.command。自定义配置请使用带 -config 的子命令。")
+		return 2
+	}
+	exe, err := os.Executable()
+	if err != nil || os.Chdir(filepath.Dir(exe)) != nil {
+		return 1
+	}
+	path := filepath.Join(filepath.Dir(exe), "config.yaml")
+	w := setupWizard{in: bufio.NewScanner(os.Stdin), out: os.Stdout, detect: detectAgents}
+	w.secret = w.hiddenLine
+	for {
+		state := loginTaskState()
+		fmt.Printf("\nWeCom Agent Dock %s · 本机管理\n配置文件  %s\n登录自启  %s\n", version, path, state)
+		raw, readErr := os.ReadFile(path)
+		var cfg *config.Config
+		if readErr == nil {
+			cfg, readErr = config.Parse(raw)
+		}
+		if readErr != nil {
+			fmt.Println("尚无可用配置。首次安装选 1，已有配置选 9 排查。")
+		} else {
+			w.noteModelReferences(raw)
+			key := "agents." + cfg.DefaultAgent + "."
+			fmt.Printf("运行状态  %s\n文件设置  %s · %s · 模型 %s", managementStatus(path, cfg), cfg.GroupMode, cfg.DefaultAgent, w.modelLabel(cfg, key+"model"))
+			if len(config.EffortLevels(cfg.DefaultAgent)) > 0 {
+				fmt.Printf(" · 思考强度 %s", w.modelLabel(cfg, key+"effort"))
+			}
+			fmt.Println()
+		}
+		fmt.Print(`
+  1 启动或首次安装    2 停止              3 重启
+  4 机器人与凭据      5 管理员与配对      6 Agent、模型和思考强度
+  7 权限和项目目录    8 企微工具授权      9 本机自检
+ 10 登录自启         11 连接与错误摘要    0 退出
+输入序号，回车刷新。 `)
+		choice, e := w.line()
+		if e != nil || choice == "0" || choice == "q" {
+			return 0
+		}
+		switch choice {
+		case "":
+			continue
+		case "1", "2", "3", "9", "10":
+			answer := ""
+			if choice == "2" || choice == "3" {
+				fmt.Print("停止将中断执行和排队中的请求。确认请输入 Y，直接回车取消。 ")
+				answer, e = w.line()
+				if e != nil {
+					return 1
+				}
+			}
+			run := func(action string) error { return runManagerAction(exe, path, action, state) }
+			if choice == "9" {
+				e = run("check")
+			} else if choice == "10" {
+				e = run("autostart")
+			} else {
+				e = managePower(choice, answer, run)
+			}
+		case "4", "5":
+			if choice == "5" {
+				fmt.Println("静态管理员选 4 或 5，查看管理员来源选 7，撤销配对选 8，重新配对选 9。")
+			}
+			e = w.manageBots(path)
+		case "6", "7", "8":
+			w.section = map[string]string{"6": "agent", "7": "access", "8": "wecom"}[choice]
+			e = w.settings(path, "configure", nil)
+		case "11":
+			if cfg == nil {
+				fmt.Println("请先选 9 核对配置。")
+			} else {
+				fmt.Println(recentDiagnostics(cfg.DataDir))
+			}
+		default:
+			fmt.Println("请输入 0 到 11 的序号。")
+		}
+		if e != nil {
+			fmt.Println("操作未完成。", e)
+		}
+	}
+}
+
+func managerScript(ctx context.Context, win string, psArgs []string, mac string, shArgs ...string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		return exec.CommandContext(ctx, ps, append([]string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", filepath.Join("scripts", win)}, psArgs...)...)
+	}
+	return exec.CommandContext(ctx, "/bin/sh", append([]string{mac}, shArgs...)...)
+}
+
+const loginEnabled = "本目录已启用"
+
+func loginTaskState() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	out, e := managerScript(ctx, "manage.ps1", []string{"-Action", "Inspect"}, "manage.command", "--inspect").Output()
+	if e == nil {
+		switch strings.TrimSpace(string(out)) {
+		case "owned":
+			return loginEnabled
+		case "off":
+			return "未启用"
+		case "foreign":
+			return "同名任务属于其他安装"
+		}
+	}
+	return "未确认"
+}
+
+func runManagerAction(exe, path, action, state string) error {
+	ctx := context.Background()
+	var cmd *exec.Cmd
+	switch action {
+	case "check":
+		cmd = exec.Command(exe, "check", "-config", path)
+	case "autostart":
+		cmd = managerScript(ctx, "manage.ps1", []string{"-Action", "Autostart"}, "autostart.command")
+	case "stop":
+		cmd = managerScript(ctx, "stop.ps1", []string{"-ConfigPath", path, "-NoPause"}, "scripts/stop.sh", "--config", path)
+	case "start":
+		if state == loginEnabled {
+			fmt.Println("正在启动本目录的后台任务。需要前台配对时，请停止后台实例并双击 start 入口。")
+			cmd = managerScript(ctx, "manage.ps1", []string{"-Action", "Resume"}, "manage.command", "--resume")
+		} else {
+			fmt.Println("前台启动，请保持窗口打开。")
+			cmd = managerScript(ctx, "run.ps1", []string{"-ConfigPath", path, "-InteractiveStart"}, "start.command")
+		}
+	default:
+		return errors.New("未知管理操作")
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return cmd.Run()
+}

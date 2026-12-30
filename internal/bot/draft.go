@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
@@ -23,6 +24,9 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 		return "", errors.New("无法读取当前群配置")
 	}
 	name := b.effectiveAgent(g, msg.BotName)
+	s := groupSelection(g)
+	p := agent.ResolveProfile(cfg.Agents, name, s.Model, s.Effort)
+	selection := agent.Selection{Agent: name, Model: p.Model, Effort: p.Effort}
 	var answer string
 	var failure error
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -31,7 +35,7 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 		if !current() || slot.Err() != nil {
 			return
 		}
-		answer, failure = b.engine.Draft(slot, name, instructions, b.replyText(input, true), mergeDropEnvVars(drop, cfg.TrustedDropEnvVars))
+		answer, failure = b.engine.Draft(slot, selection, instructions, b.replyText(input, true), mergeDropEnvVars(drop, cfg.TrustedDropEnvVars))
 		if slot.Err() != nil {
 			failure = slot.Err()
 		}

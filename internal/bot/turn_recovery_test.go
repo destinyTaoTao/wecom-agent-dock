@@ -166,7 +166,10 @@ func TestElevatedDeliveryBlocksOnlyPreviousTextFeedback(t *testing.T) {
 			} else {
 				send("on", "/takeover 5")
 				if mode == "replay" {
-					dispatch(b, &faultTransport{reject: true}, "missed", "admin1", "elevated")
+					b.HandleMessage(t.Context(), &faultTransport{reject: true}, &wecom.IncomingMessage{
+						BotName: "main", ChatID: "g", ChatType: "group", UserID: "admin1", MsgID: "missed", Text: "elevated",
+						ReplyCtx: wecom.ReplyContext{ReqID: "req-missed", ChatID: "g", ChatType: "group", UserID: "admin1"},
+					})
 					if id, err := b.store.LastPublicStream("g", "admin1", time.Time{}); err != nil || id == "" {
 						t.Fatal("unconfirmed delivery blocked an earlier answer", err)
 					}

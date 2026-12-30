@@ -11,38 +11,72 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
+type ModelHints struct {
+	Models               []string
+	Sources              map[string]string
+	Effort, EffortSource string
+}
+
 // LocalModelHints is for the local interactive wizard only. It is deliberately
 // not a list of entitlements. Never send these hints to group members, execute
 // providers, expand variables or copy CLI credentials into gateway settings.
-func LocalModelHints(cfg config.AgentsConfig, name string) ([]string, string) {
+func LocalModelHints(cfg *config.Config, name string) ModelHints {
 	home, err := os.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) {
-		return nil, ""
+		return ModelHints{}
 	}
-	var hints []string
-	var effort string
+	hints := ModelHints{Sources: make(map[string]string)}
+	var source string
 	add := func(s string) {
-		if s == "" || len(hints) >= 8 || config.ValidateModel(name, s, "") != nil ||
-			wecom.RedactSecrets(s) != s || slices.Contains(hints, s) {
+		if s == "" || len(hints.Models) >= 8 || config.ValidateModel(name, s, "") != nil ||
+			wecom.RedactSecrets(s) != s || hints.Sources[s] != "" {
 			return
 		}
-		hints = append(hints, s)
+		hints.Models = append(hints.Models, s)
+		hints.Sources[s] = source
+	}
+	// Restricted profiles use the standard directory for login. Native
+	// profiles inherit the CLI-specific environment, including gateway
+	// overrides. Never infer effort from a different (fallback) source.
+	type location struct{ dir, label string }
+	locations := func(base, key string, env map[string]string) []location {
+		normal := location{filepath.Join(home, base), "~/" + base}
+		alt := location{os.Getenv(key), key}
+		for k, path := range env {
+			if envKeyNorm(k) == key {
+				alt = location{path, "agents." + name + ".env." + key}
+			}
+		}
+		if !filepath.IsAbs(alt.dir) || normalizePathForCompare(alt.dir) == normalizePathForCompare(normal.dir) {
+			return []location{normal}
+		}
+		if cfg.NativeGroupMode() != "" {
+			return []location{alt, normal}
+		}
+		return []location{normal, alt}
 	}
 	switch name {
 	case "codex":
-		dir := cfg.Codex.CodexHome
-		if dir == "" {
-			dir = filepath.Join(home, ".codex")
+		dirs := locations(".codex", "CODEX_HOME", cfg.Agents.Codex.Env)
+		if dir := cfg.Agents.Codex.CodexHome; dir != "" {
+			dirs = []location{{dir, "agents.codex.codex_home"}}
 		}
-		if raw := readModelFile(filepath.Join(dir, "config.toml")); raw != nil {
+		for i, loc := range dirs {
+			if !filepath.IsAbs(loc.dir) {
+				continue
+			}
+			source = loc.label + "/config.toml"
+			raw := readModelFile(filepath.Join(loc.dir, "config.toml"))
+			if i == 0 {
+				hints.Effort, hints.EffortSource = codexRootSetting(raw, "model_reasoning_effort"), source
+			} else {
+				source += "（仅供参考）"
+			}
 			add(codexRootSetting(raw, "model"))
-			effort = codexRootSetting(raw, "model_reasoning_effort")
-		}
-		if alt := os.Getenv("CODEX_HOME"); cfg.Codex.CodexHome == "" && filepath.IsAbs(alt) && alt != dir {
-			add(codexRootSetting(readModelFile(filepath.Join(alt, "config.toml")), "model"))
 		}
 	case "claude":
-		read := func(dir string) {
+		for i, loc := range locations(".claude", "CLAUDE_CONFIG_DIR", cfg.Agents.Claude.Env) {
+			source = loc.label + "/settings.json"
 			var settings struct {
 				Model       string
 				EffortLevel string
@@ -54,9 +88,11 @@ func LocalModelHints(cfg config.AgentsConfig, name string) ([]string, string) {
 					Fable  string `json:"ANTHROPIC_DEFAULT_FABLE_MODEL"`
 				}
 			}
-			if json.Unmarshal(readModelFile(filepath.Join(dir, "settings.json")), &settings) == nil {
-				if effort == "" {
-					effort = settings.EffortLevel
+			if json.Unmarshal(readModelFile(filepath.Join(loc.dir, "settings.json")), &settings) == nil {
+				if i == 0 {
+					hints.Effort, hints.EffortSource = settings.EffortLevel, source
+				} else {
+					source += "（仅供参考）"
 				}
 				add(settings.Model)
 				add(settings.Env.Model)
@@ -66,15 +102,12 @@ func LocalModelHints(cfg config.AgentsConfig, name string) ([]string, string) {
 				add(settings.Env.Fable)
 			}
 		}
-		dir := filepath.Join(home, ".claude")
-		read(dir)
-		if alt := os.Getenv("CLAUDE_CONFIG_DIR"); filepath.IsAbs(alt) && alt != dir {
-			read(alt)
-		}
 	case "opencode":
 		dir := os.Getenv("XDG_CONFIG_HOME")
+		source = "XDG_CONFIG_HOME/opencode/opencode.json"
 		if !filepath.IsAbs(dir) {
 			dir = filepath.Join(home, ".config")
+			source = "~/.config/opencode/opencode.json"
 		}
 		var settings struct {
 			Model    string
@@ -108,10 +141,10 @@ func LocalModelHints(cfg config.AgentsConfig, name string) ([]string, string) {
 			}
 		}
 	}
-	if !slices.Contains(config.EffortLevels(name), effort) {
-		effort = ""
+	if !slices.Contains(config.EffortLevels(name), hints.Effort) {
+		hints.Effort, hints.EffortSource = "", ""
 	}
-	return hints, effort
+	return hints
 }
 
 const maxModelFile = 1 << 20

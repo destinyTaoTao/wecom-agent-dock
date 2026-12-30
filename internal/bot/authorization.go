@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,17 +16,18 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
-// A single desktop serves all chats. Keep only the latest tool grant per bot;
-// displaying a link never re-executes the tool that produced it.
+// A single desktop serves all chats. Only a newer request for the same
+// bot and service may replace a pending grant.
+type grantKey struct{ bot, service string }
+
 type pendingGrant struct {
-	service string
-	grant   *wecom.CLIAuthorization
-	expiry  *time.Timer
+	grant  *wecom.CLIAuthorization
+	expiry *time.Timer
 }
 
 type grantState struct {
 	mu      sync.Mutex
-	pending map[string]pendingGrant
+	pending map[grantKey]pendingGrant
 	cancel  context.CancelFunc
 	display func(context.Context, []byte, chan<- bool)
 	verify  func(context.Context, string, *wecom.CLIAuthorization) bool
@@ -47,19 +49,40 @@ func (g *grantState) remember(bot string, service string, grant *wecom.CLIAuthor
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.pending == nil {
-		g.pending = make(map[string]pendingGrant)
+		g.pending = make(map[grantKey]pendingGrant)
 	}
-	if old, ok := g.pending[bot]; ok {
+	key := grantKey{bot, service}
+	if old, ok := g.pending[key]; ok {
 		old.expiry.Stop()
 	}
-	expiry := time.AfterFunc(5*time.Minute, func() {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		if g.pending[bot].grant == grant {
-			delete(g.pending, bot)
+	expiry := time.AfterFunc(5*time.Minute, func() { g.forget(key, grant) })
+	g.pending[key] = pendingGrant{grant, expiry}
+}
+
+// Called with g.mu held. Only names from failed local tool calls can
+// select a pending capability. Chat input is never used as a URL.
+func (g *grantState) selectService(bot, service string) (grantKey, string) {
+	if service == "" {
+		var options []string
+		for k, p := range g.pending {
+			if k.bot == bot && p.grant.Valid() {
+				options = append(options, "/auth "+k.service)
+				service = k.service
+			}
 		}
-	})
-	g.pending[bot] = pendingGrant{service, grant, expiry}
+		if len(options) > 1 {
+			slices.Sort(options)
+			return grantKey{}, "有多项待授权，请在请求产生后 5 分钟内选择一项发送。\n" + strings.Join(options, "\n")
+		}
+	}
+	if service == "" || service == "通讯录" {
+		service = "contact"
+	}
+	key := grantKey{bot, service}
+	if service != "contact" && !g.pending[key].grant.Valid() {
+		return grantKey{}, "该服务没有有效的待授权请求。请核对机器人和服务名，过期后重新发起查询。"
+	}
+	return key, ""
 }
 
 func (b *Bot) contactNotice(cfg *config.Config) string {
@@ -93,12 +116,12 @@ func verifyGrantOwner(ctx context.Context, bin string, grant *wecom.CLIAuthoriza
 }
 
 func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMessage, arg string, admin bool) string {
-	if !admin || !b.IsAdmin(msg.UserID) || msg.ChatType != "single" || msg.FromVoice || msg.HasQuote || msg.HasMedia() {
+	if !admin || !b.IsAdmin(msg.UserID) || msg.ChatType != "single" || msg.FromVoice || msg.HasQuote || msg.QuoteText != "" || msg.HasMedia() {
 		return "仅管理员可在私聊中直接输入文字 /auth。"
 	}
 	arg = strings.ToLower(strings.TrimSpace(arg))
-	if arg != "" && arg != "contact" && arg != "通讯录" {
-		return "用法 /auth 或 /auth contact。只接受机器人检测到的授权请求。"
+	if strings.ContainsAny(arg, "/: \t\r\n") {
+		return "用法 /auth、/auth contact 或 /auth 服务名。只接受机器人检测到的授权请求。"
 	}
 	cfg := b.config()
 	bin := cfg.Access.WeComCLI
@@ -111,11 +134,16 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 		g.mu.Unlock()
 		return "已有授权检查或扫码窗口，请先完成或关闭。"
 	}
+	key, hint := g.selectService(msg.BotName, arg)
+	if hint != "" {
+		g.mu.Unlock()
+		return hint
+	}
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	g.cancel = cancel
-	pending := g.pending[msg.BotName]
+	pending := g.pending[key]
 	g.mu.Unlock()
-	contact := arg != "" || pending.service == "contact" || pending.grant == nil
+	contact := key.service == "contact"
 	if contact {
 		b.positions.probes.Lock()
 	}
@@ -143,7 +171,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 	}()
 	check, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
-	grant, service := pending.grant, pending.service
+	grant, service := pending.grant, key.service
 	if contact {
 		// A new denied query supersedes older grant links. Never poll while
 		// the operator is scanning, and never replay a business operation.
@@ -159,9 +187,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 				b.positions.retryAfter = time.Time{}
 			}
 			b.positions.mu.Unlock()
-			if service == "contact" {
-				g.forget(msg.BotName, pending.grant)
-			}
+			g.forget(key, pending.grant)
 			return "通讯录查询正常，无需扫码。其他权限需在相关工具返回授权请求后再发送 /auth。"
 		}
 		if !errors.As(err, &grant) {
@@ -198,9 +224,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 	select {
 	case ok := <-ready:
 		if ok && b.config() == cfg && b.IsAdmin(msg.UserID) {
-			if arg == "" || pending.service == "contact" {
-				g.forget(msg.BotName, pending.grant)
-			}
+			g.forget(key, pending.grant)
 			return "已在运行机器人的电脑上显示企微 " + service + " 授权二维码。请用企业微信扫码并核对权限。不会自动重做原操作。"
 		}
 	case <-ctx.Done():
@@ -210,11 +234,11 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 	return "无法在本机弹出二维码，请确认 Windows 或 macOS 图形桌面已登录，或在企微工作台的智能机器人中授权。"
 }
 
-func (g *grantState) forget(bot string, grant *wecom.CLIAuthorization) {
+func (g *grantState) forget(key grantKey, grant *wecom.CLIAuthorization) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if p, ok := g.pending[bot]; ok && p.grant == grant {
+	if p, ok := g.pending[key]; ok && p.grant == grant {
 		p.expiry.Stop()
-		delete(g.pending, bot)
+		delete(g.pending, key)
 	}
 }

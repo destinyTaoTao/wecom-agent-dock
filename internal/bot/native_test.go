@@ -148,6 +148,7 @@ func TestNativeCommandsReportActualPolicy(t *testing.T) {
 		c.ReadOnlyMCP = nil
 		c.DelegableSkills = []string{"demo"}
 	})
+	b.engine.Register(&scenarioAdapter{name: "codex"})
 	for i, tc := range []struct{ who, text, want string }{
 		{"admin1", "/init", "native-full"},
 		{"admin1", "/env staging-eu", "STAGING-EU"},

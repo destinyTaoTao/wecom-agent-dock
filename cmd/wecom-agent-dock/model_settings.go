@@ -75,6 +75,9 @@ func (w *setupWizard) modelLabel(c *config.Config, key string) string {
 	}
 	s, _ := currentSetting(c, key).(string)
 	if s == "" {
+		if c.NativeGroupMode() == "" {
+			return "受控会话默认"
+		}
 		return "CLI 默认"
 	}
 	if _, err := modelSetting(key, s); err != nil {
@@ -112,13 +115,17 @@ func modelSetting(key, s string) (string, error) {
 }
 
 func (w *setupWizard) promptModelField(c *config.Config, key string) (string, error) {
+	name, _, _ := strings.Cut(strings.TrimPrefix(key, "agents."), ".")
+	return w.readModelField(c, key, agent.LocalModelHints(c, name), nil)
+}
+
+func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.ModelHints, previous any) (string, error) {
 	name, field, _ := strings.Cut(strings.TrimPrefix(key, "agents."), ".")
 	levels := config.EffortLevels(name)
 	label := "模型 ID（可填第三方模型或路由名）"
-	hints, localEffort := agent.LocalModelHints(c.Agents, name)
 	if field == "effort" {
-		if localEffort != "" {
-			fmt.Fprintf(w.out, "本机配置中的思考强度为 %s，仅供参考。\n", localEffort)
+		if hints.Effort != "" {
+			fmt.Fprintf(w.out, "%s 中的思考强度为 %s，仅供参考。\n", hints.EffortSource, hints.Effort)
 		}
 		var options []string
 		for i, level := range levels {
@@ -128,28 +135,36 @@ func (w *setupWizard) promptModelField(c *config.Config, key string) (string, er
 	} else if name == "opencode" {
 		label = "模型 provider/model 或 provider/model#variant（按供应商选择变体，无独立思考强度）"
 	}
-	if field == "model" && len(hints) > 0 {
+	if field == "model" && len(hints.Models) > 0 {
 		fmt.Fprintln(w.out, "本机设置中的模型（仅供参考，输入 #序号 选用，也可直接填 ID）")
-		for i, hint := range hints {
-			fmt.Fprintf(w.out, "  #%d  %s\n", i+1, hint)
+		for i, hint := range hints.Models {
+			fmt.Fprintf(w.out, "  #%d  %s  · %s\n", i+1, hint, hints.Sources[hint])
+		}
+	}
+	current := currentSetting(c, key).(string)
+	display := w.modelLabel(c, key)
+	if v, ok := previous.(string); ok && v != current {
+		current, display = v, v
+		if v == "" {
+			display = "无覆盖"
 		}
 	}
 	for {
-		fmt.Fprintf(w.out, "%s %s [回车保留 %s，default 恢复 CLI 默认] ", name, label, w.modelLabel(c, key))
+		fmt.Fprintf(w.out, "%s %s [回车保留 %s，default 清除此项覆盖] ", name, label, display)
 		s, err := w.line()
 		if err != nil {
 			return "", err
 		}
 		if s == "" {
-			return currentSetting(c, key).(string), nil
+			return current, nil
 		}
 		if field == "model" && strings.HasPrefix(s, "#") {
 			n, err := strconv.Atoi(strings.TrimPrefix(s, "#"))
-			if err != nil || n < 1 || n > len(hints) {
+			if err != nil || n < 1 || n > len(hints.Models) {
 				fmt.Fprintln(w.out, "请填写上面列出的 #序号 或完整的模型 ID。")
 				continue
 			}
-			s = hints[n-1]
+			s = hints.Models[n-1]
 		}
 		if field == "effort" {
 			if n, err := strconv.Atoi(s); err == nil && n > 0 && n <= len(levels) {
@@ -165,35 +180,61 @@ func (w *setupWizard) promptModelField(c *config.Config, key string) (string, er
 }
 
 func (w *setupWizard) promptProfile(c *config.Config, name string) (map[string]any, error) {
-	fmt.Fprintln(w.out, "回车保留当前设置，default 取消覆盖。第三方模型请确认已在对应引擎配置服务和认证。可用模型与强度由供应商决定。")
+	return w.readProfile(c, name, false)
+}
+
+func (w *setupWizard) readProfile(c *config.Config, name string, initial bool) (map[string]any, error) {
+	fmt.Fprintln(w.out, "回车保留当前设置，default 清除此项覆盖。输入 back 返回上一步。候选仅供参考，模型权限与强度由供应商决定。")
 	if c.NativeGroupMode() == "" {
 		switch name {
 		case "claude":
+			fmt.Fprintln(w.out, "受控 Claude 不继承个人 settings.json 顶层模型、强度或 CLAUDE_CONFIG_DIR。需要指定时请显式选择。")
 			if !c.Agents.Claude.UseModelSettings {
-				fmt.Fprintln(w.out, "受控 Claude 默认隔离个人设置。需要 ~/.claude/settings.json 中的模型和认证时，可在 configure 选择 12 开启。")
+				fmt.Fprintln(w.out, "需要 ~/.claude/settings.json 中允许的模型和认证环境变量时，可在 configure 选择 12 开启。")
 			}
-		case "codex", "opencode":
-			fmt.Fprintln(w.out, "受控会话使用隔离目录，不会导入个人配置中的自定义服务地址和密钥。")
+		case "codex":
+			fmt.Fprintln(w.out, "受控 Codex 未覆盖时仅继承 codex_home（默认 ~/.codex）顶层模型，不继承个人强度、CODEX_HOME 或自定义供应商设置。")
+		case "opencode":
+			fmt.Fprintln(w.out, "受控 OpenCode 使用隔离目录，未覆盖时由隔离的 CLI 选模型。个人自定义供应商设置和密钥不会导入。")
 		}
+	} else {
+		fmt.Fprintln(w.out, "未覆盖时由原生 CLI 按运行账号和当前环境选择。候选不会自动保存。")
 	}
+	hints := agent.LocalModelHints(c, name)
 	fields := []string{"model"}
 	if len(config.EffortLevels(name)) > 0 {
 		fields = append(fields, "effort")
 	}
+	if initial && name == "claude" && c.NativeGroupMode() == "" && agent.HasClaudeModelSettings() {
+		fields = append(fields, "use_model_settings")
+	}
 	values := make(map[string]any)
-	for _, field := range fields {
+	for i := 0; i < len(fields); {
+		field := fields[i]
 		key := "agents." + name + "." + field
-		v, err := w.promptModelField(c, key)
+		var v any
+		var err error
+		if field == "use_model_settings" {
+			fmt.Fprintln(w.out, "检测到 ~/.claude/settings.json 中的模型认证。仅在允许受控会话使用该服务和账号时开启，凭据不会写入网关配置。")
+			v, err = w.promptSetting(c, key)
+		} else {
+			v, err = w.readModelField(c, key, hints, values[key])
+		}
+		if errors.Is(err, errWizardBack) && i > 0 {
+			i--
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		values[key] = v
+		i++
 	}
 	return values, nil
 }
 
 func (w *setupWizard) setupProfile(c *config.Config) error {
-	values, err := w.promptProfile(c, c.DefaultAgent)
+	values, err := w.readProfile(c, c.DefaultAgent, true)
 	if err != nil {
 		return err
 	}
@@ -204,13 +245,8 @@ func (w *setupWizard) setupProfile(c *config.Config) error {
 	case "claude":
 		c.Agents.Claude.Model = values["agents.claude.model"].(string)
 		c.Agents.Claude.Effort = values["agents.claude.effort"].(string)
-		if c.NativeGroupMode() == "" && agent.HasClaudeModelSettings() {
-			fmt.Fprintln(w.out, "检测到本机 Claude 模型认证。仅在允许受控会话使用该服务和账号时开启，凭据不会写入网关配置。")
-			value, err := w.promptSetting(c, "agents.claude.use_model_settings")
-			if err != nil {
-				return err
-			}
-			c.Agents.Claude.UseModelSettings = value.(bool)
+		if consent, ok := values["agents.claude.use_model_settings"].(bool); ok {
+			c.Agents.Claude.UseModelSettings = consent
 		}
 	case "opencode":
 		c.Agents.OpenCode.Model = values["agents.opencode.model"].(string)

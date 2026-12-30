@@ -37,7 +37,7 @@ func TestDraftFreshOnlyAndFailClosed(t *testing.T) {
 	unsupported := &stubPersistentAdapter{}
 	eng.Register(unsupported)
 	run := func() (string, error) {
-		return eng.Draft(t.Context(), "claude", "summarize", "demo", []string{"PRIVATE"})
+		return eng.Draft(t.Context(), Selection{Agent: "claude"}, "summarize", "demo", []string{"PRIVATE"})
 	}
 	if _, err := run(); err == nil || unsupported.oneShotCalls != 0 {
 		t.Fatal("untrusted adapter received text")
@@ -74,7 +74,7 @@ func TestDraftFreshOnlyAndFailClosed(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := eng.Draft(ctx, "claude", "summary", "demo", nil); !errors.Is(err, context.Canceled) || len(a.seen) != n+1 {
+	if _, err := eng.Draft(ctx, Selection{Agent: "claude"}, "summary", "demo", nil); !errors.Is(err, context.Canceled) || len(a.seen) != n+1 {
 		t.Fatal("canceled draft reached adapter")
 	}
 }
@@ -186,15 +186,15 @@ func TestDraftCLIIsolation(t *testing.T) {
 	defer eng.Close()
 	for _, name := range []string{"codex", "claude", "opencode"} {
 		t.Run(name, func(t *testing.T) {
-			out, err := eng.Draft(t.Context(), name, "summarize", "sample-input", []string{"HTTP_PROXY"})
+			out, err := eng.Draft(t.Context(), Selection{Agent: name}, "summarize", "sample-input", []string{"HTTP_PROXY"})
 			if err != nil || out != "done" {
 				t.Fatalf("synthetic draft failed: %v", err)
 			}
-			if out, err := eng.Draft(t.Context(), name, "summarize", "sample-input invoke-tool", []string{"HTTP_PROXY"}); err == nil || out != "" {
+			if out, err := eng.Draft(t.Context(), Selection{Agent: name}, "summarize", "sample-input invoke-tool", []string{"HTTP_PROXY"}); err == nil || out != "" {
 				t.Error("accepted tool activity without a valid audit ID")
 			}
 			if name == "claude" {
-				if out, err := eng.Draft(t.Context(), name, "summarize", "sample-input orphan-result", []string{"HTTP_PROXY"}); err == nil || out != "" {
+				if out, err := eng.Draft(t.Context(), Selection{Agent: name}, "summarize", "sample-input orphan-result", []string{"HTTP_PROXY"}); err == nil || out != "" {
 					t.Error("accepted a tool result without its starting event")
 				}
 			}

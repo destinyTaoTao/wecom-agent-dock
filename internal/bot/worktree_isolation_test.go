@@ -270,17 +270,24 @@ func TestNativeCheckoutOnlyPlainLastSkipsSerialization(t *testing.T) {
 	for name, msg := range map[string]wecom.IncomingMessage{
 		"continue": {Text: "/continue"},
 		"resume":   {Text: "继续"},
-		"quote":    {Text: "/last", HasQuote: true, QuoteText: "quoted"},
-		"voice":    {Text: "/last", FromVoice: true},
-		"file":     {Text: "/last", Files: []wecom.MediaAttachment{{FileName: "test.txt"}}},
-		"image":    {Text: "/last", Images: []wecom.MediaAttachment{{FileName: "test.png"}}},
 		"fresh":    {Text: "新问题 /last"},
-		"argument": {Text: "/last please"},
 	} {
 		done := send(name, name, msg)
 		waitQueued(2)
 		b.sched.CancelUser("room", name)
 		expect(done, "取消")
+	}
+	// Invalid recovery requests must neither replay a cached response
+	// nor start or queue a new turn, even during exclusive checkout use.
+	for name, msg := range map[string]wecom.IncomingMessage{
+		"quote":    {Text: "/last", HasQuote: true, QuoteText: "quoted"},
+		"voice":    {Text: "/last", FromVoice: true},
+		"file":     {Text: "/last", Files: []wecom.MediaAttachment{{FileName: "test.txt"}}},
+		"image":    {Text: "/last", Images: []wecom.MediaAttachment{{FileName: "test.png"}}},
+		"argument": {Text: "/last please"},
+	} {
+		expect(send(name, name, msg), "文字")
+		waitQueued(1)
 	}
 	unblock()
 	expect(first, "saved-slow")

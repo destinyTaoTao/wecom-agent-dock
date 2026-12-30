@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -213,6 +214,113 @@ func credentialsPath(path, value string) string {
 	return file
 }
 
+// Only recreate named YAML files next to the config or under this instance's
+// secrets directory. A missing file must never turn into an arbitrary write.
+func credentialRepairDir(path, file, data string) (os.FileInfo, error) {
+	invalid := errors.New("请手工恢复凭据。仅可在配置同目录或 data_dir/secrets 下已有的本机普通目录中重建 YAML 文件。")
+	ext := strings.ToLower(filepath.Ext(file))
+	dir, err := filepath.Abs(filepath.Dir(file))
+	if err != nil || (ext != ".yaml" && ext != ".yml") || !filepath.IsLocal(filepath.Base(file)) || strings.HasPrefix(dir, `\\`) {
+		return nil, invalid
+	}
+	base, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return nil, invalid
+	}
+	if dir != base {
+		rel, err := filepath.Rel(filepath.Join(data, "secrets"), dir)
+		if err != nil || !filepath.IsLocal(rel) || !filepath.IsAbs(data) {
+			return nil, invalid
+		}
+		base = data
+	}
+	anchor, err := os.Lstat(base)
+	if err != nil || !anchor.IsDir() || anchor.Mode()&os.ModeSymlink != 0 {
+		return nil, invalid
+	}
+	var parent os.FileInfo
+	for check := dir; ; check = filepath.Dir(check) {
+		info, err := os.Lstat(check)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, invalid
+		}
+		if parent == nil {
+			parent = info
+		}
+		if os.SameFile(info, anchor) {
+			return parent, nil
+		}
+		if check == filepath.Dir(check) {
+			return nil, invalid
+		}
+	}
+}
+
+// Stage with private permissions before writing credentials. Link publishes
+// the complete file without overwriting a file created during confirmation.
+func repairCredential(path, file string, before, data []byte, parent os.FileInfo) error {
+	dir, err := os.OpenRoot(filepath.Dir(file))
+	if err != nil {
+		return errEditChanged
+	}
+	defer dir.Close()
+	if info, err := dir.Stat("."); err != nil || !os.SameFile(parent, info) {
+		return errEditChanged
+	}
+	name := filepath.Base(file)
+	guard, err := dir.OpenFile(name+".edit-lock", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return errEditChanged
+	}
+	defer dir.Remove(name + ".edit-lock")
+	defer guard.Close()
+	stage := ".dock-repair-" + rand.Text()
+	if dir.Mkdir(stage, 0700) != nil {
+		return errEditSave
+	}
+	defer dir.Remove(stage)
+	if restrictSetupDir(filepath.Join(dir.Name(), stage)) != nil {
+		return errEditSave
+	}
+	tmp := filepath.Join(stage, "credentials.yaml")
+	out, err := dir.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return errEditSave
+	}
+	defer dir.Remove(tmp)
+	_, writeErr := out.Write(data)
+	if errors.Join(writeErr, out.Sync(), out.Close()) != nil {
+		return errEditSave
+	}
+	created, err := dir.Lstat(tmp)
+	if err != nil || !created.Mode().IsRegular() {
+		return errEditSave
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
+		return errEditChanged
+	}
+	if err := dir.Link(tmp, name); err != nil {
+		return errors.New("未能独占创建凭据文件。请核对原路径是否已恢复，以及文件系统是否支持硬链接。")
+	}
+	loaded, loadErr := config.Load(path)
+	raw, readErr := os.ReadFile(path)
+	info, err := os.Lstat(file)
+	if err != nil || !os.SameFile(info, created) || info.Size() != int64(len(data)) {
+		return errEditChanged
+	}
+	current, err := dir.ReadFile(name)
+	if err != nil || !bytes.Equal(current, data) {
+		return errEditChanged
+	}
+	if loadErr == nil && readErr == nil && bytes.Equal(raw, before) && loaded.ValidateForRun() == nil && groupDefaultsValid(loaded) {
+		return nil
+	}
+	if dir.Remove(name) != nil {
+		return errors.New("重建后的校验失败，文件可能已被修改，请手工核对独立凭据。")
+	}
+	return errors.New("重建后的配置未通过校验，已撤销本次创建。请核对 Bot ID 是否重复及其他配置。")
+}
+
 func (w *setupWizard) rotateBotCredentials(path string, before []byte, cfg *config.Config, index int) error {
 	if strings.Contains(cfg.Bots[index].CredentialsFile, "${") || cfg.Bots[index].CredentialsFile == "" {
 		return errors.New("请先核对 credentials_file 对应的路径变量。")
@@ -220,7 +328,13 @@ func (w *setupWizard) rotateBotCredentials(path string, before []byte, cfg *conf
 	file := credentialsPath(path, cfg.Bots[index].CredentialsFile)
 	invalid := errors.New("请核对该机器人的独立凭据文件和其他配置。未修改原文件。")
 	info, err := os.Lstat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
+	var repairDir os.FileInfo
+	if errors.Is(err, os.ErrNotExist) {
+		repairDir, err = credentialRepairDir(path, file, cfg.DataDir)
+		if err != nil {
+			return err
+		}
+	} else if err != nil || !info.Mode().IsRegular() || info.Size() > 65536 {
 		return invalid
 	}
 	for i, bot := range cfg.Bots {
@@ -228,13 +342,18 @@ func (w *setupWizard) rotateBotCredentials(path string, before []byte, cfg *conf
 			continue
 		}
 		other, err := os.Stat(credentialsPath(path, bot.CredentialsFile))
-		if err != nil || os.SameFile(info, other) {
+		if err != nil || info != nil && os.SameFile(info, other) {
 			return errors.New("请核对各机器人是否使用独立且可读的凭据文件。")
 		}
 	}
-	old, err := os.ReadFile(file)
-	if err != nil {
-		return invalid
+	var old []byte
+	if repairDir == nil {
+		old, err = os.ReadFile(file)
+		if err != nil {
+			return invalid
+		}
+	} else {
+		old = []byte("bot_id: ''\nbot_secret: ''\n")
 	}
 	var doc yaml.Node
 	if yaml.Unmarshal(old, &doc) != nil || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode || !plainBotYAML(&doc) {
@@ -247,7 +366,11 @@ func (w *setupWizard) rotateBotCredentials(path string, before []byte, cfg *conf
 	if cfg.Bots[index].WSURL != config.DefaultWSURL {
 		fmt.Fprintln(w.out, "注意，该机器人使用自定义 ws_url。请先核对连接目标，重启时凭据会发往该地址。")
 	}
-	fmt.Fprintf(w.out, "将原地替换 #%d 的独立凭据，其他引用同一文件的实例也会受影响。请重新输入两项，保存前可取消。\n", index+1)
+	if repairDir != nil {
+		fmt.Fprintf(w.out, "#%d 的独立凭据文件缺失。将按原 credentials_file 路径重建，不覆盖已有文件。请核对身份并重新填写两项。\n", index+1)
+	} else {
+		fmt.Fprintf(w.out, "将原地替换 #%d 的独立凭据，其他引用同一文件的实例也会受影响。请重新输入两项，保存前可取消。\n", index+1)
+	}
 	oldID := id.Value
 	id.Value, err = w.readCredential("Bot ID")
 	if err != nil {
@@ -267,7 +390,7 @@ func (w *setupWizard) rotateBotCredentials(path string, before []byte, cfg *conf
 	fmt.Fprintln(w.out, "只更新本机凭据，不修改企微后台，需重启生效。")
 	prior := cfg
 	if oldID != id.Value {
-		fmt.Fprintf(w.out, "Bot ID 已变化。新身份将沿用本实例的群数据、全局管理员、原 allow_from 准入设置、%s 群模式和 %s 私聊策略。跨组织请取消，改用独立实例和数据目录。\n", cfg.GroupMode, cfg.DMPolicy)
+		fmt.Fprintf(w.out, "Bot ID 已变化或无法核对。新身份将沿用本实例的群数据、全局管理员、原 allow_from 准入设置、%s 群模式和 %s 私聊策略。跨组织请取消，改用独立实例和数据目录。\n", cfg.GroupMode, cfg.DMPolicy)
 		prior = nil // Require the same explicit consent as adding a bot.
 	}
 	if err := w.confirm(cfg, prior); err != nil {
@@ -285,6 +408,9 @@ func (w *setupWizard) rotateBotCredentials(path string, before []byte, cfg *conf
 		return errEditChanged
 	}
 	defer current.Close()
+	if repairDir != nil {
+		return repairCredential(path, file, before, data, repairDir)
+	}
 	return replaceCheckedFile(file, old, data, func(string) error {
 		raw, err := os.ReadFile(path)
 		if err != nil || !bytes.Equal(before, raw) {

@@ -285,13 +285,9 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if msg.ChatType != "group" {
 		mode = ""
 	}
-	if mode != "" && spec.agentRaw != "" {
-		name := selection.Agent
-		if name == "" {
-			name = b.effectiveAgent(nil, msg.BotName)
-		}
-		if !b.engine.Capabilities(name).SupportsNativeGroup {
-			return "该引擎不支持原生群模式，请用 /agent 查看可用引擎。未修改群配置。"
+	if spec.agentRaw != "" {
+		if hint := b.checkGroupSelection(ctx, cfg, msg, selection); hint != "" {
+			return hint
 		}
 	}
 	resolvedProjects := make([]initProjectEntry, 0, len(spec.projects))
@@ -420,7 +416,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 			return err.Error()
 		}
 	}
-	if ctx.Err() != nil || cfg != b.config() || !b.IsAdmin(msg.UserID) {
+	if ctx.Err() != nil || cfg != b.config() || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
 		room.mu.Unlock()
 		return "初始化已取消或权限已变化，未修改群配置。"
 	}
@@ -539,7 +535,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if update != nil && !update.open {
 		return b.contextChangeReply(g, ctxMD, update)
 	}
-	summary.WriteString("✅ **本群初始化完成，已开启成员提问**\n")
+	summary.WriteString("✅ **本群初始化完成，已开启群问答**\n")
 	if mode != "" {
 		summary.WriteString("⚠️ " + mode.Notice() + "\n")
 	}
@@ -568,7 +564,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if wasEnabled || previousVersion != nil {
 		summary.WriteString(workspaceSwitchNotice(msg.ChatType) + "\n")
 	}
-	summary.WriteString("\n成员直接 @我 提问。管理员发 `/context` 查看背景，发 `/context 补充一条，重复提交只处理一次` 继续修改。")
+	summary.WriteString("\n" + b.groupAccessNotice(g, msg.BotName) + "管理员发 `/context` 查看背景，发 `/context 补充一条，重复提交只处理一次` 继续修改。")
 	return summary.String()
 }
 

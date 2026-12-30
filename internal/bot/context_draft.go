@@ -490,7 +490,7 @@ func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, 
 	if !d.open {
 		return b.contextChangeReply(g, text, d)
 	}
-	reply := "✅ 本群初始化完成，已开启成员提问。"
+	reply := "✅ 本群初始化完成，已开启群问答。"
 	if d.group != nil && d.prior.Env != g.DefaultEnv {
 		reply += workspaceSwitchNotice(msg.ChatType)
 	}
@@ -500,7 +500,7 @@ func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, 
 	if len(d.prior.Projects) == 0 {
 		reply += "\n未绑定项目，沿用当前模式的默认目录范围。"
 	}
-	return reply + "\n" + b.contextPreview(contextRevision(d.cfg, g, text), 200) + "\n成员直接 @我 提问。管理员发 `/context` 查看背景。"
+	return reply + "\n" + b.contextPreview(contextRevision(d.cfg, g, text), 200) + "\n" + b.groupAccessNotice(g, msg.BotName) + "管理员发 `/context` 查看背景。"
 }
 
 func (b *Bot) contextHistory(ctx context.Context, msg *wecom.IncomingMessage, action, arg string) string {

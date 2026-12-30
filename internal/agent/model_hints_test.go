@@ -23,21 +23,21 @@ func TestLocalModelHintsAreBoundedAndNeverLoadProviderFields(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cfg := config.DefaultConfig().Agents
+	cfg := config.DefaultConfig()
 	check := func(name string, want ...string) {
 		t.Helper()
-		if got, _ := LocalModelHints(cfg, name); !slices.Equal(got, want) {
+		if got := LocalModelHints(cfg, name).Models; !slices.Equal(got, want) {
 			t.Errorf("%s: %q, want %q", name, got, want)
 		}
 	}
 	write(filepath.Join(home, ".codex", "config.toml"), "model = \"vendor/alias\"\nmodel_reasoning_effort = \"high\"\n[profiles.other]\nmodel = \"irrelevant\"")
-	if _, effort := LocalModelHints(cfg, "codex"); effort != "high" {
+	if effort := LocalModelHints(cfg, "codex").Effort; effort != "high" {
 		t.Fatal("missing local effort hint")
 	}
 	t.Setenv("CODEX_HOME", filepath.Join(home, "alternate"))
 	write(filepath.Join(home, "alternate", "config.toml"), "model = \"alternate-alias\"")
 	check("codex", "vendor/alias", "alternate-alias")
-	cfg.Codex.CodexHome = filepath.Join(home, "alternate")
+	cfg.Agents.Codex.CodexHome = filepath.Join(home, "alternate")
 	check("codex", "alternate-alias")
 	claude := filepath.Join(home, ".claude", "settings.json")
 	write(claude, `{"model":"route","env":{"ANTHROPIC_MODEL":"route","ANTHROPIC_DEFAULT_SONNET_MODEL":"route/x[1m]","ANTHROPIC_DEFAULT_OPUS_MODEL":"sk-sample","ANTHROPIC_DEFAULT_HAIKU_MODEL":"https://invalid","ANTHROPIC_API_KEY":"private-placeholder"}}`)
@@ -46,7 +46,7 @@ func TestLocalModelHintsAreBoundedAndNeverLoadProviderFields(t *testing.T) {
 		t.Fatal("missing explicit opt-in prompt for an available Claude account")
 	}
 	write(claude, `{"model":"route","effortLevel":"max"}`)
-	if _, effort := LocalModelHints(cfg, "claude"); effort != "max" {
+	if effort := LocalModelHints(cfg, "claude").Effort; effort != "max" {
 		t.Fatal("missing local Claude effort hint")
 	}
 	if HasClaudeModelSettings() {

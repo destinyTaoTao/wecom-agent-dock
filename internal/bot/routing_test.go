@@ -395,10 +395,13 @@ func TestReloadBotAllowlistRenameDeleteAndUnknownConnection(t *testing.T) {
 			BotID:        "b1",
 			BotSecret:    "s1",
 			DefaultAgent: "claude",
-			AllowFrom:    []string{"member"},
+			AllowFrom:    []string{"admin1", "member"},
 		}}
 	})
 	sendMsg(b, tr, "g-bot", "group", "admin1", "rb-init", "/init", "")
+	if !strings.Contains(tr.latest(), "初始化完成") {
+		t.Fatal("allowed admin should be able to initialize the group")
+	}
 
 	if !b.allowBotUser("main", "member") || b.allowBotUser("main", "other") {
 		t.Fatal("initial allow_from check failed")
@@ -426,7 +429,7 @@ func TestReloadBotAllowlistRenameDeleteAndUnknownConnection(t *testing.T) {
 	if _, err := b.ReloadConfig(); err != nil {
 		t.Fatalf("allowlist update reload failed: %v", err)
 	}
-	if b.allowBotUser("main", "member") || !b.allowBotUser("main", "member2") {
+	if b.allowBotUser("main", "admin1") || b.allowBotUser("main", "member") || !b.allowBotUser("main", "member2") {
 		t.Fatal("updated allow_from did not apply to matching live connection")
 	}
 

@@ -1,11 +1,34 @@
 ﻿[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Stop', 'Autostart')]
+    [ValidateSet('Stop', 'Autostart', 'Inspect', 'Resume')]
     [string]$Action
 )
 
 $ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$config = Join-Path $root 'config.yaml'
+$task = 'WeComAgentDockAutoStart'
+if ($Action -eq 'Inspect' -or $Action -eq 'Resume') {
+    . (Join-Path $PSScriptRoot 'instance-lib.ps1')
+    $current = Get-ScheduledTask -TaskPath '\' -TaskName $task -ErrorAction SilentlyContinue
+    if (!$current -or !$current.Settings.Enabled) {
+        if ($Action -eq 'Resume') { throw '登录任务不存在或已禁用。' }
+        Write-Output 'off'
+        exit 0
+    }
+    $owner = Test-WeComAgentDockTaskOwnership -Task $current -RepoRoot $root -ConfigPath $config
+    if ($owner.Ownership -ne 'Owned' -or $current.Actions.WorkingDirectory -ne $root) {
+        if ($Action -eq 'Resume') { throw '登录任务归属不明，已取消启动。' }
+        Write-Output 'foreign'
+        exit 0
+    }
+    if ($Action -eq 'Inspect') { Write-Output 'owned'; exit 0 }
+    if ($current.State -ne 'Ready') { throw '登录任务已运行或尚未就绪。' }
+    Start-ScheduledTask -InputObject $current
+    Write-Host '已请求后台启动。请稍后在管理中心按回车核对在线状态。'
+    exit 0
+}
 $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and
     -not [Console]::IsOutputRedirected -and -not ([Environment]::GetCommandLineArgs() -match '^[-/]noni')
 if (-not $interactive) {
@@ -13,9 +36,6 @@ if (-not $interactive) {
     exit 1
 }
 
-$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$config = Join-Path $root 'config.yaml'
-$task = 'WeComAgentDockAutoStart'
 Write-Host "目标配置 $config"
 Write-Host "登录任务 $task"
 if ($Action -eq 'Stop') {

@@ -68,7 +68,7 @@ func (b *Bot) executeTurn(
 	// authenticated admin in a group with admin_group_takeover enabled and
 	// sent direct text (no voice/quote/media).
 	if adminElevated {
-		if !isAdmin || !b.IsAdmin(msg.UserID) || msg.ChatType != "group" || !cfg.AdminGroupTakeover || msg.FromVoice || msg.HasQuote || msg.HasMedia() {
+		if !isAdmin || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) || msg.ChatType != "group" || !cfg.AdminGroupTakeover || msg.FromVoice || msg.HasQuote || msg.HasMedia() {
 			audit.Status = "rejected"
 			audit.DurationMS = time.Since(startedAt).Milliseconds()
 			b.recordAudit(audit)
@@ -111,7 +111,7 @@ func (b *Bot) executeTurn(
 		if adminElevated && !current.AdminGroupTakeover {
 			return false
 		}
-		return isAdmin || (b.allowBotUser(msg.BotName, msg.UserID) && (msg.ChatType == "group" || b.allowDM(msg.UserID, false)))
+		return b.allowBotUser(msg.BotName, msg.UserID) && (msg.ChatType == "group" || b.allowDM(msg.UserID, isAdmin))
 	}
 	slotCtx, stopWatching := b.watchAccess(slotCtx, sameAccess)
 	defer stopWatching()
@@ -161,7 +161,7 @@ func (b *Bot) executeTurn(
 				}
 			}
 		}
-		if !curAdmin && !b.allowBotUser(msg.BotName, msg.UserID) {
+		if !b.allowBotUser(msg.BotName, msg.UserID) {
 			return nil, false
 		}
 		if msg.ChatType != "group" {
@@ -879,7 +879,7 @@ func (b *Bot) executeTurn(
 	notice := b.contactNotice(cfg)
 	if res != nil && res.Grant.Valid() && cfg.Access.WeComCLI != "" && sameAccess() && turnCtx.Err() == nil {
 		b.grants.remember(msg.BotName, res.GrantService, res.Grant)
-		notice = "\n\n企微 " + res.GrantService + " 权限不足，请管理员私聊机器人发送 /auth。"
+		notice = "\n\n企微 " + res.GrantService + " 权限不足，请管理员在 5 分钟内私聊当前机器人发送 /auth " + res.GrantService + "。"
 	}
 	if res != nil && res.ToolCalls > 0 {
 		log.Info("tool results", "agent", effAgent, "tools", audit.Details.Tools, "calls", res.ToolCalls, "returned", res.ToolReturns, "failed", res.ToolFailures, "unconfirmed", res.ToolCalls-res.ToolReturns-res.ToolFailures)
@@ -943,7 +943,9 @@ func (b *Bot) executeTurn(
 				audit.Status = "partial"
 			}
 			reply = "❌ 本次排查未完成，请先核实工具执行状态。"
-			if isAdmin && (msg.ChatType != "group" || adminElevated) {
+			if hint := agent.FailureHint(runErr); hint != "" {
+				reply += "\n" + hint
+			} else if isAdmin && (msg.ChatType != "group" || adminElevated) {
 				reply += " " + audit.ErrorMsg
 			}
 		}

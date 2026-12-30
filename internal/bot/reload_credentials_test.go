@@ -113,7 +113,7 @@ func TestRevokedAdministratorCannotUseStaleCommandAdmission(t *testing.T) {
 	if !admitted || b.IsAdmin(msg.UserID) {
 		t.Fatal("fixture must revoke the original administrator")
 	}
-	if _, err := b.reloadConfig(msg.UserID); err == nil {
+	if _, err := b.reloadConfig(msg.UserID, msg.BotName); err == nil {
 		t.Fatal("revoked administrator was allowed to reload after waiting")
 	}
 	if answer := b.handleCommand(t.Context(), msg, parsedCmd{name: "/off"}, admitted); !strings.Contains(answer, "权限") {

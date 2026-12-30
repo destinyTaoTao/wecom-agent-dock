@@ -171,6 +171,29 @@ func (b *Bot) allowGroupMember(g *store.Group, userID string) bool {
 	return true
 }
 
+// Opening a room never clears either the bot's admission policy or the
+// room's lists. Avoid suggesting that everyone in the room can now ask.
+func (b *Bot) groupAccessNotice(g *store.Group, botName string) string {
+	if !g.Enabled {
+		return "本群尚未开放普通成员提问。请核对名单后发送 `/on`。"
+	}
+	if g.Allowlist || len(g.AllowedUsers) > 0 {
+		if len(g.AllowedUsers) == 0 {
+			return "白名单为空，普通成员暂时无法提问。发 `/allow <userid>` 添加成员，或用 `/allow list` 核对。"
+		}
+		for _, id := range g.AllowedUsers {
+			if !b.IsAdmin(id) && b.allowBotUser(botName, id) && !slices.Contains(g.BlockedUsers, id) {
+				return "仅通过机器人准入且在白名单内的普通成员可 @我 提问。"
+			}
+		}
+		return "当前白名单中没有通过机器人准入的普通成员。请核对 `/allow list` 与 `allow_from`。"
+	}
+	if len(g.BlockedUsers) != 0 {
+		return "除黑名单外，通过机器人准入的成员可 @我 提问。"
+	}
+	return "通过机器人准入的成员可 @我 提问。"
+}
+
 var (
 	reBusinessRef      = regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9._-]{2,40}\^\d{9,16}\^\d{1,20}|[a-f0-9]{32}|[A-Z]{2,10}[-_]?\d{3,24})\b`)
 	reLeadingAngleMent = regexp.MustCompile(`^(?:<@[^>\r\n]{1,64}>[ \t\n]*)+`)
