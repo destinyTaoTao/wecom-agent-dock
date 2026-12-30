@@ -72,7 +72,7 @@ func (b *Bot) removeProject(ctx context.Context, msg *wecom.IncomingMessage, tar
 		return "尚未绑定项目。用 /project scan 发现本机仓库。"
 	}
 	if clear {
-		if target != "confirm" {
+		if !strings.EqualFold(strings.TrimSpace(target), "confirm") {
 			return fmt.Sprintf("将移除当前会话全部 %d 个项目绑定，恢复默认项目发现范围，保留业务背景和环境。确认请发 /project clear confirm。", len(bound))
 		}
 		bound = nil

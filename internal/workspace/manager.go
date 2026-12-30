@@ -617,7 +617,7 @@ func (m *Manager) ReadFAQ(chatID string) string {
 }
 
 type FAQEntry struct {
-	Question, Conclusion, PinnedBy, ReviewCode string
+	Question, Conclusion, PinnedBy, ReviewCode, Snapshot, Env string
 }
 
 var ErrAlreadyPinned = errors.New("此结论已在本群 FAQ 中")
@@ -644,6 +644,15 @@ func (m *Manager) CommitFAQ(chatID string, entry *FAQEntry, commit func(string) 
 				return "", ErrAlreadyPinned
 			}
 			note.WriteString(marker)
+		}
+		snap, env := singleLine(entry.Snapshot), singleLine(entry.Env)
+		switch {
+		case snap != "" && env != "":
+			note.WriteString("- 快照：" + truncateRunes(snap, 160) + " · 环境：" + truncateRunes(env, 40) + "\n")
+		case snap != "":
+			note.WriteString("- 快照：" + truncateRunes(snap, 160) + "\n")
+		case env != "":
+			note.WriteString("- 环境：" + truncateRunes(env, 40) + "\n")
 		}
 		if q := strings.TrimSpace(entry.Question); q != "" {
 			note.WriteString("- 问题：" + truncateRunes(singleLine(q), 200) + "\n")

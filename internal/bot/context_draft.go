@@ -62,13 +62,21 @@ func contextRevision(cfg *config.Config, g *store.Group, text string) store.Cont
 	return r
 }
 
+func normalizedProjectAlias(alias, repo string) string {
+	name := strings.TrimSpace(alias)
+	if strings.ContainsAny(name, `/\`) {
+		name = projectAlias(strings.ReplaceAll(name, `\`, "/"))
+	}
+	if name == "" && strings.TrimSpace(repo) != "" {
+		name = projectAlias(strings.ReplaceAll(strings.TrimSpace(repo), `\`, "/"))
+	}
+	return name
+}
+
 func bindingNames(items []store.Project) []string {
 	var names []string
 	for _, p := range items {
-		name := p.Alias
-		if name == "" {
-			name = filepath.Base(p.Repo)
-		}
+		name := normalizedProjectAlias(p.Alias, p.Repo)
 		if p.Branch != "" {
 			name += "@" + p.Branch
 		}
@@ -80,10 +88,7 @@ func bindingNames(items []store.Project) []string {
 func contextProjects(v store.ContextRevision) []workspace.ProjectSummary {
 	var bound []workspace.ProjectSummary
 	for _, p := range v.Projects {
-		alias := p.Alias
-		if alias == "" {
-			alias = filepath.Base(p.Repo)
-		}
+		alias := normalizedProjectAlias(p.Alias, p.Repo)
 		bound = append(bound, workspace.ProjectSummary{Alias: alias, Branch: p.Branch})
 	}
 	return bound
@@ -500,7 +505,7 @@ func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, 
 	if len(d.prior.Projects) == 0 {
 		reply += "\n未绑定项目，沿用当前模式的默认目录范围。"
 	}
-	return reply + "\n" + b.contextPreview(contextRevision(d.cfg, g, text), 200) + "\n" + b.groupAccessNotice(g, msg.BotName) + "管理员发 `/context` 查看背景。"
+	return reply + "\n" + b.contextPreview(contextRevision(d.cfg, g, text), 200) + "\n" + b.groupAccessNotice(g, msg.BotName) + "管理员发 `/context` 查看背景。\n💡 提问示例：@我 " + roleQuestionExample(g.Role, g.DefaultEnv) + "（另起话题写“换话题：你的问题”）"
 }
 
 func (b *Bot) contextHistory(ctx context.Context, msg *wecom.IncomingMessage, action, arg string) string {

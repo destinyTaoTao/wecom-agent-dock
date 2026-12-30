@@ -47,10 +47,13 @@ type Bot struct {
 	engine             *agent.Engine
 	sched              *scheduler.Scheduler
 
-	liveBots         map[string]botRuntimeConfig // running connection name -> active policy
-	clients          []*wecom.Client
-	statusMu         sync.Mutex
-	connectionStatus map[string]string // last safe diagnostic per running bot
+	liveBots          map[string]botRuntimeConfig // running connection name -> active policy
+	clients           []*wecom.Client
+	statusMu          sync.Mutex
+	connectionStatus  map[string]string // last safe diagnostic per running bot
+	statsCacheMu      sync.Mutex
+	cachedStats7d     *store.StatsSummary
+	cachedStatsExpiry time.Time
 
 	adminMu       sync.RWMutex
 	configAdmins  map[string]bool
@@ -492,6 +495,9 @@ func (b *Bot) Start(parent context.Context) error {
 			OnFeedback: func(_ *wecom.Client, ev *wecom.FeedbackEvent) {
 				b.HandleFeedback(ev)
 			},
+			OnEnterChat: func(c *wecom.Client, ev *wecom.EnterChatEvent) {
+				b.HandleEnterChat(ctx, c, ev)
+			},
 			OnStatus: b.onConnectionStatus,
 		})
 		if err := client.Start(ctx); err != nil {
@@ -544,12 +550,26 @@ func (b *Bot) StatusSnapshot() map[string]any {
 	cfg, restart := b.cfg, b.restartRequired
 	b.cfgMu.RUnlock()
 	bots := make(map[string]bool, len(b.clients))
+	online := 0
 	for _, c := range b.clients {
-		bots[c.Name()] = c.Connected()
+		on := c.Connected()
+		bots[c.Name()] = on
+		if on {
+			online++
+		}
 	}
+	degraded := len(b.clients) > 0 && online < len(b.clients)
+	b.statusMu.Lock()
+	diags := make(map[string]string, len(b.connectionStatus))
+	for name, line := range b.connectionStatus {
+		diags[name] = wecom.RedactSecrets(line)
+	}
+	b.statusMu.Unlock()
 	snap := b.sched.Stats("")
 	out := map[string]any{
 		"bots":             bots,
+		"degraded":         degraded,
+		"bot_diagnostics":  diags,
 		"loaded_files":     cfg.LoadedFiles,
 		"restart_required": restart,
 		"default_agent":    cfg.DefaultAgent,
@@ -562,10 +582,30 @@ func (b *Bot) StatusSnapshot() map[string]any {
 		"warm_pool":            b.engine.PoolStats(),
 		"audit_write_failures": b.auditFailures.Load(),
 	}
-	if sum, err := b.store.QueryStats(time.Now().AddDate(0, 0, -7)); err == nil {
+	if sum, err := b.queryStats7dCached(); err == nil {
 		out["stats_7d"] = sum
 	}
 	return out
+}
+
+func (b *Bot) queryStats7dCached() (*store.StatsSummary, error) {
+	b.statsCacheMu.Lock()
+	defer b.statsCacheMu.Unlock()
+	now := b.now()
+	if b.cachedStats7d != nil && now.Before(b.cachedStatsExpiry) {
+		cloned := *b.cachedStats7d
+		cloned.ByAgent = slices.Clone(b.cachedStats7d.ByAgent)
+		return &cloned, nil
+	}
+	sum, err := b.store.QueryStats(now.AddDate(0, 0, -7))
+	if err != nil {
+		return nil, err
+	}
+	b.cachedStats7d = sum
+	b.cachedStatsExpiry = now.Add(5 * time.Second)
+	cloned := *sum
+	cloned.ByAgent = slices.Clone(sum.ByAgent)
+	return &cloned, nil
 }
 
 func (b *Bot) onConnectionStatus(name, status string, err error) {
@@ -639,6 +679,47 @@ func (b *Bot) runCleanupOnce() {
 	_, _ = b.store.PruneDedup(time.Now().Add(-7 * 24 * time.Hour))
 	_, _ = b.store.PruneOldReplies(time.Now().Add(-30 * 24 * time.Hour))
 	_, _ = b.store.PruneOldAudits(time.Now().AddDate(0, 0, -90))
+}
+
+func (b *Bot) inPairingWindow() bool {
+	b.adminMu.RLock()
+	defer b.adminMu.RUnlock()
+	return len(b.configAdmins)+len(b.pairedAdmins) == 0 &&
+		b.pairCode != "" && !b.pairExpiresAt.IsZero() && b.now().Before(b.pairExpiresAt)
+}
+
+// HandleEnterChat sends a zero-token private welcome card via WeCom's native
+// enter_chat event without invoking any model or revealing the pairing secret.
+func (b *Bot) HandleEnterChat(ctx context.Context, tr wecom.WelcomeTransport, ev *wecom.EnterChatEvent) {
+	if ev == nil || tr == nil || ev.ChatType != "single" {
+		return
+	}
+	userID := strings.TrimSpace(ev.UserID)
+	if userID == "" || !b.allowBotUser(ev.BotName, userID) {
+		return
+	}
+	var text string
+	switch {
+	case b.inPairingWindow():
+		text = "👋 欢迎使用！当前处于首次管理员配对窗口，请查看本机前台窗口显示的 6 位配对码，在此私聊直接发送 /pair <6位码> 完成管理员绑定（请勿发到群里）。"
+	case b.IsAdmin(userID):
+		text = "👋 你好，管理员！可直接在此提问，或发送 /groups 查看全部项目群概览、/status 查看运行状态、/help 查看管理指引。"
+	case !b.allowDM(userID, false):
+		text = fmt.Sprintf("👋 你好！你的企微 UserID 是：%s\n当前私聊未开放直接提问。可复制上方 UserID 发给群管理员开通权限，随后在已开启的项目群中 @我 提问。", userID)
+	default:
+		text = fmt.Sprintf("👋 你好！你的企微 UserID 是：%s\n你可直接在此私聊向我提问，或去已开启的项目群 @我 协同排查（发“帮助”查看常用口令）。", userID)
+	}
+	// Redact credentials without masking the user's own UserID, matching /whoami.
+	snap := b.credentialFilter.snapshot()
+	if snap.credentials != nil {
+		text = snap.credentials.Replace(text)
+	}
+	text = wecom.RedactSecrets(text)
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := tr.ReplyWelcomeText(wctx, ev.ReplyCtx, text); err != nil {
+		slog.Debug("enter_chat welcome skipped or failed", "bot", ev.BotName, "err", err)
+	}
 }
 
 func (b *Bot) HandleFeedback(ev *wecom.FeedbackEvent) {
@@ -747,7 +828,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	elevatedMode := ""
 	longTurn := false
 	forceFresh := false
-	cmd, ok := parseCommand(msg.Text)
+	cmd, ok := b.parseCommand(msg.Text)
 	if msg.MentionOnly && isGroup {
 		cmd, ok = parsedCmd{name: "/mention"}, true
 	}
@@ -769,7 +850,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		msg.Text = cmd.name
 	} else if ok && cmd.name == "/long" {
 		// A single ordinary question, never a second command dispatch.
-		_, shortcut := parseCommand(cmd.arg)
+		_, shortcut := b.parseCommand(cmd.arg)
 		_, reset := extractInlineReset(cmd.arg)
 		if cmd.arg == "" || shortcut || reset || cmd.arg == "继续" || strings.HasPrefix(cmd.arg, "/") || strings.HasPrefix(cmd.arg, "／") {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "用法：/long <question>，请直接输入问题，不能嵌套命令。")
@@ -800,7 +881,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		msg.Text = instr
 	} else if ok && (!msg.HasMedia() || isStateChangingCommand(cmd) || cmd.name == "/doc" || cmd.name == "/takeover") {
 		if !isGroup && !b.allowDM(msg.UserID, isAdmin) && cmd.name != "/pair" && cmd.name != "/whoami" && cmd.name != "/help" {
-			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。")
+			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。可在此发送 `/whoami` 查看并复制你的 UserID，提问请去已开启的项目群 `@我`。")
 			return
 		}
 		commandCtx := ctx
@@ -813,6 +894,15 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			})
 			defer stopWatching()
 		}
+		cmdAudit := &store.AuditLog{
+			BotName: msg.BotName,
+			ChatID:  msg.ChatID,
+			UserID:  msg.UserID,
+			MsgID:   msg.MsgID,
+			Prompt:  cmd.name,
+			Status:  "command",
+		}
+		commandCtx = withCommandAudit(commandCtx, cmdAudit)
 		progress := beginCommandProgress(commandCtx, tr, msg, cmd, isAdmin)
 		defer progress.close()
 		reply := b.handleCommand(commandCtx, msg, cmd, isAdmin)
@@ -839,15 +929,8 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		if cmd.name != "/member" && cmd.name != "/groups" && cmd.name != "/allow" && cmd.name != "/deny" && cmd.name != "/unblock" {
 			preview = truncateForLog(b.replyText(reply, false), 300)
 		}
-		b.recordAudit(&store.AuditLog{
-			BotName:      msg.BotName,
-			ChatID:       msg.ChatID,
-			UserID:       msg.UserID,
-			MsgID:        msg.MsgID,
-			Prompt:       cmd.name,
-			ReplyPreview: preview,
-			Status:       "command",
-		})
+		cmdAudit.ReplyPreview = preview
+		b.recordAudit(cmdAudit)
 		log.Info("handled command", "cmd", cmd.name)
 		return
 	}
@@ -885,7 +968,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}
 
 	if !isGroup && !b.allowDM(msg.UserID, isAdmin) {
-		b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 私聊仅对授权成员开放，请在已开启的项目群中 `@我` 提问。")
+		b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 私聊仅对授权成员开放，请在已开启的项目群中 `@我` 提问。如需开通权限，可在此发送 `/whoami` 复制你的 UserID 发给管理员。")
 		return
 	}
 
@@ -904,15 +987,15 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 
 	if isGroup && !isAdmin {
 		if g == nil {
-			b.quickReply(ctx, tr, msg.ReplyCtx, "本群尚未初始化，请联系管理员执行 `/init`。")
+			b.quickReply(ctx, tr, msg.ReplyCtx, "本群尚未初始化，请联系管理员执行 `/init`（如需白名单授权，可先私聊我发 `/whoami` 复制 UserID 给管理员）。")
 			return
 		}
 		if !g.Enabled {
-			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群机器人已关闭，仅管理员可用。")
+			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群机器人已关闭（或尚未开启），请联系管理员发送 `/on` 或 `/init` 开启。")
 			return
 		}
 		if releaseMember == nil {
-			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群未向你开放提问权限，请联系管理员。")
+			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群未向你开放提问权限。请打开与我的私聊（或私聊发 `/whoami`）复制 UserID 发给群管理员开通。")
 			return
 		}
 		defer releaseMember()
@@ -1012,7 +1095,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			}
 			recorded = b.recordAudit(audit)
 			if pos > 0 {
-				stream.Start("已排队，轮到你时会自动处理。发 `/stop` 可取消。")
+				stream.Start(fmt.Sprintf("⏳ 已排队（当前第 %d 位），轮到你时会自动处理。发 `/stop` 可取消。", pos))
 			} else {
 				stream.Start(startStage)
 			}

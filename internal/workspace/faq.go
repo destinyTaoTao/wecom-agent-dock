@@ -29,7 +29,7 @@ func FAQSummaries(text string) []string {
 		summaries[i] = "（无摘要）"
 		for line := range strings.SplitSeq(text[h[1]:end], "\n") {
 			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "- 复盘编号：") {
+			if line == "" || strings.HasPrefix(line, "- 复盘编号：") || strings.HasPrefix(line, "- 快照：") || strings.HasPrefix(line, "- 环境：") {
 				continue
 			}
 			summaries[i] = truncateRunes(strings.TrimPrefix(line, "- 问题："), 80)
@@ -40,6 +40,19 @@ func FAQSummaries(text string) []string {
 }
 
 var ErrFAQNumber = errors.New("FAQ 编号不存在，请先发 /faq list 核对最新编号")
+
+// FAQEntryAt returns the exact 1-based FAQ entry matching FAQSummaries and DeleteFAQ.
+func FAQEntryAt(text string, number int) (string, error) {
+	headings := faqHeading.FindAllStringIndex(text, -1)
+	if number < 1 || number > len(headings) {
+		return "", ErrFAQNumber
+	}
+	end := len(text)
+	if number < len(headings) {
+		end = headings[number][0]
+	}
+	return strings.TrimSpace(text[headings[number-1][0]:end]), nil
+}
 
 // DeleteFAQ removes one numbered entry while holding the same room lock and
 // using the same compensation path as adding an entry.

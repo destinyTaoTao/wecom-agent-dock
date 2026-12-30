@@ -4,12 +4,60 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
+
+type commandAuditKey struct{}
+
+type commandAuditSink struct {
+	mu  sync.Mutex
+	log *store.AuditLog
+}
+
+func withCommandAudit(ctx context.Context, a *store.AuditLog) context.Context {
+	if a == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, commandAuditKey{}, &commandAuditSink{log: a})
+}
+
+func (b *Bot) recordCommandDraftAudit(ctx context.Context, agentName, fallbackModel, effort string, dur time.Duration, res *agent.TurnResult) {
+	sink, _ := ctx.Value(commandAuditKey{}).(*commandAuditSink)
+	if sink == nil || sink.log == nil {
+		return
+	}
+	model := fallbackModel
+	if res != nil && strings.TrimSpace(res.Model) != "" {
+		model = res.Model
+	}
+	model = b.replyText(strings.TrimSpace(model), false)
+	var ms int64
+	if dur > 0 {
+		ms = max(1, dur.Milliseconds())
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	sink.log.Agent = agentName
+	if model != "" {
+		sink.log.Model = model
+	}
+	if effort != "" {
+		sink.log.Details.Effort = effort
+	}
+	sink.log.DurationMS += ms
+	sink.log.Details.EngineMS += ms
+	if res != nil {
+		sink.log.InputTokens += max(0, res.Usage.InputTokens)
+		sink.log.OutputTokens += max(0, res.Usage.OutputTokens)
+		sink.log.Details.CachedTokens += max(0, res.Usage.CachedTokens)
+	}
+}
 
 // All maintenance prompts have their own one-shot adapter call. They share
 // scheduling, /stop and credential filtering with the rest of the gateway.
@@ -27,7 +75,9 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 	s := groupSelection(g)
 	p := agent.ResolveProfile(cfg.Agents, name, s.Model, s.Effort)
 	selection := agent.Selection{Agent: name, Model: p.Model, Effort: p.Effort}
-	var answer string
+	var draftRes *agent.TurnResult
+	var draftDur time.Duration
+	var draftRan bool
 	var failure error
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -35,11 +85,21 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 		if !current() || slot.Err() != nil {
 			return
 		}
-		answer, failure = b.engine.Draft(slot, selection, instructions, b.replyText(input, true), mergeDropEnvVars(drop, cfg.TrustedDropEnvVars))
+		start := time.Now()
+		draftRan = true
+		draftRes, failure = b.engine.DraftTurn(slot, selection, instructions, b.replyText(input, true), mergeDropEnvVars(drop, cfg.TrustedDropEnvVars))
+		draftDur = time.Since(start)
 		if slot.Err() != nil {
 			failure = slot.Err()
 		}
 	})
+	if draftRan {
+		b.recordCommandDraftAudit(ctx, name, p.Model, p.Effort, draftDur, draftRes)
+	}
+	var answer string
+	if draftRes != nil {
+		answer = draftRes.Answer
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(failure, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return "", errors.New("整理已停止")
 	}

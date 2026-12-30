@@ -60,6 +60,7 @@ func (f *fakeAdapter) DisplayName() string { return f.display }
 func (f *fakeAdapter) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
 		NativeSystemPrompt:   f.nativeSys,
+		SupportsWorkspaceMCP: true,
 		SupportsScopedMCP:    f.name != "opencode",
 		SupportsTrustedGroup: f.name != "opencode",
 	}

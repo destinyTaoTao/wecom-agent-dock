@@ -71,3 +71,56 @@ func TestDeleteFAQCompensatesAndPreservesOtherMarkdown(t *testing.T) {
 		t.Fatal(after)
 	}
 }
+
+func TestFAQEntryAtAndMetadataTagsCompatibility(t *testing.T) {
+	m := NewManager(t.TempDir(), "owner")
+	entries := []*FAQEntry{
+		{
+			Question:   "领券接口为什么返回 4009",
+			Conclusion: "库存预占校验未通过，详见 CouponService.java:88\n## 补充说明\n支持幂等重试",
+			PinnedBy:   "管理员",
+			ReviewCode: "abc1234567",
+			Snapshot:   "orders@release/1.0(a1b2c3d)",
+			Env:        "SIT3",
+		},
+		{
+			Conclusion: "手动置顶无问题标题结论\n## [2026-01-01 00:00] (pinned by 别人)\n内嵌伪标题正文",
+			PinnedBy:   "管理员",
+			Env:        "SIT6",
+		},
+	}
+	for _, e := range entries {
+		if err := m.CommitFAQ("g", e, func(string) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	faq := m.ReadFAQ("g")
+	if CountFAQ(faq) != 2 {
+		t.Fatalf("expected 2 entries, got %d:\n%s", CountFAQ(faq), faq)
+	}
+	sums := FAQSummaries(faq)
+	if len(sums) != 2 || sums[0] != "领券接口为什么返回 4009" || sums[1] != "手动置顶无问题标题结论" {
+		t.Fatalf("unexpected summaries with metadata tags: %#v\n%s", sums, faq)
+	}
+	first, err := FAQEntryAt(faq, 1)
+	if err != nil || !strings.Contains(first, "- 快照：orders@release/1.0(a1b2c3d) · 环境：SIT3") || !strings.Contains(first, "## 补充说明") {
+		t.Fatalf("entry #1 mismatch: err=%v\n%s", err, first)
+	}
+	second, err := FAQEntryAt(faq, 2)
+	if err != nil || !strings.Contains(second, "- 环境：SIT6") || !strings.Contains(second, "内嵌伪标题正文") {
+		t.Fatalf("entry #2 mismatch: err=%v\n%s", err, second)
+	}
+	for _, invalid := range []int{-1, 0, 3} {
+		if _, err := FAQEntryAt(faq, invalid); !errors.Is(err, ErrFAQNumber) {
+			t.Fatalf("expected ErrFAQNumber for %d, got %v", invalid, err)
+		}
+	}
+	if err := m.DeleteFAQ("g", 1, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	after := m.ReadFAQ("g")
+	only, err := FAQEntryAt(after, 1)
+	if err != nil || !strings.Contains(only, "手动置顶无问题标题结论") || strings.Contains(only, "4009") {
+		t.Fatalf("entry numbering after delete mismatch: err=%v\n%s", err, only)
+	}
+}

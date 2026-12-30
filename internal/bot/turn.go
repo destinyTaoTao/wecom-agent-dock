@@ -260,7 +260,7 @@ func (b *Bot) executeTurn(
 	// Use the same validated project set for answer recovery, thread reuse
 	// and this turn's tools. A cached name is not a filesystem permission.
 	unbound := g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == ""
-	scopedDiscovery := unbound && scopedTurn && msg.ChatType == "group" && caps.SupportsScopedMCP
+	scopedDiscovery := unbound && scopedTurn && msg.ChatType == "group" && caps.SupportsWorkspaceMCP
 	var discovered []string
 	if scopedDiscovery {
 		snapshot, _ := b.catalog(cfg, false)
@@ -375,7 +375,7 @@ func (b *Bot) executeTurn(
 	if !adminElevated && len(projects(g)) > 0 {
 		if exclusive {
 			if err := room.waitForCheckout(turnCtx, true); err != nil {
-				finish("cancelled", "等待本群工作树时已停止或超时。")
+				finish("cancelled", "等待本群代码分支快照（工作树）准备就绪时已停止或超时，请稍后重试。")
 				return
 			}
 			locked = true
@@ -439,7 +439,7 @@ func (b *Bot) executeTurn(
 		}
 		if !exclusive {
 			if err := room.waitForCheckout(turnCtx, false); err != nil {
-				finish("cancelled", "等待本群工作树时已停止或超时。")
+				finish("cancelled", "等待本群代码分支快照（工作树）准备就绪时已停止或超时，请稍后重试。")
 				return
 			}
 			locked = true
@@ -451,7 +451,11 @@ func (b *Bot) executeTurn(
 				finish("cancelled", "⏹️ 本次排查已停止。")
 				return
 			}
-			finish("error", "无法核对工作树，请重新同步。")
+			if isAdmin {
+				finish("error", "无法核对本群代码分支快照（工作树），请发送 `/sync` 重新同步。")
+			} else {
+				finish("error", "无法核对本群代码分支快照（工作树），请联系群管理员发送 `/sync` 重新同步。")
+			}
 			return
 		}
 		// Directory names are opaque. Give the model an explicit mapping
@@ -684,7 +688,7 @@ func (b *Bot) executeTurn(
 	}
 
 	if resumeOnly && (threadID == "" || time.Since(time.Unix(sess.LastActiveAt, 0)) > 30*time.Minute) {
-		finish("command", "近 30 分钟没有可安全续接的线程，未重新执行原任务。")
+		finish("command", "近 30 分钟内没有可续接的未完成对话，未重新执行原任务。请直接发送你的问题。")
 		return
 	}
 	relatedGroupQA := ""
@@ -920,19 +924,22 @@ func (b *Bot) executeTurn(
 		case errors.Is(runErr, agent.ErrStaleSession) && nativeMode != "":
 			audit.Status = "error"
 			audit.ErrorMsg = "native session expired"
-			reply = "原生会话已失效，本轮没有自动重试。请先核实上次执行结果，再重新提问。"
+			reply = "上次对话上下文已过期（原生会话已失效），本轮没有自动重试。请先核对上一轮结果，再直接重新提问。"
 			room.mu.Lock()
 			if _, ok := valid(); ok {
 				if err := b.store.ForgetThread(msg.ChatID, msg.UserID, sessionAgent, threadID); err != nil {
 					audit.ErrorMsg = "failed to clear expired native session"
-					reply = "原生会话已失效，清理失败，本轮没有自动重试。请先核实上次执行结果，再发 `/new <question>`。"
+					reply = "上次对话上下文已过期（原生会话已失效），自动清理未完成，本轮没有自动重试。请先核对上一轮结果，再写“换话题：你的问题”（或发 `/new 你的问题`）。"
 				}
 			}
 			room.mu.Unlock()
 		case errors.Is(execCtxErr, context.DeadlineExceeded):
 			audit.Status = "timeout"
 			audit.ErrorMsg = "turn timeout"
-			reply = fmt.Sprintf("⏱️ 本次排查已超时（%d 秒），任务已停止。可以缩小范围，补充单号或 TraceId 后再试。", timeoutSeconds)
+			reply = fmt.Sprintf("⏱️ 本次排查已超时（%s），任务已停止。可以缩小范围，补充单号或 TraceId 后再试。", formatTimeoutDuration(timeoutSeconds))
+			if !longTurn && !adminElevated {
+				reply += " 如需耗时更长的深入分析，可发 `/long 你的问题`（最长 60 分钟）。"
+			}
 		case errors.Is(slotCtx.Err(), context.Canceled) && elevatedMode == "takeover" && !b.isTakeoverActive(msg.ChatID, msg.UserID):
 			audit.Status = "cancelled"
 			audit.ErrorMsg = "takeover ended"
@@ -959,7 +966,7 @@ func (b *Bot) executeTurn(
 			if cfg.Sync.SessionIdleMinutes > 0 {
 				minutes = min(minutes, cfg.Sync.SessionIdleMinutes)
 			}
-			reply += fmt.Sprintf(" 可在 %d 分钟内发 /continue 续接。", minutes)
+			reply += fmt.Sprintf(" 可在 %d 分钟内发“继续”或 `/continue` 续接。", minutes)
 		}
 		if audit.Status == "partial" || audit.Status == "error" {
 			reply += notice
@@ -995,7 +1002,7 @@ func (b *Bot) executeTurn(
 	cleanAnswer := strings.TrimSpace(res.Answer)
 	if res.ForcedExit {
 		log.Warn("CLI stopped after confirmed result exceeded exit grace")
-		cleanAnswer = "⚠️ 已收到完整答案，CLI 退出超时，已停止等待。请核对工具执行结果，避免重复操作。\n\n" + cleanAnswer
+		cleanAnswer = "⚠️ 已收到完整答案（后台引擎退出超时，已停止等待）。如刚才涉及修改或外部操作，请先核对执行结果避免重复。\n\n" + cleanAnswer
 	}
 	evidenceLine := formatEvidenceFooter(res.Tools, refs)
 	if evidenceLine != "" {
@@ -1033,9 +1040,9 @@ func (b *Bot) executeTurn(
 		if waited >= 3*time.Second {
 			timing = fmt.Sprintf("%.1fs（排队 %.1fs）", sec, waited.Seconds())
 		}
-		hint := "追问直接回复，换话题发 `/new <question>`"
+		hint := "追问直接回复 · 另起话题写“换话题：你的问题”"
 		if msg.ChatType == "group" {
-			hint = "追问直接 @我，换话题发 `/new <question>`"
+			hint = "追问直接 @我 · 另起话题写“换话题：你的问题” · 点下方 👍/👎 可评价"
 		}
 		if elevatedMode == "exec" {
 			hint = "单次执行已结束"
@@ -1250,6 +1257,16 @@ func failedTurnHasProgress(r *agent.TurnResult, requestedID string) bool {
 		r.ToolCalls > 0 || len(r.Tools) > 0 || r.Usage.InputTokens > 0 || r.Usage.OutputTokens > 0)
 }
 
+func formatTimeoutDuration(seconds int) string {
+	if seconds >= 60 && seconds%60 == 0 {
+		return fmt.Sprintf("%d 分钟", seconds/60)
+	}
+	if seconds > 60 {
+		return fmt.Sprintf("%d 分 %d 秒", seconds/60, seconds%60)
+	}
+	return fmt.Sprintf("%d 秒", seconds)
+}
+
 // Persist the meter alongside the thread. A resumed CLI can report cumulative
 // usage, while others report only this turn. Missing reports on interrupted
 // turns must not zero the last known counter and charge the thread twice.
@@ -1262,6 +1279,7 @@ func sessionAfterTurn(prev *store.Session, result *agent.TurnResult, audit *stor
 	}
 	u := result.Usage
 	audit.InputTokens, audit.OutputTokens = max(0, u.InputTokens), max(0, u.OutputTokens)
+	audit.Details.CachedTokens = max(0, u.CachedTokens)
 	if u.Cumulative && (audit.InputTokens != 0 || audit.OutputTokens != 0) {
 		// A reset of either counter starts a fresh meter.
 		if u.InputTokens >= next.ReportedInput && u.OutputTokens >= next.ReportedOutput {

@@ -270,55 +270,68 @@ func stripReplyDecorations(s string) string {
 }
 
 // findRelatedGroupQA enriches cross-user and multi-hop follow-ups strictly within the same group:
-//  1. When quoting a recent public bot reply (any chunk or paragraph, with or without @mention/tag),
-//     attach the original public question (plus 1 prior hop if linked by a shared business ID).
-//  2. When the question or quoted message mentions a business/trace ID recently answered publicly
-//     in this group (30m), attach that matched Q&A so teammates continue without repeating context.
+//  1. When quoting a recent public bot reply (tight 30m / 12-item window, any chunk or paragraph),
+//     attach the original public question (plus 1 prior hop up to 24h if linked by a shared business ID).
+//  2. When the question or quoted message mentions an exact business/trace ID answered publicly
+//     in this group within 24h (limit=50), attach that matched Q&A so teammates continue without repeating context.
 func (b *Bot) findRelatedGroupQA(chatID, userID, text, quoteText string) string {
 	refs := extractBusinessRefs(text + "\n" + quoteText)
-	if strings.TrimSpace(quoteText) == "" && len(refs) == 0 {
+	hasQuote := strings.TrimSpace(quoteText) != ""
+	if !hasQuote && len(refs) == 0 {
 		return ""
 	}
-	recent, err := b.store.ListRecentRepliesInChat(chatID, time.Now().Add(-30*time.Minute), 12)
-	if err != nil || len(recent) == 0 {
-		return ""
-	}
-	if idx := uniqueQuote(recent, quoteText); idx >= 0 {
-		r := recent[idx]
-		var parts []string
-		if r.Question != "" {
-			parts = append(parts, fmt.Sprintf("该引用对应的本群近期公开提问（%s）：%s",
-				time.Unix(r.CreatedAt, 0).Format("15:04"), truncateForLog(r.Question, 300)))
-		}
-		// Multi-hop enrichment: if this quoted reply's own Q/A shares an exact
-		// business ID with an earlier public Q&A in the same group, surface that root context too.
-		hopRefs := extractBusinessRefs(r.Question + "\n" + r.Answer)
-		if len(hopRefs) > 0 {
-			for j := idx + 1; j < len(recent); j++ {
-				prev := recent[j]
-				if matchedRef := findCommonBusinessRef(hopRefs, prev.Question+"\n"+prev.Answer); matchedRef != "" {
-					parts = append(parts, fmt.Sprintf("更早同单号公开排查（%s，标识 %s）：\n原问题：%s\n公开结论：%s",
-						time.Unix(prev.CreatedAt, 0).Format("15:04"),
-						matchedRef,
-						truncateForLog(prev.Question, 200),
-						truncateForLog(prev.Answer, 400),
-					))
-					break
+	now := time.Now()
+	if hasQuote {
+		recentQuote, err := b.store.ListRecentRepliesInChat(chatID, now.Add(-30*time.Minute), 12)
+		if err == nil && len(recentQuote) > 0 {
+			if idx := uniqueQuote(recentQuote, quoteText); idx >= 0 {
+				r := recentQuote[idx]
+				var parts []string
+				if r.Question != "" {
+					parts = append(parts, fmt.Sprintf("该引用对应的本群近期公开提问（%s）：%s",
+						time.Unix(r.CreatedAt, 0).Format("15:04"), truncateForLog(r.Question, 300)))
 				}
+				// Multi-hop enrichment: if this quoted reply's own Q/A shares an exact
+				// business ID with an earlier public Q&A in the same group (up to 24h), surface that root context too.
+				hopRefs := extractBusinessRefs(r.Question + "\n" + r.Answer)
+				if len(hopRefs) > 0 {
+					history, herr := b.store.ListRecentRepliesInChat(chatID, now.Add(-24*time.Hour), 50)
+					if herr != nil || len(history) == 0 {
+						history = recentQuote[idx+1:]
+					}
+					for _, prev := range history {
+						if prev.StreamID == r.StreamID || prev.CreatedAt > r.CreatedAt {
+							continue
+						}
+						if matchedRef := findCommonBusinessRef(hopRefs, prev.Question+"\n"+prev.Answer); matchedRef != "" {
+							parts = append(parts, fmt.Sprintf("更早同单号公开排查（%s，标识 %s）：\n原问题：%s\n公开结论：%s",
+								time.Unix(prev.CreatedAt, 0).Format("01-02 15:04"),
+								matchedRef,
+								truncateForLog(prev.Question, 200),
+								truncateForLog(prev.Answer, 400),
+							))
+							break
+						}
+					}
+				}
+				return strings.Join(parts, "\n\n")
 			}
 		}
-		return strings.Join(parts, "\n\n")
 	}
 	if len(refs) == 0 {
 		return ""
 	}
-	for _, r := range recent {
-		if r.UserID == userID && strings.TrimSpace(quoteText) == "" {
+	history, err := b.store.ListRecentRepliesInChat(chatID, now.Add(-24*time.Hour), 50)
+	if err != nil || len(history) == 0 {
+		return ""
+	}
+	for _, r := range history {
+		if r.UserID == userID && !hasQuote {
 			continue
 		}
 		if matchedRef := findCommonBusinessRef(refs, r.Question+"\n"+r.Answer); matchedRef != "" {
 			return fmt.Sprintf("本群近期公开排查记录（%s，关联标识 %s）：\n原问题：%s\n公开结论：%s",
-				time.Unix(r.CreatedAt, 0).Format("15:04"),
+				time.Unix(r.CreatedAt, 0).Format("01-02 15:04"),
 				matchedRef,
 				truncateForLog(r.Question, 260),
 				truncateForLog(r.Answer, 600),

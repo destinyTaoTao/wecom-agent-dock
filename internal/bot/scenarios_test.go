@@ -32,6 +32,7 @@ func (a *scenarioAdapter) DisplayName() string { return strings.ToUpper(a.name) 
 func (a *scenarioAdapter) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
 		NativeSystemPrompt:   a.name == "claude",
+		SupportsWorkspaceMCP: true,
 		SupportsScopedMCP:    a.name == "claude" || a.name == "codex",
 		SupportsTrustedGroup: a.name == "claude" || a.name == "codex",
 		SupportsNativeGroup:  a.name == "claude" || a.name == "codex",

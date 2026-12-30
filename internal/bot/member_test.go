@@ -268,6 +268,7 @@ func (a *warmTestAdapter) Capabilities() agent.Capabilities {
 	return agent.Capabilities{
 		NativeSystemPrompt:   true,
 		PersistentSession:    true,
+		SupportsWorkspaceMCP: true,
 		SupportsScopedMCP:    true,
 		SupportsTrustedGroup: true,
 	}

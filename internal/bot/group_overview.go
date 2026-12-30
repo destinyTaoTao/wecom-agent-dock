@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
@@ -56,6 +57,7 @@ func (b *Bot) groupsOverview(msg *wecom.IncomingMessage, arg string) string {
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "本机群配置 %d 个 · 已开启 %d 个 · %s\n群编号可在目标群用 /status 核对。引擎按当前机器人显示。", len(visible), enabled, cfg.GroupMode)
+	since7d := time.Now().AddDate(0, 0, -7)
 	for _, g := range visible[start:end] {
 		state := "关闭"
 		if g.Enabled {
@@ -76,7 +78,17 @@ func (b *Bot) groupsOverview(msg *wecom.IncomingMessage, arg string) string {
 		if names == "" {
 			names = "未绑定"
 		}
-		fmt.Fprintf(&out, "\n- %s · %s · %s · %s · %s\n  %s", groupRef(g.ChatID), state, b.effectiveAgent(g, msg.BotName), env, policy, truncateForLog(names, 110))
+		secondLine := truncateForLog(names, 110)
+		if brief := b.groupBriefSummary(g.ChatID); brief != "" {
+			secondLine += " · " + brief
+		}
+		if pending, err := b.store.PendingPositiveReviewCount(g.ChatID, since7d); err == nil && pending > 0 {
+			secondLine += fmt.Sprintf(" · 待复盘好评 %d 条（/review）", pending)
+		}
+		if len(b.ws.ReadFAQ(g.ChatID)) >= 3584 {
+			secondLine += " · ⚠️ FAQ 接近/超 4KB"
+		}
+		fmt.Fprintf(&out, "\n- %s · %s · %s · %s · %s\n  %s", groupRef(g.ChatID), state, b.effectiveAgent(g, msg.BotName), env, policy, secondLine)
 	}
 	if end < len(visible) {
 		fmt.Fprintf(&out, "\n下一页 /groups %d", end/size+1)
@@ -85,4 +97,27 @@ func (b *Bot) groupsOverview(msg *wecom.IncomingMessage, arg string) string {
 		return "配置或权限已变化，请重新查询。"
 	}
 	return out.String()
+}
+
+func (b *Bot) groupBriefSummary(chatID string) string {
+	raw := b.ws.ReadContext(chatID)
+	if raw == "" {
+		return ""
+	}
+	details := b.ws.ContextDetails(raw)
+	summary := strings.TrimSpace(details.Iteration)
+	if summary == "" {
+		for line := range strings.SplitSeq(details.Background, "\n") {
+			line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "-*• "))
+			if line != "" {
+				summary = line
+				break
+			}
+		}
+	}
+	summary = strings.Join(strings.Fields(summary), " ")
+	if summary == "" {
+		return ""
+	}
+	return truncateForLog(b.replyText(summary, false), 30)
 }

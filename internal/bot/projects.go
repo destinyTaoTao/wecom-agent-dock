@@ -432,7 +432,13 @@ func (b *Bot) pruneUnusedWorktrees(ctx context.Context, chatID string, g *store.
 
 func (b *Bot) tryPruneUnusedWorktrees(ctx context.Context, chatID string, previous []store.Project) {
 	room := b.room(chatID)
-	if !room.code.TryLock() {
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	waitCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+	defer cancel()
+	if err := room.waitForCheckout(waitCtx, true); err != nil {
 		return
 	}
 	defer room.code.Unlock()

@@ -19,6 +19,10 @@ type commandProgress struct {
 }
 
 func commandStage(cmd parsedCmd) string {
+	return commandStageForMessage(nil, cmd)
+}
+
+func commandStageForMessage(msg *wecom.IncomingMessage, cmd parsedCmd) string {
 	sub, _ := splitFirstToken(cmd.arg)
 	switch cmd.name {
 	case "/sync":
@@ -26,7 +30,7 @@ func commandStage(cmd parsedCmd) string {
 	case "/init":
 		return "正在核对项目并初始化，发 /stop 可取消同步或整理"
 	case "/context":
-		if cmd.arg != "" {
+		if cmd.arg != "" && !strings.EqualFold(strings.TrimSpace(cmd.arg), "show") {
 			return "正在处理群背景，发 /stop 可取消整理"
 		}
 	case "/project":
@@ -37,13 +41,29 @@ func commandStage(cmd parsedCmd) string {
 			return "正在处理项目摘要，发 /stop 可取消生成"
 		case "scan", "扫描", "刷新", "search", "查找", "发现":
 			return "正在查询本机项目索引"
-		case "remove", "clear":
+		case "remove", "移除", "clear", "清空":
 			return "正在更新项目绑定"
 		}
 	case "/agent", "/model", "/effort":
 		return "正在检查本机引擎和参数"
 	case "/member":
 		return "正在核对成员信息"
+	case "/auth":
+		if msg == nil || (msg.ChatType == "single" && !msg.FromVoice && !msg.HasQuote && !msg.HasMedia()) {
+			return "正在检查授权状态并准备本机二维码"
+		}
+	case "/doc":
+		if msg != nil && msg.HasMedia() && !msg.FromVoice {
+			return "正在下载并归档群文档"
+		}
+	case "/pin":
+		if strings.TrimSpace(cmd.arg) == "" {
+			return "正在整理并收录 FAQ，发 /stop 可取消"
+		}
+	case "/review":
+		if strings.EqualFold(sub, "pin") {
+			return "正在整理并收录 FAQ，发 /stop 可取消"
+		}
 	}
 	return ""
 }
@@ -52,7 +72,7 @@ func beginCommandProgress(ctx context.Context, tr wecom.Transport, msg *wecom.In
 	if !admin {
 		return nil
 	}
-	stage := commandStage(cmd)
+	stage := commandStageForMessage(msg, cmd)
 	if stage == "" {
 		return nil
 	}
