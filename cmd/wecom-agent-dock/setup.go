@@ -524,7 +524,7 @@ func (w *setupWizard) run(path string) error {
 		return errors.New("请核对目标配置路径。")
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("配置已存在或不可访问，未覆盖。用 config show 查看，configure 修改，check 自检。")
+		return errors.New("配置已存在或不可访问，未覆盖。日常查看状态与修改设置可双击 manage.cmd / manage.command，或用 config show 查看，configure 修改，check 自检。")
 	}
 	if parent, err := os.Stat(filepath.Dir(path)); err != nil || !parent.IsDir() {
 		return errors.New("目标配置目录不存在。")
@@ -546,6 +546,7 @@ func (w *setupWizard) run(path string) error {
 	fmt.Fprintln(w.out, "\n✓ 首次设置已保存，项目扫描结果见上方。")
 	w.summary(path, cfg)
 	fmt.Fprintln(w.out, "凭据已单独保存。config show 查看设置，configure 调整模型和权限，bots 管理机器人、凭据和管理员。check 本机自检，run 启动后验证连接和问答。")
+	fmt.Fprintln(w.out, "日常查看状态与修改设置可双击 manage.cmd / manage.command。")
 	if len(cfg.Admins) == 0 {
 		fmt.Fprintln(w.out, "企微首次订阅成功后 15 分钟内，在私聊发送控制台给出的 /pair 六位码。配对成功后再设置登录自启。")
 	}

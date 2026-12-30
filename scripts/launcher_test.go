@@ -92,6 +92,9 @@ esac
 			t.Fatalf("missing %s hint for existing config: %s", command, hints)
 		}
 	}
+	if !strings.Contains(hints, "manage.cmd / manage.command") {
+		t.Fatalf("missing manage entry hint: %s", hints)
+	}
 	if data, err := os.ReadFile(filepath.Join(root, "config.yaml")); err != nil || string(data) != "synthetic" {
 		t.Fatal("setup modified an existing configuration")
 	}

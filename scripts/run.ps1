@@ -1,7 +1,8 @@
 ﻿param(
     [string]$ConfigPath = '.\config.yaml',
     [switch]$SetupOnly,
-    [switch]$InteractiveStart
+    [switch]$InteractiveStart,
+    [switch]$NoPause
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'instance-lib.ps1')
@@ -17,7 +18,7 @@ if ([string]::IsNullOrWhiteSpace($resolvedConfig)) {
 $canPrompt = ($SetupOnly -or $InteractiveStart) -and [Environment]::UserInteractive -and
     -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected -and
     -not ([Environment]::GetCommandLineArgs() -match '^[-/]noni')
-$pauseOnExit = $canPrompt
+$pauseOnExit = $canPrompt -and (-not $NoPause)
 Push-Location -LiteralPath $root
 try {
     $hasConfig = Test-Path -LiteralPath $resolvedConfig -PathType Leaf
@@ -27,6 +28,7 @@ try {
         if ($resolvedConfig -ne (Join-Path $root 'config.yaml')) {
             $file = "'" + $resolvedConfig.Replace("'", "''") + "'"
         }
+        Write-Host '日常查看状态与修改设置可双击 manage.cmd / manage.command。'
         Write-Host '在程序目录打开 PowerShell，选择要执行的命令。'
         Write-Host "查看设置  .\wecom-agent-dock.exe config show -config $file"
         Write-Host "重新设置  .\wecom-agent-dock.exe configure -config $file"
@@ -66,7 +68,7 @@ try {
             exit 1
         }
         if ($SetupOnly) {
-            Write-Host '双击程序目录的 start.cmd 检查配置并启动。'
+            Write-Host '双击程序目录的 start.cmd 检查配置并启动。日常查看状态与修改设置可双击 manage.cmd / manage.command。'
             exit 0
         }
     }
@@ -80,5 +82,5 @@ try {
     exit $LASTEXITCODE
 } finally {
     Pop-Location
-    if ($pauseOnExit) { $null = Read-Host '按回车键退出' }
+    if ($pauseOnExit -and (-not $NoPause)) { $null = Read-Host '按回车键退出' }
 }

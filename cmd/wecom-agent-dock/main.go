@@ -8,12 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"regexp"
-	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +20,7 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/observability"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
 )
 
@@ -75,7 +72,8 @@ Usage:
   wecom-agent-dock config set [-config config.yaml] <key> <value>
   wecom-agent-dock projects [-config config.yaml]   Refresh and list local project aliases and Git remotes
   wecom-agent-dock [run] [-config config.yaml]      Start the WeCom WebSocket bot
-  wecom-agent-dock check [-config config.yaml]      Verify config, SQLite, git, and agent CLIs
+  wecom-agent-dock check [-config config.yaml] [-smoke] [-json]
+                                                   Verify config, SQLite, git, agent CLIs, and optional live smoke
   wecom-agent-dock skills [-config config.yaml] [-pack actions.yaml]... [-inspect name] [-env name]
                                                    Check local skill policy without running tools
   wecom-agent-dock stats [-config config.yaml]      Show recent usage, latency, tokens, and feedback
@@ -193,153 +191,6 @@ func cmdRun(args []string) int {
 	b.Stop()
 	slog.Info("wecom-agent-dock stopped cleanly")
 	return 0
-}
-
-func cmdCheck(args []string) int {
-	fs := flag.NewFlagSet("check", flag.ContinueOnError)
-	cfgPath := fs.String("config", defaultConfigPath(), "path to config.yaml")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-
-	fmt.Printf("wecom-agent-dock %s 环境自检\n", version)
-	fmt.Println(strings.Repeat("-", 56))
-
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		fmt.Printf("[FAIL] 配置文件读取失败 (%s): %v\n", *cfgPath, err)
-		return 1
-	}
-	if err := cfg.ValidateForRun(); err != nil {
-		fmt.Printf("[FAIL] 配置校验失败 (%s): %v\n", *cfgPath, err)
-		return 1
-	}
-	fmt.Printf("[OK]   配置文件 (%s): %d 个机器人, 默认引擎=%s, 最大并发=%d, 热会话池=%d\n",
-		*cfgPath, len(cfg.Bots), cfg.DefaultAgent, cfg.Concurrency.MaxGlobal, cfg.Concurrency.MaxWarmSessions)
-
-	dbPath := filepath.Join(cfg.DataDir, "bot.db")
-	st, err := store.Open(dbPath)
-	if err != nil {
-		fmt.Printf("[FAIL] SQLite 打开失败 (%s): %v\n", dbPath, err)
-		return 1
-	}
-	paired, pairErr := pairedIDs(st)
-	_ = st.Close()
-	if pairErr != nil {
-		fmt.Println("[FAIL]", pairErr)
-		return 1
-	}
-	checkAdmission(os.Stdout, cfg, paired)
-	fmt.Printf("[OK]   SQLite 状态库就绪: %s\n", dbPath)
-
-	if cfg.ProjectRoot != "" {
-		if info, err := os.Stat(cfg.ProjectRoot); err == nil && info.IsDir() {
-			fmt.Printf("[OK]   项目根目录: %s\n", cfg.ProjectRoot)
-		} else {
-			fmt.Printf("[WARN] 项目根目录不存在: %s\n", cfg.ProjectRoot)
-		}
-	}
-	for alias, p := range cfg.Repos {
-		isGit := workspace.IsGitRepo(context.Background(), p)
-		tag := "dir"
-		if isGit {
-			tag = "git"
-		}
-		if info, err := os.Stat(p); err == nil && info.IsDir() {
-			fmt.Printf("[OK]   仓库别名 %-16s -> %s (%s)\n", alias, p, tag)
-		} else {
-			fmt.Printf("[WARN] 仓库别名 %-16s -> %s (目录不存在)\n", alias, p)
-		}
-	}
-
-	eng := agent.NewEngine(cfg.Agents, agent.PoolOptions{MaxSessions: 0})
-	defer eng.Close()
-	if err := eng.ValidateGroupDefaults(cfg); err != nil {
-		fmt.Println("[FAIL]", err)
-		return 1
-	}
-	if mode := cfg.NativeGroupMode(); mode != "" {
-		fmt.Println("[WARN]", mode.Notice())
-	}
-	checks := eng.CheckScopes(context.Background(), cfg)
-	defaults, scoped := reportAgentChecks(os.Stdout, checks, cfg.NativeGroupMode() != "")
-	for _, warn := range append(agent.ScopedWarnings(cfg, scoped), agent.QueryWarnings(cfg)...) {
-		fmt.Println("[WARN]", warn)
-	}
-	if warn := windowsCodexIsolationWarning(runtime.GOOS, cfg, scoped); warn != "" {
-		fmt.Println(warn)
-	}
-
-	fmt.Println(strings.Repeat("-", 56))
-	for i, bc := range cfg.Bots {
-		if !defaults[bc.DefaultAgent] {
-			fmt.Printf("[FAIL] 机器人 #%d 的默认引擎 %s 不满足群聊或已开放的成员私聊要求。请按上方提示检查 CLI 或修改默认引擎。\n", i+1, bc.DefaultAgent)
-			return 1
-		}
-	}
-	fmt.Printf("结果：默认引擎通过本机检查，%d/%d 个引擎可设为默认。尚未验证企微连接、模型登录和外部工具权限。\n", len(defaults), len(checks))
-	return 0
-}
-
-// A wrapper may print arbitrary text, including configuration, to --version.
-// Keep only a recognizable version number in the interactive report.
-var cliVersion = regexp.MustCompile(`(?i)^(?:codex-cli |claude |opencode )?v?([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?:\s|$)`)
-
-func reportAgentChecks(out io.Writer, checks []agent.ScopeChecks, native bool) (defaults, scoped map[string]bool) {
-	defaults, scoped = map[string]bool{}, map[string]bool{}
-	for _, c := range checks {
-		name := c.Group.Name
-		member := "未开放"
-		if c.MemberDM != nil {
-			member = c.MemberDM.Hint()
-		}
-		memberOK := c.MemberDM != nil && c.MemberDM.Available
-		if !native && c.Group.Available || memberOK {
-			scoped[name] = true
-		}
-		if c.ReadyForDefault() {
-			defaults[name] = true
-		}
-		label := "[MISS]"
-		if c.Group.Available || c.AdminDM.Available || memberOK {
-			label = "[OK]"
-		}
-		release := ""
-		for _, raw := range []string{c.Group.Version, c.AdminDM.Version} {
-			if v := cliVersion.FindStringSubmatch(raw); v != nil {
-				release = v[1]
-				break
-			}
-		}
-		fmt.Fprintf(out, "%-6s Agent %-8s %-9s 群聊 %s · 管理员私聊 %s · 成员私聊 %s\n", label, name, release, c.Group.Hint(), c.AdminDM.Hint(), member)
-		if c.Group.Available && !c.AdminDM.Available {
-			fmt.Fprintln(out, "[WARN] 该引擎暂不可用于管理员私聊问答，/pair、/whoami 等管理命令仍可用。")
-		}
-	}
-	return defaults, scoped
-}
-
-func checkAdmission(out io.Writer, cfg *config.Config, paired []string) {
-	if bin := cfg.Access.WeComCLI; bin != "" {
-		if _, err := exec.LookPath(bin); err != nil {
-			fmt.Fprintln(out, "[WARN] 找不到 wecom-cli，通讯录与扫码授权可能不可用。请在 configure 第 10 项核对运行账号和程序路径。普通问答不受影响。")
-		} else {
-			fmt.Fprintln(out, "[OK]   已找到 wecom-cli。管理员可私聊 /auth contact 核实登录和通讯录授权。")
-		}
-	}
-	admins := append(slices.Clone(cfg.Admins), paired...)
-	for i, bc := range cfg.Bots {
-		if len(bc.AllowFrom) == 0 || slices.Contains(bc.AllowFrom, "*") {
-			continue
-		}
-		if len(admins) == 0 {
-			fmt.Fprintf(out, "[WARN] 机器人 #%d 已限制 allow_from。请确保首次配对的 UserID 在其中。\n", i+1)
-			continue
-		}
-		if slices.ContainsFunc(admins, func(id string) bool { return !slices.Contains(bc.AllowFrom, strings.TrimSpace(id)) }) {
-			fmt.Fprintf(out, "[WARN] 机器人 #%d 的 allow_from 未包含全部管理员。如需管理此机器人，请在本机核对准入名单及管理员 UserID，修改后重启。\n", i+1)
-		}
-	}
 }
 
 func cmdStats(args []string) int {
@@ -504,7 +355,8 @@ func setupInstanceLogging(cfg *config.Config) (func(), error) {
 	} else {
 		fmt.Fprintf(os.Stderr, "[WARN] 无法打开日志文件 %s：%v（仅输出到标准输出）\n", logFile, err)
 	}
-	handler := slog.NewTextHandler(io.MultiWriter(writers...), &slog.HandlerOptions{Level: level})
+	redactedOut := observability.NewRedactingWriter(io.MultiWriter(writers...), wecom.RedactSecrets)
+	handler := slog.NewTextHandler(redactedOut, &slog.HandlerOptions{Level: level})
 	slog.SetDefault(slog.New(handler))
 	return func() {
 		if rot != nil {

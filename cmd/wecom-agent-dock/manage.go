@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/observability"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
 
@@ -50,7 +51,7 @@ type managerSnapshot struct {
 func waitForStartup(ctx context.Context, path string, cfg *config.Config, interval time.Duration) managerSnapshot {
 	for {
 		s := probeStatus(ctx, path, cfg)
-		if s.ready || cfg.Observability.HealthAddr == "" {
+		if s.ready || (cfg.Observability.HealthAddr == "" && s.running) {
 			return s
 		}
 		select {
@@ -130,7 +131,7 @@ func (w *setupWizard) power(path, choice, state string, run func(action, state s
 
 func (w *setupWizard) afterSave(path, state string, run func(action, state string) error) error {
 	for {
-		fmt.Fprint(w.out, "输入 1 立即自检，2 自检并确认重启，回车返回管理中心。 ")
+		fmt.Fprint(w.out, "输入 1 立即自检，2 自检并确认重启，3 端到端冒烟自检，回车返回管理中心。 ")
 		choice, err := w.line()
 		if err != nil {
 			return err
@@ -142,47 +143,108 @@ func (w *setupWizard) afterSave(path, state string, run func(action, state strin
 			return run("check", state)
 		case "2":
 			return w.power(path, "3", state, run)
+		case "3":
+			return run("smoke", state)
 		}
 	}
 }
 
-func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSnapshot {
-	const unknown = "未确认运行状态，请检查本机状态端口或查看第 11 项。"
+type localStatusResponse struct {
+	Instance        string
+	Bots            map[string]bool
+	LoadedFiles     config.FileRevisions `json:"loaded_files"`
+	RestartRequired bool                 `json:"restart_required"`
+	Scheduler       struct {
+		Active int `json:"active_global"`
+		Queued int `json:"queued_global"`
+	}
+}
+
+type localStatusProbe struct {
+	State       localStatusResponse
+	InvalidAddr bool
+	Reachable   bool
+	Matched     bool
+}
+
+func fetchLocalStatus(ctx context.Context, path string, cfg *config.Config) localStatusProbe {
+	var res localStatusProbe
+	if cfg == nil {
+		res.InvalidAddr = true
+		return res
+	}
 	addr := cfg.Observability.HealthAddr
 	if addr == "" {
-		return managerSnapshot{summary: "已关闭状态端口，请查看第 11 项。"}
+		return res
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
-		return managerSnapshot{summary: unknown}
+		res.InvalidAddr = true
+		return res
 	}
 	if host == "localhost" {
 		addr = net.JoinHostPort("127.0.0.1", port)
 	}
-	client := http.Client{Timeout: 1500 * time.Millisecond, Transport: &http.Transport{DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{
+		Timeout:   1500 * time.Millisecond,
+		Transport: &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/status", nil)
 	if err != nil {
-		return managerSnapshot{summary: unknown}
+		res.InvalidAddr = true
+		return res
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return managerSnapshot{summary: unknown}
+		return res
 	}
 	defer resp.Body.Close()
-	var state struct {
-		Instance        string
-		Bots            map[string]bool
-		LoadedFiles     config.FileRevisions `json:"loaded_files"`
-		RestartRequired bool                 `json:"restart_required"`
-		Scheduler       struct {
-			Active int `json:"active_global"`
-			Queued int `json:"queued_global"`
+	res.Reachable = true
+	if resp.StatusCode != http.StatusOK ||
+		json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&res.State) != nil ||
+		res.State.Instance != instanceID(path, cfg.DataDir) ||
+		len(res.State.Bots) == 0 {
+		return res
+	}
+	res.Matched = true
+	return res
+}
+
+func instanceLockHeld(cfg *config.Config) bool {
+	if cfg == nil || strings.TrimSpace(cfg.DataDir) == "" {
+		return false
+	}
+	return observability.InspectInstanceLock(filepath.Join(cfg.DataDir, "wecom-agent-dock.lock"))
+}
+
+func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSnapshot {
+	const (
+		unknown = "未确认运行状态，请检查本机状态端口或查看第 11 项。"
+		stopped = "已停止（选 1 启动）"
+	)
+	if cfg.Observability.HealthAddr == "" {
+		if instanceLockHeld(cfg) {
+			return managerSnapshot{summary: "运行中 · 已关闭状态端口，请查看第 11 项。", running: true}
 		}
+		return managerSnapshot{summary: stopped}
 	}
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&state) != nil || state.Instance != instanceID(path, cfg.DataDir) || len(state.Bots) == 0 {
-		return managerSnapshot{summary: "未确认当前实例，状态端口返回了其他安装或旧版数据。"}
+	probe := fetchLocalStatus(ctx, path, cfg)
+	if probe.InvalidAddr {
+		return managerSnapshot{summary: unknown, running: instanceLockHeld(cfg)}
 	}
+	if !probe.Reachable {
+		if instanceLockHeld(cfg) {
+			return managerSnapshot{summary: "运行中 · 状态端口尚未就绪，请按回车刷新或查看第 11 项。", running: true}
+		}
+		return managerSnapshot{summary: stopped}
+	}
+	if !probe.Matched {
+		return managerSnapshot{summary: "未确认当前实例，状态端口返回了其他安装或旧版数据。", running: instanceLockHeld(cfg)}
+	}
+	state := probe.State
 	online := 0
 	for _, v := range state.Bots {
 		if v {
@@ -409,8 +471,20 @@ func cmdManage(args []string) int {
 			continue
 		case "1", "2", "3":
 			e = w.power(path, choice, state, run)
-		case "9", "10", "12", "13":
-			e = run(map[string]string{"9": "check", "10": "autostart", "12": "stats", "13": "projects"}[choice], state)
+		case "9":
+			e = run("check", state)
+			if e == nil {
+				fmt.Fprint(w.out, "输入 smoke 继续执行端到端冒烟自检（防互踢验连接与默认引擎最小推理），回车返回管理中心。 ")
+				sub, subErr := w.line()
+				if subErr != nil {
+					return 0
+				}
+				if strings.EqualFold(sub, "smoke") || strings.EqualFold(sub, "s") {
+					e = run("smoke", state)
+				}
+			}
+		case "10", "12", "13":
+			e = run(map[string]string{"10": "autostart", "12": "stats", "13": "projects"}[choice], state)
 		case "4", "5":
 			e = w.botMenu(path, choice)
 		case "8":
@@ -469,6 +543,8 @@ func runManagerAction(exe, path, action, state string) error {
 	switch action {
 	case "check", "stats", "projects":
 		cmd = exec.Command(exe, action, "-config", path)
+	case "smoke":
+		cmd = exec.Command(exe, "check", "-smoke", "-config", path)
 	case "autostart":
 		cmd = managerScript(ctx, "manage.ps1", []string{"-Action", "Autostart", "-NoPause"}, "autostart.command", "--no-pause")
 	case "stop":
@@ -479,7 +555,7 @@ func runManagerAction(exe, path, action, state string) error {
 			cmd = managerScript(ctx, "manage.ps1", []string{"-Action", "Resume"}, "manage.command", "--resume")
 		} else {
 			fmt.Println("前台启动，请保持窗口打开。按 Ctrl+C 停止前台程序并返回管理中心。")
-			cmd = managerScript(ctx, "run.ps1", []string{"-ConfigPath", path, "-InteractiveStart"}, "start.command")
+			cmd = managerScript(ctx, "run.ps1", []string{"-ConfigPath", path, "-InteractiveStart", "-NoPause"}, "start.command", "--no-pause")
 		}
 	default:
 		return errors.New("未知管理操作")

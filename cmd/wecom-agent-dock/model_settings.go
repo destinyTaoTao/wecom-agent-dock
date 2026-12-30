@@ -198,7 +198,7 @@ func (w *setupWizard) readProfile(c *config.Config, name string, initial bool) (
 		case "claude":
 			fmt.Fprintln(w.out, "受控 Claude 不继承个人 settings.json 顶层模型、强度或 CLAUDE_CONFIG_DIR。需要指定时请显式选择。")
 			if !c.Agents.Claude.UseModelSettings {
-				fmt.Fprintln(w.out, "需要 ~/.claude/settings.json 中允许的模型和认证环境变量时，可在 configure 选择 12 开启。")
+				fmt.Fprintln(w.out, "需要 ~/.claude/settings.json 中允许的模型和认证环境变量时，可在管理中心 6 → 3（或 configure 选择 12）开启。")
 			}
 		case "codex":
 			fmt.Fprintln(w.out, "受控 Codex 未覆盖时仅继承 codex_home（默认 ~/.codex）顶层模型，不继承个人强度、CODEX_HOME 或自定义供应商设置。")

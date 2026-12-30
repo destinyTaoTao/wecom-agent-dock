@@ -145,6 +145,13 @@ func (w *setupWizard) checkAgentSettings(prior, next *config.Config, raw []byte)
 	return errors.New(strings.Join(issues, "\n") + "\n可在 configure 选 3 调整群权限、选 6 调整私聊策略，或选 9 清除不支持的模型和强度。")
 }
 
+func (w *setupWizard) expandSectionOnConflict() {
+	if w.section != "" {
+		w.section = ""
+		fmt.Fprintln(w.out, "已展开完整设置菜单，请按提示序号同时调整关联项。")
+	}
+}
+
 func (w *setupWizard) chooseMode(current string) (string, error) {
 	fmt.Fprintln(w.out, "  1. restricted   仅使用受控工具。使用 OpenCode 或限制工具权限时可选。")
 	fmt.Fprintln(w.out, "  2. trusted      受控工具和经授权的技能。")
@@ -229,7 +236,7 @@ func (w *setupWizard) summary(path string, cfg *config.Config) {
 	if cfg.Access.WeComCLI != "" {
 		fmt.Fprintln(w.out, "  企微工具      已配置 wecom-cli，可由管理员私聊 /auth，扫码仅在本机进行")
 	} else {
-		fmt.Fprintln(w.out, "  企微工具      未启用，普通问答无需配置。需要 /auth 可在 configure 中选择 10")
+		fmt.Fprintln(w.out, "  企微工具      未启用，普通问答无需配置。需要 /auth 可在管理中心选 8（或 configure 中选择 10）")
 	}
 	roles := map[string]string{"dev": "开发者", "qa": "测试", "pm": "产品"}
 	rawCount := 0
@@ -448,6 +455,7 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 				if len(changes) > 0 {
 					if err := w.checkAgentSettings(prior, next, before); err != nil {
 						fmt.Fprintln(w.out, err)
+						w.expandSectionOnConflict()
 						fmt.Fprintln(w.out, "尚未保存，已保留本轮修改。请继续调整或输入 q 取消。")
 						continue
 					}
@@ -544,6 +552,7 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		if previous.GroupMode != next.GroupMode || previous.DMPolicy != next.DMPolicy {
 			if err := w.checkAgentSettings(prior, next, before); err != nil {
 				fmt.Fprintln(w.out, err)
+				w.expandSectionOnConflict()
 			}
 		}
 	}

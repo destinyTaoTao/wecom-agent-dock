@@ -82,7 +82,26 @@ if ($false)`
 		t.Fatal(err)
 	}
 	for _, tc := range managementCases {
-		invoke(tc.entry, tc.answer, tc.call, tc.exit)
+		call, exit := tc.call, tc.exit
+		if tc.entry == "autostart" && tc.answer == "2" {
+			// Removing Windows autostart stops the owned background instance first
+			// and aborts before unregistering when stop.ps1 fails.
+			call, exit = "stop", 17
+		}
+		invoke(tc.entry, tc.answer, call, exit)
+	}
+	// Verify that when stop.ps1 succeeds, autostart choice 2 stops first and then uninstalls.
+	stopOK := strings.Replace(strings.Replace(stub, "WriteAllText($calls, 'stop')", "AppendAllText($calls, 'stop')", 1), "exit 17", "exit 0", 1)
+	uninstAppend := strings.Replace(stub, "WriteAllText($calls, 'remove')", "AppendAllText($calls, 'remove')", 1)
+	if err := os.WriteFile(filepath.Join(root, "scripts/stop.ps1"), []byte(stopOK), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "scripts/install-autostart.ps1"), []byte(uninstAppend), 0600); err != nil {
+		t.Fatal(err)
+	}
+	invoke("autostart", "2", "stopremove", 19)
+	if err := os.WriteFile(filepath.Join(root, "scripts/stop.ps1"), []byte(stub), 0600); err != nil {
+		t.Fatal(err)
 	}
 	// Simulate a successful task start and substitute just the readiness probe.
 	if err := os.WriteFile(filepath.Join(root, "scripts/install-autostart.ps1"), []byte(strings.Replace(stub, "exit 18", "exit 0", 1)), 0600); err != nil {

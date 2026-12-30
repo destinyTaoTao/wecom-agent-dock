@@ -53,7 +53,7 @@ if ($Action -eq 'Stop') {
     if ((Read-Host '确认停止请输入 Y，直接回车取消') -ne 'Y') { exit 0 }
 } else {
     Write-Host '1  安装登录自启并立即启动。请先在前台完成管理员配对或配置，再按 Ctrl+C 停止前台程序。'
-    Write-Host '2  移除登录自启。可能中断正在执行的任务。'
+    Write-Host '2  移除登录自启并停止对应的后台实例。可能中断正在执行的任务。'
     $choice = Read-Host '输入 1 或 2，直接回车取消'
     if ($choice -notin @('1', '2')) { exit 0 }
 }
@@ -72,7 +72,10 @@ try {
             & $script -ConfigPath $config -TaskName $task -StartNow
             if ($LASTEXITCODE -eq 0) { & (Join-Path $root 'wecom-agent-dock.exe') manage -wait-ready }
         } else {
-            & $script -ConfigPath $config -TaskName $task -Uninstall
+            & (Join-Path $PSScriptRoot 'stop.ps1') -ConfigPath $config -TaskName $task -NoPause
+            if ($LASTEXITCODE -eq 0) {
+                & $script -ConfigPath $config -TaskName $task -Uninstall
+            }
         }
     }
     exit $LASTEXITCODE

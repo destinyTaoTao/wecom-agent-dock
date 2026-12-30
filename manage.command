@@ -26,7 +26,12 @@ case "$*" in
         ;;
     --resume)
         owned || exit 1
-        exec /bin/launchctl bootstrap "gui/$(id -u)" "$plist"
+        uid=$(id -u)
+        if /bin/launchctl print "gui/$uid/$label" >/dev/null 2>&1; then
+            /bin/launchctl bootout "gui/$uid/$label" >/dev/null 2>&1 || true
+        fi
+        /bin/launchctl enable "gui/$uid/$label" >/dev/null 2>&1 || true
+        exec /bin/launchctl bootstrap "gui/$uid" "$plist"
         ;;
 esac
 if [ ! -x ./wecom-agent-dock ]; then

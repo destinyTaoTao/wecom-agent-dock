@@ -21,7 +21,7 @@ func (b *Bot) findMembers(parent context.Context, msg *wecom.IncomingMessage, ke
 	}
 	cfg := b.config()
 	if cfg.Access.WeComCLI == "" {
-		return "未配置 access.wecom_cli，无法查询通讯录。" + memberIDHint
+		return "未配置 access.wecom_cli（可在本机管理中心选 8 或 configure 第 10 项启用），无法查询通讯录。" + memberIDHint
 	}
 	if !b.positions.probes.TryRLock() {
 		return "正在检查或授权通讯录，请稍后重试。"
