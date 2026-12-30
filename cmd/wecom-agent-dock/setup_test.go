@@ -185,7 +185,8 @@ func TestWizardNativeDefaultsRequireExplicitConsent(t *testing.T) {
 				t.Fatal(err)
 			}
 			if cfg.GroupMode != "native-full" || cfg.DefaultRole != "dev" || cfg.DefaultAgent != "claude" ||
-				cfg.DMPolicy != "admin_only" || cfg.Sync.TTLMinutes != 5 || len(cfg.Access.RawRoles) != 0 {
+				cfg.DMPolicy != "admin_only" || cfg.Sync.TTLMinutes != 5 || len(cfg.Access.RawRoles) != 0 ||
+				cfg.Concurrency.TurnTimeoutSeconds != 1800 || cfg.Concurrency.QueueTimeoutSeconds != 600 {
 				t.Fatal("unexpected first-run defaults")
 			}
 			if config.DefaultConfig().GroupMode != "restricted" {
@@ -234,7 +235,7 @@ func TestWizardEditDMAndSync(t *testing.T) {
 			testcli.Isolate(t, home)
 			path := filepath.Join(home, "config.yaml")
 			w, out := newTestWizard(t, wizardLines("restricted", "claude", "pm", "edit", tc.policy,
-				"-1", tc.ttl, t.TempDir(), "", "", "synthetic-id", "synthetic-secret", tc.answer))
+				"0", "1600", "140", "-1", tc.ttl, t.TempDir(), "", "", "synthetic-id", "synthetic-secret", tc.answer))
 			err := w.run(path)
 			if !strings.Contains(out.String(), "非负整数") {
 				t.Fatal("invalid refresh interval should be rejected and retried")
@@ -255,7 +256,8 @@ func TestWizardEditDMAndSync(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.DMPolicy != tc.policy || cfg.Sync.TTLMinutes != tc.minutes || cfg.DefaultRole != "pm" || cfg.GroupMode != "restricted" {
+			if cfg.DMPolicy != tc.policy || cfg.Sync.TTLMinutes != tc.minutes || cfg.DefaultRole != "pm" || cfg.GroupMode != "restricted" ||
+				cfg.Concurrency.TurnTimeoutSeconds != 1600 || cfg.Concurrency.QueueTimeoutSeconds != 140 {
 				t.Fatal("edited preferences were not preserved")
 			}
 			if tc.minutes == 0 && !strings.Contains(out.String(), "仅手动 /sync") {

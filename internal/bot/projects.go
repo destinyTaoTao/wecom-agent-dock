@@ -23,8 +23,9 @@ import (
 // Lock ordering: never acquire code or perform Git/network I/O while holding mu;
 // mu and syncMu are always short leaf critical sections.
 type roomState struct {
-	mu   sync.Mutex
-	code sync.RWMutex
+	mu    sync.Mutex
+	code  sync.RWMutex
+	draft *contextDraft // guarded by mu, scoped to the initiating bot and administrator
 
 	syncMu     sync.Mutex
 	syncSeq    uint64
@@ -242,6 +243,8 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	if len(parts) > 0 {
 		cmd, term := splitFirstToken(arg)
 		switch strings.ToLower(cmd) {
+		case "describe":
+			return b.handleProjectDescription(ctx, msg, term)
 		case "scan", "扫描", "刷新":
 			return b.projectSearch(b.config(), term, true)
 		case "search", "查找", "发现":

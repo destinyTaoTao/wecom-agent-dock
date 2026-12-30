@@ -138,7 +138,8 @@ concurrency:
   max_global: 5               # 同时执行的问答数，已空闲的常驻进程另计
   max_per_group: 5            # 单群并发上限，多群共用时可调低
   max_queue_per_user: 3       # 单人同时允许 1 个运行中 + 2 个排队中（严格同人串行 FIFO）
-  turn_timeout_seconds: 600   # 排队与执行分别计时（秒，默认各 10 分钟）。排队过期不执行，执行超时回收进程树
+  queue_timeout_seconds: 600   # 排队超过 10 分钟不再执行，/long 也遵守此限制
+  turn_timeout_seconds: 1800   # 出队后普通执行 30 分钟，/long <question> 单次 60 分钟；超时回收进程树
   rate_limit_per_min: 6       # 普通成员每分钟最多提问次数（管理员不受限）
   progress_interval_seconds: 12 # 流式进度刷新周期（秒）
   background_after_seconds: 300 # 多久转到后台继续排查，完成后另发通知。范围 1~540 秒，0 恢复默认值。

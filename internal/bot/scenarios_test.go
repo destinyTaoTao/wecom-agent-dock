@@ -465,7 +465,7 @@ func TestScenarioTimeoutContinueLastAndStopRelease(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		sendMsg(b, tr, "g-long", "group", "u1", "lg4", "长耗时任务", "")
+		sendMsg(b, tr, "g-long", "group", "u1", "lg4", "/long 长耗时任务", "")
 	}()
 	<-started
 	mode.Store(4)

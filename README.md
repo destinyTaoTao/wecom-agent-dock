@@ -26,7 +26,7 @@
 | 管理员切换引擎 | `/agent claude`、`/agent codex gpt-6.2-sol high`、`/agent default` |
 | 管理员维护群知识 | 引用文字发 `/doc save acceptance`。用 `/review` 看反馈，核实后收录到 FAQ |
 
-排查时会更新当前阶段，比如“📄 正在读取飞书文档”。默认 5 分钟仍未完成就转后台，完成后在原会话通知提问人。排队和执行各有 10 分钟时限。发 `/help` 可查看当前身份的命令。
+默认最多排队 10 分钟，出队后普通问答最多执行 30 分钟。预计耗时较长时发 `/long <question>`，仅本次可执行 60 分钟。排查时会更新进度，默认 5 分钟仍未完成就转后台，完成后在原会话通知提问人。发 `/help` 可查看当前身份的命令。
 
 ## 快速开始
 
@@ -45,7 +45,7 @@
 | Windows x64 | 双击 `scripts\start.cmd`，没有配置时自动进入向导，完成后自检并启动。只想做配置可双击根目录的 `setup.cmd` |
 | macOS | 双击 `setup.command` 配置。再从解压目录运行 `./wecom-agent-dock check -config ./config.yaml && sh scripts/run.sh --config ./config.yaml` |
 
-向导会引导你选 **群权限、默认 Agent 和新群视角**，再选代码目录、填写机器人信息。回车选择第一个通过检测的 CLI 和开发者视角 `dev`。输入 Bot ID 和 Secret 时不会回显。保存前后都能核对关键设置，确认后自动扫描项目并显示别名。
+向导会引导你选 **群权限、默认 Agent 和新群视角**，再选代码目录、填写机器人信息。回车选择第一个通过检测的 CLI 和开发者视角 `dev`。在新群偏好中输入 `edit` 可调整排队、执行时限和分支同步间隔。输入 Bot ID 和 Secret 时不会回显。保存前后都能核对关键设置，确认后自动扫描项目并显示别名。
 
 **先判断哪些人能使用这个机器人。** 向导为完全信任的团队预选 `native-full`，需要手动输入 `native-full` 确认。它允许所有获准提问的群成员通过运行账号执行本机和远端写操作。首次试用、成员不确定或只装了 OpenCode v2 时选 `restricted`。私聊默认仅管理员可用。
 
@@ -76,13 +76,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Act
 未填写管理员 UserID 时，启动后 15 分钟内**私聊**发送控制台显示的 `/pair <code>`，用 `/whoami` 确认身份。加入内部测试群后，管理员 @ 机器人发 `/project search orders` 查找项目，再按需选择一种方式开群。
 
 - 只绑定一个分支，发 `/init orders main`。
-- 需要比较多个分支，可以用下面这句话。收到预览后，检查项目、分支和视角，复制回复里的整段英文指令再发送即可生效。
+- 需要比较多个分支，可以用下面这句话。核对预览后，由原管理员在原群 10 分钟内发 `/confirm` 保存或 `/cancel` 放弃。
 
 ```text
 /init 绑定 orders 的 main 和 release/1.0 分支，还有 payments 的 dev 分支，环境 SIT6，角色测试
 ```
 
-用 `/status` 确认配置，再问“orders 的两个分支在重复下单校验上有什么差异？给出文件和方法名”。指定分支默认自动刷新，日常无需先发 `/sync`。[更多示例和同步规则](docs/GETTING_STARTED.md#多项目与迭代)
+也可以发 `/init ai 本群负责订单联调，绑定 orders 的 main 和 release/1.0 分支`，让当前 Agent 整理开群草稿。发 `/context 补充验收要求，重复提交不得生成新订单` 继续修改，核对后再发 `/confirm`。已有群也能[编辑和回滚群背景](docs/GETTING_STARTED.md#群背景草稿与回滚)。
+
+用 `/status` 确认配置，再问“orders 的两个分支在重复下单校验上有什么差异？给出文件和方法名”。绑定的分支默认每隔 5 分钟按需刷新，刚推送后可发 `/sync` 立即同步。扫描到的其他仓库不会自动拉取。[扫描范围和项目摘要](docs/GETTING_STARTED.md#自动发现与手动绑定) · [多项目与同步规则](docs/GETTING_STARTED.md#多项目与迭代)
 
 ## 复用本机技能和 MCP
 

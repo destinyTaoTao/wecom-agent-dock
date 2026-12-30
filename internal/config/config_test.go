@@ -7,6 +7,41 @@ import (
 	"testing"
 )
 
+func TestIndependentTurnTimeoutDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		raw         string
+		queue, turn int
+	}{
+		{"{}", 600, 1800},
+		{"concurrency: {queue_timeout_seconds: 0, turn_timeout_seconds: 0}", 600, 1800},
+		{"concurrency: {turn_timeout_seconds: 600}", 600, 600},
+		{"concurrency: {turn_timeout_seconds: 4500}", 600, 4500},
+		{"concurrency: {queue_timeout_seconds: 80}", 80, 1800},
+		{"concurrency: {queue_timeout_seconds: 100, turn_timeout_seconds: 300}", 100, 300},
+	} {
+		cfg, err := Parse([]byte(tc.raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Concurrency.QueueTimeoutSeconds != tc.queue || cfg.Concurrency.TurnTimeoutSeconds != tc.turn {
+			t.Fatalf("wrong timeouts for %q: %+v", tc.raw, cfg.Concurrency)
+		}
+	}
+}
+
+func TestNegativeTimeoutRejectedAfterDefaults(t *testing.T) {
+	for _, field := range []string{"queue_timeout_seconds", "turn_timeout_seconds"} {
+		cfg, err := Parse([]byte("concurrency: {" + field + ": -1}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Bots = []BotConfig{{Name: "one", BotID: "fake", BotSecret: "fixture"}}
+		if err := cfg.ValidateForRun(); err == nil || !strings.Contains(err.Error(), field) {
+			t.Errorf("negative %s did not fail validation: %v", field, err)
+		}
+	}
+}
+
 func TestParseAndDefaults(t *testing.T) {
 	t.Setenv("TEST_BOT_SECRET", "super-secret-value")
 

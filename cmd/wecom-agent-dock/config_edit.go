@@ -22,6 +22,23 @@ var errEditSave = errors.New("无法安全写入配置，请检查目录和文�
 // Use node locations in the original, unexpanded YAML. Never serialize a
 // loaded Config: it contains credentials, resolved variables and defaults.
 func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
+	// Re-resolve node positions after each edit. Two timeout edits may
+	// create the same missing concurrency block or shift its first line.
+	if len(changes) > 1 {
+		keys := make([]string, 0, len(changes))
+		for key := range changes {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			next, err := editConfigYAML(before, map[string]any{key: changes[key]})
+			if err != nil {
+				return nil, err
+			}
+			before = next
+		}
+		return before, nil
+	}
 	var doc yaml.Node
 	if yaml.Unmarshal(before, &doc) != nil || len(doc.Content) != 1 {
 		return nil, errEditYAML
@@ -46,9 +63,9 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 				return nil, errEditYAML
 			}
 			value = strconv.Quote(v)
-		case "sync.ttl_minutes":
+		case "sync.ttl_minutes", "concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds":
 			v, ok := change.(int)
-			if !ok || v < 0 {
+			if !ok || v < 0 || (key != "sync.ttl_minutes" && (v == 0 || int64(v) > config.MaxTimeoutSec)) {
 				return nil, errEditYAML
 			}
 			value = strconv.Itoa(v)
@@ -72,8 +89,8 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 			}
 			if k == nil {
 				indent := strings.Repeat(" ", parent.Content[0].Column-1)
-				if part == "sync" {
-					additions = append(additions, indent+"sync:"+eol+indent+"  ttl_minutes: "+value)
+				if _, child, nested := strings.Cut(key, "."); parent == root && nested {
+					additions = append(additions, indent+part+":"+eol+indent+"  "+child+": "+value)
 				} else if parent == root {
 					additions = append(additions, indent+part+": "+value)
 				} else {
@@ -82,7 +99,7 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 				}
 				break
 			}
-			if part == "sync" {
+			if part == "sync" || part == "concurrency" {
 				parent = v
 				continue
 			}

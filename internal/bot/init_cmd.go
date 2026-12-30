@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
@@ -199,8 +200,20 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	if low == "模板" || low == "template" {
 		return formatInitTemplateCard(b.config().DefaultRole)
 	}
+	// A new initialization supersedes this owner's pending proposal even
+	// when the replacement turns out to be malformed.
+	if msg.ChatType == "group" {
+		room := b.room(msg.ChatID)
+		room.mu.Lock()
+		room.discardDraft(msg)
+		room.mu.Unlock()
+	}
 	if spec, ok := parseStructuredInit(arg); ok {
 		return b.handleStructuredInit(ctx, msg, spec)
+	}
+	first, _ := splitFirstToken(arg)
+	if msg.ChatType == "group" && b.needsInitDraft(first, arg) {
+		return b.proposeContext(ctx, msg, arg, true)
 	}
 	if spec, ok := parseInitExpression(arg); ok {
 		return b.handleStructuredInit(ctx, msg, spec)
@@ -208,7 +221,35 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	return b.handleLegacyInit(ctx, msg, arg)
 }
 
+// Keep short project commands, template fields and the local binding grammar
+// deterministic. Only explicit AI requests or free prose need an agent.
+func (b *Bot) needsInitDraft(first, arg string) bool {
+	if strings.EqualFold(first, "ai") {
+		return true
+	}
+	if first == "" || naturalBinding.MatchString(arg) || strings.Contains(arg, " -- ") ||
+		environmentNote(first) || environmentKey(b.config(), first) != "" {
+		return false
+	}
+	if strings.HasPrefix(arg, "这个群") || strings.HasPrefix(arg, "本群") || strings.HasPrefix(arg, "请帮我") {
+		return true
+	}
+	if strings.Contains(first, "@") {
+		return false
+	}
+	prose := strings.ContainsAny(arg, "。！？") || strings.Contains(arg, "负责") || strings.Contains(arg, "联调")
+	if !strings.Contains(arg, "\n") && !(utf8.RuneCountInString(arg) >= 10 && prose) {
+		return false
+	}
+	_, err := b.resolveProject(b.config(), first)
+	return err != nil
+}
+
 func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessage, spec *structuredInitSpec) string {
+	return b.runInitPlan(ctx, msg, spec, nil)
+}
+
+func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec *structuredInitSpec, draft *contextDraft) string {
 	cfg := b.config()
 
 	if spec.invalid != "" {
@@ -259,6 +300,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		if err != nil {
 			return "❌ " + err.Error() + "，未修改群配置。"
 		}
+		if p.repo != "" && projectBindingKey(p.repo) != projectBindingKey(repoPath) {
+			return "仓库别名指向已变化，请重新核对项目。"
+		}
 		if err := seen.add(repoPath, p.branch); err != nil {
 			return "❌ " + p.alias + " " + err.Error() + "未修改群配置。"
 		}
@@ -283,7 +327,26 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	}
 
 	if spec.preview {
-		return spec.formatPreview(targetRole, selection)
+		spec.projects = resolvedProjects
+		if draft != nil && draft.open && mode != "" && spec.agentRaw == "" && !b.engine.Capabilities(b.effectiveAgent(draft.group, msg.BotName)).SupportsNativeGroup {
+			return "当前引擎不支持原生群模式，请先用 /agent 切换。"
+		}
+		if draft == nil {
+			preview := spec.formatPreview(targetRole, selection)
+			if msg.ChatType != "group" {
+				return preview
+			}
+			var err error
+			draft, err = b.newDraft(msg, true)
+			if err != nil {
+				return "无法读取本群设置。"
+			}
+			return b.rememberDraft(msg, draft, *spec, preview)
+		}
+		return b.rememberDraft(msg, draft, *spec, draft.preview(spec, detectedEnv))
+	}
+	if draft != nil && draft.keepBindings {
+		return b.commitBackground(ctx, msg, draft, detectedEnv)
 	}
 	if _, err := b.ws.EnsureGroupLayout(msg.ChatID); err != nil {
 		return "创建群目录失败：" + err.Error()
@@ -358,6 +421,10 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		room.mu.Unlock()
 		return "初始化已取消或权限已变化，未修改群配置。"
 	}
+	if draft != nil && (!draft.ownedBy(msg) || !draft.current(b, msg.ChatID)) {
+		room.mu.Unlock()
+		return draftChanged
+	}
 	// Preserve the legacy first-time "/init <群名>" shortcut only when it
 	// cannot overwrite an existing room or a binding created concurrently.
 	if spec.groupLabel {
@@ -381,7 +448,11 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		return reply + " 原有项目和背景已保留。"
 	}
 	previous := projects(g)
-	g.Enabled = true
+	prior := contextRevision(cfg, g, b.ws.ReadContext(msg.ChatID))
+	if draft != nil {
+		prior = draft.prior
+	}
+	g.Enabled = g.Enabled || draft == nil || draft.open
 	g.RepoAlias = ""
 	g.RepoOriginPath = ""
 	g.Branch = ""
@@ -436,10 +507,10 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		Background: spec.background,
 		Role:       g.Role,
 	})
-	if err := b.ws.CommitContext(msg.ChatID, ctxMD, func(hash string) error {
-		g.ContextHash = hash
-		return b.replaceWorkspace(g)
-	}); err != nil {
+	if draft != nil && draft.rollback != nil {
+		ctxMD = draft.rollback.Text
+	}
+	if err := b.saveContext(g, ctxMD, prior, true); err != nil {
 		room.mu.Unlock()
 		return "保存群配置失败：" + err.Error()
 	}
@@ -455,6 +526,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	}
 
 	var summary strings.Builder
+	if draft != nil && !draft.open {
+		return "✅ 本群背景和项目绑定已更新，开关状态保持不变。用 /project list 和 /context 查看。"
+	}
 	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
 	if mode != "" {
 		summary.WriteString("⚠️ " + mode.Notice() + "\n")

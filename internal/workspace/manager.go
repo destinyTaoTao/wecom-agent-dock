@@ -414,7 +414,15 @@ func (m *Manager) WriteContext(chatID, content string) (string, error) {
 // CommitContext compensates a failed database commit while the caller
 // holds its per-chat write lock. Never overwrite an intervening manual edit.
 func (m *Manager) CommitContext(chatID, content string, commit func(hash string) error) error {
-	return m.commitNote(chatID, m.ContextFile(chatID), func(string) (string, error) {
+	return m.CommitContextIfCurrent(chatID, content, nil, commit)
+}
+
+// CommitContextIfCurrent rejects a manual edit made since the preview.
+func (m *Manager) CommitContextIfCurrent(chatID, content string, expected *string, commit func(hash string) error) error {
+	return m.commitNote(chatID, m.ContextFile(chatID), func(before string) (string, error) {
+		if expected != nil && strings.TrimSpace(before) != *expected {
+			return "", errors.New("群背景已变化，请重新预览")
+		}
 		content = strings.TrimSpace(content)
 		if content != "" {
 			content += "\n"

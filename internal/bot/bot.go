@@ -725,7 +725,18 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	// valid /exec turns receive a single-use authorization and a separate audit entry.
 	adminElevated := false
 	elevatedMode := ""
-	if cmd, ok := parseCommand(msg.Text); ok && cmd.name == "/exec" {
+	longTurn := false
+	if cmd, ok := parseCommand(msg.Text); ok && cmd.name == "/long" {
+		// A single ordinary question, never a second command dispatch.
+		_, shortcut := parseCommand(cmd.arg)
+		_, reset := extractInlineReset(cmd.arg)
+		if cmd.arg == "" || shortcut || reset || cmd.arg == "继续" || strings.HasPrefix(cmd.arg, "/") || strings.HasPrefix(cmd.arg, "／") {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "用法：/long <question>，请直接输入问题，不能嵌套命令。")
+			return
+		}
+		longTurn = true
+		msg.Text = cmd.arg
+	} else if ok && cmd.name == "/exec" {
 		instr, rejectReply, validExec := b.validateExecCommand(msg, cmd.arg, isAdmin)
 		if !validExec {
 			msg.Admitted()
@@ -746,7 +757,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		adminElevated = true
 		elevatedMode = "exec"
 		msg.Text = instr
-	} else if ok && (!msg.HasMedia() || cmd.name == "/review" || cmd.name == "/feedback" || cmd.name == "/doc" || cmd.name == "/pin" || cmd.name == "/auth" || cmd.name == "/takeover" || cmd.name == "/grant" || cmd.name == "/revoke") {
+	} else if ok && (!msg.HasMedia() || isStateChangingCommand(cmd) || cmd.name == "/doc" || cmd.name == "/takeover") {
 		if !isGroup && !b.allowDM(msg.UserID, isAdmin) && cmd.name != "/pair" && cmd.name != "/whoami" && cmd.name != "/help" {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前私聊未授权。")
 			return
@@ -785,6 +796,9 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	if window != nil {
 		if !b.IsAdmin(msg.UserID) || !b.config().AdminGroupTakeover {
 			b.deactivateTakeover(msg.ChatID, msg.UserID)
+		} else if longTurn {
+			b.quickReply(ctx, tr, msg.ReplyCtx, "接管期间不能使用 /long。请先发 /takeover off 退出接管。")
+			return
 		} else if msg.FromVoice || msg.HasQuote || msg.HasMedia() {
 			rejectReply := "⚠️ 当前处于管理员接管模式，高权执行仅限文字直发，已拒绝语音、引用或附件消息。如需普通排查请先发送 `/takeover off`。"
 			msg.Admitted()
@@ -857,7 +871,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	if !adminElevated {
 		if raw, ok := b.batches.LoadAndDelete(batchKey); ok {
 			batch := raw.(*pendingMedia)
-			if !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && msg.Text != "" && !strings.HasPrefix(msg.Text, "/") && !strings.HasPrefix(msg.Text, "／") && msg.Text != "继续" && batch.epoch == g.Epoch && time.Now().Before(batch.until) {
+			if !longTurn && !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && msg.Text != "" && !strings.HasPrefix(msg.Text, "/") && !strings.HasPrefix(msg.Text, "／") && msg.Text != "继续" && batch.epoch == g.Epoch && time.Now().Before(batch.until) {
 				if batch.offer(msg.Text) {
 					b.quickReply(ctx, tr, msg.ReplyCtx, "已合并到上一条附件。")
 					return
@@ -903,7 +917,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	}
 
 	cfg := b.config()
-	queueTimeout := time.Duration(cfg.Concurrency.TurnTimeoutSeconds) * time.Second
+	queueTimeout := time.Duration(admittedCfg.Concurrency.QueueTimeoutSeconds) * time.Second
 	handled = true
 	if adminElevated {
 		nativeMode = ""
@@ -942,7 +956,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 				_, _ = stream.Finish(context.Background(), "审计暂不可用，未调用模型，请稍后重试。")
 				return
 			}
-			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, adminElevated, elevatedMode, authorizationID, admittedCfg, nativeMode)
+			b.executeTurn(slotCtx, log, msg, g, capturedEpoch, effAgent, batch, stream, audit, startedAt, isAdmin, forceFresh, longTurn, adminElevated, elevatedMode, authorizationID, admittedCfg, nativeMode)
 		},
 	)
 

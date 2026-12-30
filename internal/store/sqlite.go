@@ -475,6 +475,28 @@ func (s *Store) UpsertGroup(g *Group) error { return s.SaveGroup(g, false) }
 
 // SaveGroup makes project changes and session invalidation indivisible.
 func (s *Store) SaveGroup(g *Group, clear bool) error {
+	return s.SaveGroupWithRevision(g, clear, nil)
+}
+
+// A revision deliberately excludes the access list, privileges, threads and
+// worktree directories. Rebinding must go through current repository checks.
+type ContextRevision struct {
+	At        int64
+	Text, Env string
+	Projects  []Project
+}
+
+func (s *Store) ContextHistory(chat string) ([]ContextRevision, error) {
+	raw, err := s.GetKV("context-history:" + chat)
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	var versions []ContextRevision
+	err = json.Unmarshal([]byte(raw), &versions)
+	return versions, err
+}
+
+func (s *Store) SaveGroupWithRevision(g *Group, clear bool, prior *ContextRevision) error {
 	now := time.Now().Unix()
 	if g.CreatedAt == 0 {
 		g.CreatedAt = now
@@ -535,6 +557,27 @@ func (s *Store) SaveGroup(g *Group, clear bool) error {
 	}
 	if _, err = tx.Exec("INSERT OR REPLACE INTO group_options(chat_id,allowlist,projects,default_env,effort) VALUES(?,?,?,?,?)", g.ChatID, g.Allowlist || len(g.AllowedUsers) > 0, string(raw), strings.TrimSpace(g.DefaultEnv), g.Effort); err != nil {
 		return err
+	}
+	if prior != nil {
+		key := "context-history:" + g.ChatID
+		var previous string
+		var history []ContextRevision
+		err = tx.QueryRow("SELECT value FROM kv_state WHERE key=?", key).Scan(&previous)
+		if err == nil {
+			if err = json.Unmarshal([]byte(previous), &history); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		history = append([]ContextRevision{*prior}, history[:min(4, len(history))]...)
+		data, err := json.Marshal(history)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT OR REPLACE INTO kv_state(key,value,updated_at) VALUES(?,?,?)", key, string(data), now); err != nil {
+			return err
+		}
 	}
 	if clear {
 		for _, q := range []string{"DELETE FROM sessions WHERE chat_id=?", "DELETE FROM turn_recovery WHERE chat_id=?", "INSERT OR IGNORE INTO archived_reply_ids SELECT stream_id FROM recent_replies WHERE chat_id=?"} {

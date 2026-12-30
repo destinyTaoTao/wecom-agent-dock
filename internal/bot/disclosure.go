@@ -43,7 +43,11 @@ func (f *replyCredentials) configure(cfg *config.Config, live map[string]botRunt
 	next := &credentialSources{keep: 30 * time.Minute}
 	if cfg != nil {
 		next.agents = cfg.Agents
-		next.keep = max(next.keep, time.Duration(cfg.Concurrency.TurnTimeoutSeconds)*time.Second+3*time.Minute)
+		// A queued question can still echo an old value after /long or a
+		// longer configured turn. Include the proactive delivery window.
+		run := max(config.LongTurnTimeoutSec, cfg.Concurrency.TurnTimeoutSeconds)
+		seconds := int64(cfg.Concurrency.QueueTimeoutSeconds) + int64(run) + 180
+		next.keep = time.Duration(min(seconds, config.MaxTimeoutSec)) * time.Second
 		for _, bc := range cfg.Bots {
 			values = append(values, bc.BotID, bc.BotSecret)
 		}

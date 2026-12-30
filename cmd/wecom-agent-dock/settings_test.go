@@ -44,6 +44,8 @@ func TestSettingsShowAndChange(t *testing.T) {
 	for _, setting := range [][]string{
 		{"default_role", "oops"}, {"default_agent", "typo"}, {"default_agent", ""}, {"bots.0.bot_secret", "overwrite"},
 		{"sync.ttl_minutes", "-1"}, {"sync.ttl_minutes", "9223372036854775807"}, {"project_root", home},
+		{"concurrency.queue_timeout_seconds", "0"}, {"concurrency.turn_timeout_seconds", "-1"},
+		{"concurrency.turn_timeout_seconds", "9223372036854775807"},
 		{"project_root", config.DefaultConfig().DataDir}, {"dm_policy", "typo"}, {"dm_policy", "allowlist"}, {"group_mode", "full"},
 	} {
 		call("y\n", true, "config", "set", "-config", path, setting[0], setting[1])
@@ -57,17 +59,25 @@ func TestSettingsShowAndChange(t *testing.T) {
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	out := call("2\nqa\n4\n"+root+"\n5\n0\n\ny\n", false, "configure", "-config", path)
+	out := call("2\nqa\n4\n"+root+"\n5\n0\n7\n1200\n8\n150\n\ny\n", false, "configure", "-config", path)
 	cfg, err := config.Load(path)
 	if err != nil || cfg.DefaultRole != "qa" || cfg.ProjectRoot != root || cfg.Sync.TTLMinutes != 0 || cfg.GroupMode != "restricted" {
 		t.Fatalf("multi-edit failed: %v", err)
 	}
-	for _, expected := range []string{"已保存配置文件", "/role default", "/reload", "/project scan", "仅手动 /sync"} {
+	if cfg.Concurrency.TurnTimeoutSeconds != 1200 || cfg.Concurrency.QueueTimeoutSeconds != 150 {
+		t.Fatal("timeouts were not saved together")
+	}
+	for _, expected := range []string{"已保存配置文件", "/role default", "/reload", "/project scan", "仅手动 /sync", "执行 1200 秒", "排队 150 秒"} {
 		if !strings.Contains(out, expected) {
 			t.Errorf("missing %q", expected)
 		}
 	}
 	call("y\n", false, "config", "set", "-config", path, "sync.ttl_minutes", "15")
+	call("y\n", false, "config", "set", "-config", path, "concurrency.turn_timeout_seconds", "1600")
+	call("y\n", false, "config", "set", "-config", path, "concurrency.queue_timeout_seconds", "240")
+	if cfg, err := config.Load(path); err != nil || cfg.Concurrency.TurnTimeoutSeconds != 1600 || cfg.Concurrency.QueueTimeoutSeconds != 240 {
+		t.Fatal("individual timeout changes did not persist")
+	}
 	saved, _ := os.ReadFile(path)
 	if !bytes.Contains(saved, []byte("ttl_minutes: 15")) || !bytes.Contains(saved, []byte("# role")) || !bytes.Contains(saved, []byte("fake-demo-secret")) {
 		t.Fatal("unexpected contents after single change")

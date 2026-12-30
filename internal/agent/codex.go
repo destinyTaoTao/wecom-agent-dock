@@ -47,6 +47,7 @@ func (a *CodexAdapter) DisplayName() string { return "Codex" }
 
 func (a *CodexAdapter) Capabilities() Capabilities {
 	return Capabilities{
+		SupportsDraft:        true,
 		NativeSystemPrompt:   false,
 		NativeImages:         true,
 		NativeFiles:          false,
@@ -83,6 +84,9 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 		}
 	} else if req.scoped() {
 		args = append(args, "--ignore-rules", "--strict-config")
+		if req.draftRoot != "" {
+			args = append(args, "--ephemeral", "--sandbox", "read-only")
+		}
 		if !isResume {
 			args = append(args, "--no-subagents")
 		}
@@ -193,6 +197,9 @@ func (a *CodexAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Eve
 		}
 	}
 	req.addMCPEnv(overrides)
+	if err := req.isolateDraftEnv(overrides, req.WorkDir); err != nil {
+		return nil, err
+	}
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
 		Restricted:      req.scoped(),
 		Binary:          cfg.Binary,
@@ -228,6 +235,13 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 			return false
 		}
 		kind, _ := evt["type"].(string)
+		if kind == "item.started" || kind == "item.completed" {
+			item, _ := evt["item"].(map[string]any)
+			switch item["type"] {
+			case "tool_call", "custom_tool_call", "function_call", "mcp_tool_call", "mcp_tool", "command_execution", "web_search", "file_change":
+				res.observedTool = true
+			}
+		}
 		switch kind {
 		case "thread.started":
 			if tid, ok := evt["thread_id"].(string); ok && tid != "" {

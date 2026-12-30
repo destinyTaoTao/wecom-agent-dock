@@ -34,6 +34,9 @@ var knownCommands = map[string]string{
 	"/pair":     "/pair",
 	"/配对":       "/pair",
 	"/init":     "/init",
+	"/confirm":  "/confirm",
+	"/cancel":   "/cancel",
+	"/long":     "/long",
 	"/初始化":      "/init",
 	"/on":       "/on",
 	"/开启":       "/on",
@@ -200,6 +203,8 @@ func splitFirstToken(text string) (string, string) {
 
 func isAdminOnlyCommand(name string) bool {
 	switch name {
+	case "/confirm", "/cancel":
+		return true
 	case "/review", "/auth", "/member", "/project", "/init", "/on", "/off", "/sync", "/context", "/pin", "/agent", "/role", "/env", "/reload", "/dir", "/allow", "/deny", "/stats", "/exec", "/takeover", "/grant", "/revoke", "/grants":
 		return true
 	default:
@@ -209,6 +214,8 @@ func isAdminOnlyCommand(name string) bool {
 
 func isStateChangingCommand(cmd parsedCmd) bool {
 	switch cmd.name {
+	case "/confirm", "/cancel":
+		return true
 	case "/review", "/feedback", "/auth", "/member", "/project", "/on", "/off", "/sync", "/pin", "/reload", "/allow", "/deny", "/reset", "/stop", "/pair", "/exec", "/grant", "/revoke":
 		return true
 	case "/init":
@@ -266,7 +273,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		if !isAdmin {
 			return "🔒 该指令仅管理员可用。"
 		}
-		if msg.FromVoice || msg.HasQuote {
+		if msg.FromVoice || msg.HasQuote || msg.HasMedia() {
 			return "⚠️ 为避免误操作，管理指令请直接发送文字，不要使用语音或引用消息。"
 		}
 		summary, err := b.reloadConfig(msg.UserID)
@@ -358,6 +365,20 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleGrantCommand(msg, cmd.arg)
 	case "/project":
 		return b.handleProject(ctx, msg, cmd.arg)
+	case "/confirm", "/cancel":
+		return b.resolveDraft(ctx, msg, cmd)
+	case "/context":
+		if isGroup {
+			sub, rest := splitFirstToken(cmd.arg)
+			switch strings.ToLower(sub) {
+			case "history", "rollback":
+				return b.contextHistory(ctx, msg, strings.ToLower(sub), rest)
+			case "", "set", "show", "append", "clear":
+				// Literal edits retain the original, zero-token command path.
+			default:
+				return b.proposeContext(ctx, msg, cmd.arg, false)
+			}
+		}
 	case "/init":
 		return b.handleInitCommand(ctx, msg, cmd.arg)
 	case "/sync":
@@ -427,6 +448,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	}
 	out.WriteString("\n**追问和进度**\n")
 	out.WriteString("- `/new <question>` 换话题，`/reset` 清空自己的会话\n")
+	out.WriteString("- `/long <question>` 单次长任务，最长 60 分钟，仍可用 `/stop` 取消\n")
 	out.WriteString("- `/stop` 停止自己的任务，`/last` 重发最近答案，`/continue` 续接未完成的排查\n")
 	out.WriteString("- `/status` 看当前项目和引擎，`/whoami` 查权限，`/faq` 看结论，`/doc` 看文档\n")
 	if isGroup {
@@ -439,9 +461,12 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	if isGroup {
 		out.WriteString("- `/init` 开群，`/init orders main` 绑定分支，`/init template` 查看多项目示例\n")
 		out.WriteString("- 也可发 `/init 绑定 orders 的 main 和 dev 分支，角色测试`，核对预览再确认\n")
+		out.WriteString("- `/init ai <description>` 让 Agent 整理开群方案，`/context <request>` 整理背景，`/confirm` 保存，`/cancel` 放弃\n")
+		out.WriteString("- `/context history` 查看历史，`/context rollback [n]` 预览恢复\n")
 	}
 	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
 	out.WriteString("- `/project list` 查看绑定，`/project add <repo> <branch>` 追加分支，`/env <name|clear>` 设环境\n")
+	out.WriteString("- `/project describe <repo> [notes]` 整理项目说明，`/project describe confirm` 确认共享\n")
 	if cfg := b.config(); cfg == nil || cfg.Sync.TTLMinutes > 0 {
 		out.WriteString("- 指定分支到期后随提问自动同步，需立即刷新时发 `/sync`\n")
 	} else {
@@ -576,14 +601,20 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 	}
 
 	sub, rest := splitFirstToken(arg)
+	old := b.ws.ReadContext(msg.ChatID)
 	var content string
 	switch strings.ToLower(sub) {
+	case "show":
+		return "用法：/context show"
 	case "set":
 		if rest == "" {
 			return "用法：/context set <text>"
 		}
 		content = rest
 	case "clear":
+		if rest != "" {
+			return "用法：/context clear"
+		}
 	default:
 		addition := arg
 		if strings.EqualFold(sub, "append") {
@@ -592,12 +623,9 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 			}
 			addition = rest
 		}
-		content = strings.TrimSpace(b.ws.ReadContext(msg.ChatID) + "\n\n" + addition)
+		content = strings.TrimSpace(old + "\n\n" + addition)
 	}
-	err = b.ws.CommitContext(msg.ChatID, content, func(hash string) error {
-		g.ContextHash = hash
-		return b.store.UpsertGroup(g)
-	})
+	err = b.saveContext(g, content, contextRevision(b.config(), g, old), false)
 	if err != nil {
 		return "保存群背景失败：" + err.Error()
 	}

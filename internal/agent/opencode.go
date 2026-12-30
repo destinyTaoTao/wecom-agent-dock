@@ -45,6 +45,7 @@ func (a *OpenCodeAdapter) DisplayName() string { return "OpenCode" }
 
 func (a *OpenCodeAdapter) Capabilities() Capabilities {
 	return Capabilities{
+		SupportsDraft:        true,
 		NativeSystemPrompt:   false,
 		NativeImages:         true,
 		NativeFiles:          true,
@@ -61,12 +62,16 @@ func (a *OpenCodeAdapter) Check(ctx context.Context) CheckStatus {
 
 func openCodeVersion(ctx context.Context, binary string) CheckStatus {
 	st := CheckBinaryVersion(ctx, "opencode", binary)
-	version := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(st.Version)), "opencode ")
-	if st.Available && !strings.HasPrefix(strings.TrimPrefix(version, "v"), "2.") {
+	if st.Available && !openCodeV2(st.Version) {
 		st.Available = false
 		st.Error = "受限会话需要支持 permissions 规则的 OpenCode v2。"
 	}
 	return st
+}
+
+func openCodeV2(raw string) bool {
+	version := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "opencode ")
+	return strings.HasPrefix(strings.TrimPrefix(version, "v"), "2.")
 }
 
 func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
@@ -150,9 +155,12 @@ func (a *OpenCodeAdapter) buildEnv(req TurnRequest) (string, map[string]string, 
 		if err != nil {
 			return "", nil, err
 		}
-		content, err := openCodeScopedConfig(req.ReadOnlyMCP[localServer])
-		if err != nil {
-			return "", nil, err
+		content := `{"permissions":[{"action":"*","resource":"*","effect":"deny"}],"share":"disabled","update":"disable"}`
+		if req.draftRoot == "" {
+			content, err = openCodeScopedConfig(req.ReadOnlyMCP[localServer])
+			if err != nil {
+				return "", nil, err
+			}
 		}
 		overrides = map[string]string{
 			"HOME": home, "USERPROFILE": home, "PWD": work,
@@ -173,7 +181,7 @@ func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit 
 		return nil, errors.New("当前引擎不支持本机原生群模式")
 	}
 	cfg := a.getConfig()
-	if req.scoped() {
+	if req.scoped() && req.draftRoot == "" {
 		// V1 and V2 have different permission semantics. Never run a scoped
 		// turn when the binary cannot interpret the V2 default-deny policy.
 		if st := openCodeVersion(ctx, cfg.Binary); !st.Available {
@@ -190,6 +198,16 @@ func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit 
 	work, overrides, err := a.buildEnv(req)
 	if err != nil {
 		return nil, err
+	}
+	if req.draftRoot != "" {
+		if err := req.isolateDraftEnv(overrides, work); err != nil {
+			return nil, err
+		}
+		// Even a version probe must not inherit the ordinary CLI home.
+		version, err := runBoundedLookup(ctx, cfg.Binary, work, []string{"--version"}, req.droppedEnvVars(), overrides)
+		if err != nil || !openCodeV2(version) {
+			return nil, errDraftUnavailable
+		}
 	}
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
 		Restricted:      req.scoped(),
@@ -293,6 +311,7 @@ func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*
 				}
 			}
 		case "tool_use":
+			res.observedTool = true
 			if part != nil {
 				toolName, _ := part["tool"].(string)
 				res.recordTool(toolName)

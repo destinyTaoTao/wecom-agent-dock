@@ -752,7 +752,7 @@ func TestTrustedGroupModeWiring(t *testing.T) {
 	}
 }
 
-// P2-04: A queued turn whose queue wait exceeds TurnTimeoutSeconds must exit the
+// P2-04: A queued turn whose queue wait exceeds QueueTimeoutSeconds must exit the
 // queue and notify the user immediately even while the preceding turn is still running.
 func TestQueueTimeoutExitsWhilePrecedingTurnStillRunning(t *testing.T) {
 	aStarted := make(chan struct{})
@@ -788,7 +788,8 @@ func TestQueueTimeoutExitsWhilePrecedingTurnStillRunning(t *testing.T) {
 	}, func(c *config.Config) {
 		c.Concurrency.MaxGlobal = 1
 		c.Concurrency.MaxPerGroup = 1
-		c.Concurrency.TurnTimeoutSeconds = 1
+		c.Concurrency.QueueTimeoutSeconds = 1
+		c.Concurrency.TurnTimeoutSeconds = 3
 	})
 
 	sendMsg(b, tr, "g-qt", "group", "admin1", "qt-init", "/init", "")
@@ -816,11 +817,11 @@ func TestQueueTimeoutExitsWhilePrecedingTurnStillRunning(t *testing.T) {
 	}
 	waitQueued(1)
 
-	go func() { defer close(cDone); sendMsg(b, trC, "g-qt", "group", "carol", "qt-c", "task-C", "") }()
+	go func() { defer close(cDone); sendMsg(b, trC, "g-qt", "group", "carol", "qt-c", "/long task-C", "") }()
 	waitQueued(2)
 
 	// Release A around 450ms so B gets the slot with plenty of queue margin,
-	// giving B a fresh 1s execution budget (~1450ms wall clock) while C's 1s
+	// giving B a fresh 3s execution budget while the /long request's 1s
 	// queue deadline (~1000ms wall clock) MUST fire while B is still actively running!
 	time.Sleep(450 * time.Millisecond)
 	close(aRelease)
@@ -867,7 +868,7 @@ func TestQueueTimeoutExitsWhilePrecedingTurnStillRunning(t *testing.T) {
 	<-aDone
 	<-bDone
 
-	if bRemaining < 700*time.Millisecond {
+	if bRemaining < 2700*time.Millisecond {
 		t.Fatalf("task B execution budget was eaten by queue wait: %v", bRemaining)
 	}
 	if calls := adp.snapshotCalls(); len(calls) != 2 {

@@ -18,6 +18,7 @@ var ErrOutcomeUnknown = errors.New("执行结果未确认，请先核对工具�
 // Capabilities declares what an Agent CLI adapter natively supports so upper
 // layers (bot/prompt composer) never branch on concrete CLI names.
 type Capabilities struct {
+	SupportsDraft        bool // accepts isolated one-shot text only, without tools
 	NativeSystemPrompt   bool // supports dedicated system-prompt flag/file
 	NativeImages         bool // accepts image paths via CLI flags (--image / --file)
 	NativeFiles          bool // accepts file paths via CLI flags (--file)
@@ -61,6 +62,7 @@ type TokenUsage struct {
 
 // TurnRequest is the high-level, CLI-agnostic request passed by bot to Engine.
 type TurnRequest struct {
+	draftRoot            string            // set only by Engine.Draft, never by chat or configuration
 	NativeMode           config.NativeMode // explicit local group policy, never sourced from message text
 	ReadOnlyMCP          map[string]config.ReadOnlyServer
 	DropEnvVars          []string // env var names only (never values) stripped from scoped CLI subprocesses
@@ -107,6 +109,7 @@ type TurnResult struct {
 	WarmHit                              bool // true when served by a reused warm session process
 	ForcedExit                           bool // confirmed answer, but the CLI hung during shutdown
 	confirmedResult                      bool // explicit successful terminal event with nonempty content
+	observedTool                         bool // includes incomplete events without a usable audit ID
 }
 
 type CheckStatus struct {

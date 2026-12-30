@@ -570,6 +570,10 @@ func (r *TurnRequest) guardScopedTools(source string) (func(), error) {
 	return r.guardSessionTools(source, nil)
 }
 func (r *TurnRequest) guardSessionTools(source string, active *turnResources) (func(), error) {
+	if r.draftRoot != "" {
+		r.ReadOnlyMCP = nil
+		return func() {}, nil
+	}
 	if r.nativeGroup() {
 		// Also protect direct adapter invocations from injecting a second MCP config.
 		r.ReadOnlyMCP = nil

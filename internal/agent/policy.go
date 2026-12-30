@@ -108,12 +108,15 @@ func (r TurnRequest) privateHomePath(kind string) string {
 
 // Keep credentials out of the group workspace. Link the login only, never the desktop configuration.
 func (r TurnRequest) privateHome(kind, auth, source string) (string, error) {
-	if !filepath.IsAbs(r.GroupDir) || r.SessionKey == "" {
+	base := filepath.Dir(filepath.Dir(r.GroupDir))
+	dir := r.privateHomePath(kind)
+	if r.draftRoot != "" {
+		base, dir = r.draftRoot, filepath.Join(r.draftRoot, kind)
+	} else if !filepath.IsAbs(r.GroupDir) || r.SessionKey == "" {
 		return "", errors.New("缺少隔离会话目录")
 	}
-	dir := r.privateHomePath(kind)
 	dst := filepath.Join(dir, auth)
-	if err := manageddir.Ensure(filepath.Dir(filepath.Dir(r.GroupDir)), filepath.Dir(dst)); err != nil {
+	if err := manageddir.Ensure(base, filepath.Dir(dst)); err != nil {
 		return "", err
 	}
 	if !filepath.IsAbs(source) {
@@ -917,7 +920,10 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 			fmt.Fprintf(&b, "model = %q\n", inheritedModel)
 		}
 	}
-	b.WriteString("default_permissions = \"group_read\"\napproval_policy = \"never\"\nweb_search = \"disabled\"\nproject_doc_max_bytes = 0\n")
+	if r.draftRoot == "" {
+		b.WriteString("default_permissions = \"group_read\"\n")
+	}
+	b.WriteString("approval_policy = \"never\"\nweb_search = \"disabled\"\nproject_doc_max_bytes = 0\n")
 	if err := writeDisabledHostSkills(&b, user, dir, mirroredSkills); err != nil {
 		return "", err
 	}
@@ -927,6 +933,10 @@ func (r TurnRequest) codexHome(source string) (string, error) {
 		// The non-interactive Windows sandbox cannot use deny-read rules.
 		// The structured read tools enforce paths independently of the CLI.
 		b.WriteString("[windows]\nsandbox = \"unelevated\"\n")
+	}
+	if r.draftRoot != "" {
+		// No project directories, host MCPs or additional permissions.
+		return dir, writeFileIfChanged(filepath.Join(dir, "config.toml"), []byte(b.String()), 0600)
 	}
 	b.WriteString("[permissions.group_read.network]\nenabled = false\n[permissions.group_read.filesystem]\n\":root\" = \"read\"\n")
 	// Reject sensitive personal/bot roots as working directories on all OSes.

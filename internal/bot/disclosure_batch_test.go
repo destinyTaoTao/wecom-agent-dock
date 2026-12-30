@@ -97,3 +97,21 @@ func TestResultMetadataRetainsRotationDuringReload(t *testing.T) {
 		t.Fatal("an expired value should leave the matcher without affecting the others")
 	}
 }
+
+func TestRotatedCredentialsCoverQueuedLongTurns(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	for _, seconds := range []int{600, 5400} {
+		cfg := config.DefaultConfig()
+		cfg.Concurrency.QueueTimeoutSeconds = 900
+		cfg.Concurrency.TurnTimeoutSeconds = seconds
+		t.Setenv("CLI_REFRESH_TOKEN", "marker-original")
+		filter := credentialFilter(cfg, nil)
+		before := time.Now()
+		t.Setenv("CLI_REFRESH_TOKEN", "marker-updated")
+		filter.configure(config.DefaultConfig(), nil)
+		want := before.Add(time.Duration(max(seconds, 3600))*time.Second + 15*time.Minute + 3*time.Minute)
+		if filter.known["marker-original"].Before(want) {
+			t.Fatalf("credential protection ends before queue, execution and delivery for %ds", seconds)
+		}
+	}
+}

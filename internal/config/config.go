@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -23,7 +25,10 @@ const (
 	DefaultMaxGlobal               = 5
 	DefaultMaxPerGroup             = 5
 	DefaultMaxQueuePerUser         = 3
-	DefaultTurnTimeoutSec          = 600
+	DefaultQueueTimeoutSec         = 600
+	DefaultTurnTimeoutSec          = 1800
+	LongTurnTimeoutSec             = 3600
+	MaxTimeoutSec                  = math.MaxInt64 / int64(time.Second)
 	DefaultRateLimitPerMin         = 6
 	DefaultSyncTTLMinutes          = 5
 	DefaultCleanupTmpDays          = 7
@@ -101,6 +106,7 @@ type ConcurrencyConfig struct {
 	MaxGlobal               int `yaml:"max_global"`
 	MaxPerGroup             int `yaml:"max_per_group"`
 	MaxQueuePerUser         int `yaml:"max_queue_per_user"`
+	QueueTimeoutSeconds     int `yaml:"queue_timeout_seconds"`
 	TurnTimeoutSeconds      int `yaml:"turn_timeout_seconds"`
 	RateLimitPerMin         int `yaml:"rate_limit_per_min"`
 	ProgressIntervalSeconds int `yaml:"progress_interval_seconds"`
@@ -228,6 +234,7 @@ func DefaultConfig() *Config {
 			MaxGlobal:               DefaultMaxGlobal,
 			MaxPerGroup:             DefaultMaxPerGroup,
 			MaxQueuePerUser:         DefaultMaxQueuePerUser,
+			QueueTimeoutSeconds:     DefaultQueueTimeoutSec,
 			TurnTimeoutSeconds:      DefaultTurnTimeoutSec,
 			RateLimitPerMin:         DefaultRateLimitPerMin,
 			ProgressIntervalSeconds: DefaultProgressInterval,
@@ -395,7 +402,10 @@ func (c *Config) ApplyDefaults() {
 	if c.Concurrency.MaxQueuePerUser <= 0 {
 		c.Concurrency.MaxQueuePerUser = DefaultMaxQueuePerUser
 	}
-	if c.Concurrency.TurnTimeoutSeconds <= 0 {
+	if c.Concurrency.QueueTimeoutSeconds == 0 {
+		c.Concurrency.QueueTimeoutSeconds = DefaultQueueTimeoutSec
+	}
+	if c.Concurrency.TurnTimeoutSeconds == 0 {
 		c.Concurrency.TurnTimeoutSeconds = DefaultTurnTimeoutSec
 	}
 	if c.Concurrency.RateLimitPerMin <= 0 {
@@ -698,6 +708,12 @@ func (c *Config) ValidateForRun() error {
 		if !strings.Contains(pattern, "{name}") || !filepath.IsLocal(pattern) {
 			return errors.New("config: repo_patterns requires relative paths containing {name}")
 		}
+	}
+	if n := c.Concurrency.QueueTimeoutSeconds; n < 0 || int64(n) > MaxTimeoutSec {
+		return errors.New("config: invalid concurrency.queue_timeout_seconds")
+	}
+	if n := c.Concurrency.TurnTimeoutSeconds; n < 0 || int64(n) > MaxTimeoutSec {
+		return errors.New("config: invalid concurrency.turn_timeout_seconds")
 	}
 	if n := c.Concurrency.BackgroundAfterSeconds; n < 0 || n > 540 {
 		return errors.New("config: background_after_seconds 必须在 1~540 秒之间，0 使用默认值")

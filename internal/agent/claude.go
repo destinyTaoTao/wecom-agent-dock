@@ -54,6 +54,7 @@ func (a *ClaudeAdapter) DisplayName() string { return "Claude Code" }
 
 func (a *ClaudeAdapter) Capabilities() Capabilities {
 	return Capabilities{
+		SupportsDraft:        true,
 		NativeSystemPrompt:   true,
 		NativeImages:         false, // Scoped turns use dock_read for this message’s images.
 		NativeFiles:          false,
@@ -104,7 +105,12 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 			args = append(args, "--dangerously-skip-permissions")
 		}
 	} else if req.scoped() {
-		args = append(args, "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", strings.Join(req.claudeReadTools(), ","))
+		args = append(args, "--strict-mcp-config", "--permission-mode", "dontAsk", "--permission-prompts", "none")
+		if req.draftRoot != "" {
+			args = append(args, "--tools", "", "--no-session-persistence")
+		} else {
+			args = append(args, "--tools", strings.Join(req.claudeReadTools(), ","))
+		}
 		if req.restricted() {
 			args = append(args, "--restricted", "--disable-slash-commands")
 		} else {
@@ -112,7 +118,9 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 			// user settings and never run project hooks or ambient plugins.
 			args = append(args, "--setting-sources", "user", "--settings", "{\"disableAllHooks\":true,\"permissions\":{\"blockReadsOutsideWorkingDirectories\":true}}")
 		}
-		args = append(args, req.claudeMCPArgs(mcpFile)...)
+		if req.draftRoot == "" {
+			args = append(args, req.claudeMCPArgs(mcpFile)...)
+		}
 	} else {
 		if permMode == "" {
 			permMode = "dontAsk"
@@ -264,6 +272,9 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 		if err != nil {
 			return nil, err
 		}
+	}
+	if err := req.isolateDraftEnv(env, req.WorkDir); err != nil {
+		return nil, err
 	}
 	mcpFile := ""
 	if len(req.ReadOnlyMCP) > 0 {
@@ -1833,6 +1844,7 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 		case "content_block_start":
 			if cb, _ := ev["content_block"].(map[string]any); cb != nil {
 				if cb["type"] == "tool_use" {
+					d.res.observedTool = true
 					toolID, _ := cb["id"].(string)
 					d.closeActiveStreamRun(true, toolID)
 					if toolID != "" {
@@ -1886,6 +1898,8 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 			if part["type"] != "tool_result" {
 				continue
 			}
+			// A result alone disqualifies a draft, even without a matching call to count.
+			d.res.observedTool = true
 			hasToolResult = true
 			id, _ := part["tool_use_id"].(string)
 			if !d.pendingTools[id] {
@@ -1985,6 +1999,7 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 					}
 					switch cm["type"] {
 					case "tool_use":
+						d.res.observedTool = true
 						toolID, _ := cm["id"].(string)
 						duplicateTool := false
 						if toolID != "" {

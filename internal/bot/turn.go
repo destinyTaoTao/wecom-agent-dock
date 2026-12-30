@@ -48,6 +48,7 @@ func (b *Bot) executeTurn(
 	startedAt time.Time,
 	isAdmin bool,
 	forceFresh bool,
+	longTurn bool,
 	adminElevated bool,
 	elevatedMode, authorizationID string,
 	admittedCfg *config.Config,
@@ -169,12 +170,17 @@ func (b *Bot) executeTurn(
 		finish("cancelled", "会话或权限已变更，本次任务已取消。")
 		return
 	}
-	timeout := time.Duration(cfg.Concurrency.TurnTimeoutSeconds) * time.Second
+	// Both deadlines use the config at admission. A reload must not alter
+	// a queued task's limits or carry /long over to a later turn.
+	timeoutSeconds := admittedCfg.Concurrency.TurnTimeoutSeconds
+	if longTurn {
+		timeoutSeconds = config.LongTurnTimeoutSec
+	}
 	// Keep stale requests from starting, but give an admitted turn its full
 	// execution budget. The WeCom stream window still starts on receipt.
 	waited := time.Since(startedAt)
 	audit.Details.QueueMS = waited.Milliseconds()
-	if waited >= timeout {
+	if waited >= time.Duration(admittedCfg.Concurrency.QueueTimeoutSeconds)*time.Second {
 		finish("timeout", "排队等待超时，尚未调用模型，请稍后重试。")
 		return
 	}
@@ -190,7 +196,7 @@ func (b *Bot) executeTurn(
 		defer releaseGrants()
 	}
 
-	turnCtx, cancel := context.WithTimeout(slotCtx, timeout)
+	turnCtx, cancel := context.WithTimeout(slotCtx, time.Duration(timeoutSeconds)*time.Second)
 	stream.BindProgress(turnCtx)
 	log = log.With("queue_ms", waited.Milliseconds())
 	log.Info("turn started", "agent", effAgent)
@@ -567,7 +573,7 @@ func (b *Bot) executeTurn(
 
 	// Discovery is only for unbound rooms. An explicit binding keeps its
 	// existing, narrower path set even when the index contains other repos.
-	var projectNames []string
+	var projectNames, projectSummaries []string
 	promptRoot := cfg.ProjectRoot
 	if scopedTurn {
 		// A scan location is not a read grant. The private group directory is
@@ -584,7 +590,7 @@ func (b *Bot) executeTurn(
 			snapshot, _ := b.catalog(cfg, false)
 			discovered = snapshot.readPaths(cfg)
 		}
-		projectNames = projectHints(discovered, msg.Text+"\n"+contextMD)
+		projectNames, projectSummaries = b.projectHints(discovered, msg.Text+"\n"+contextMD, msg.ChatType == "group")
 	}
 
 	// Step B: Smart session lookup (idle TTL + turn-cap rotation).
@@ -624,7 +630,7 @@ func (b *Bot) executeTurn(
 	if access.role == "dev" || access.role == "qa" || access.role == "pm" {
 		role = access.role
 	}
-	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(refs+"\x00"+strings.Join(projectNames, "\x00"))))[:16]
+	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(refs+"\x00"+strings.Join(projectNames, "\x00")+"\x00"+strings.Join(projectSummaries, "\x00"))))[:16]
 	curBaseHash := boundary + ":" + role + ":" + ctxBundle.Hash
 	curHash := curBaseHash + ":" + refsHash
 	if sess != nil && !strings.HasPrefix(sess.ContextHash, boundary+":") {
@@ -767,6 +773,7 @@ func (b *Bot) executeTurn(
 		FilePaths:     filePaths,
 		PromptInput: agent.PromptInput{
 			ProjectNames:     projectNames,
+			ProjectSummaries: projectSummaries,
 			CurrentSkill:     currentSkill,
 			SkillIndex:       index.String(),
 			AdminName:        cfg.AdminDisplayName,
@@ -898,7 +905,7 @@ func (b *Bot) executeTurn(
 		case errors.Is(execCtxErr, context.DeadlineExceeded):
 			audit.Status = "timeout"
 			audit.ErrorMsg = "turn timeout"
-			reply = fmt.Sprintf("⏱️ 本次排查已超时（%d 秒），任务已停止。可以缩小范围，补充单号或 TraceId 后再试。", cfg.Concurrency.TurnTimeoutSeconds)
+			reply = fmt.Sprintf("⏱️ 本次排查已超时（%d 秒），任务已停止。可以缩小范围，补充单号或 TraceId 后再试。", timeoutSeconds)
 		case errors.Is(slotCtx.Err(), context.Canceled) && elevatedMode == "takeover" && !b.isTakeoverActive(msg.ChatID, msg.UserID):
 			audit.Status = "cancelled"
 			audit.ErrorMsg = "takeover ended"

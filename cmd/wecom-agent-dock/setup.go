@@ -194,7 +194,7 @@ func (w *setupWizard) run(path string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprint(w.out, "私聊仅管理员，分支每 5 分钟按需刷新。回车沿用，输入 edit 自定义。 ")
+	fmt.Fprint(w.out, "私聊仅管理员，普通执行 30 分钟，排队 10 分钟。回车沿用，输入 edit 进入高级设置（含分支同步）。 ")
 	extra, err := w.line()
 	if err != nil {
 		return err
@@ -207,12 +207,20 @@ func (w *setupWizard) run(path string) error {
 		if err != nil {
 			return err
 		}
-		cfg.Sync.TTLMinutes, err = w.chooseTTL(cfg.Sync.TTLMinutes)
+		if cfg.DMPolicy != config.DefaultDMPolicy && cfg.NativeGroupMode() != "" && !slices.Contains(w.availableAgents(cfg), cfg.DefaultAgent) {
+			return errors.New("该引擎不支持同时处理原生群和受控私聊，请改选仅管理员私聊。")
+		}
+		cfg.Concurrency.TurnTimeoutSeconds, err = w.chooseNumber("普通执行超时（秒）", cfg.Concurrency.TurnTimeoutSeconds, parseTimeout)
 		if err != nil {
 			return err
 		}
-		if cfg.DMPolicy != config.DefaultDMPolicy && cfg.NativeGroupMode() != "" && !slices.Contains(w.availableAgents(cfg), cfg.DefaultAgent) {
-			return errors.New("该引擎不支持同时处理原生群和受控私聊，请改选仅管理员私聊。")
+		cfg.Concurrency.QueueTimeoutSeconds, err = w.chooseNumber("排队超时（秒）", cfg.Concurrency.QueueTimeoutSeconds, parseTimeout)
+		if err != nil {
+			return err
+		}
+		cfg.Sync.TTLMinutes, err = w.chooseTTL(cfg.Sync.TTLMinutes)
+		if err != nil {
+			return err
 		}
 	}
 	fmt.Fprintln(w.out, "\n[3/5] 选择扫描范围。未绑定项目的群可查询发现的项目，请仅选择允许共享的目录。")
@@ -343,6 +351,10 @@ func (w *setupWizard) save(ctx context.Context, path string, cfg *config.Config)
 		"data_dir": cfg.DataDir, "project_root": cfg.ProjectRoot, "admins": cfg.Admins,
 		"default_agent": cfg.DefaultAgent, "default_role": cfg.DefaultRole,
 		"group_mode": cfg.GroupMode, "dm_policy": cfg.DMPolicy,
+		"concurrency": map[string]int{
+			"turn_timeout_seconds":  cfg.Concurrency.TurnTimeoutSeconds,
+			"queue_timeout_seconds": cfg.Concurrency.QueueTimeoutSeconds,
+		},
 		"sync":   map[string]int{"ttl_minutes": cfg.Sync.TTLMinutes},
 		"bots":   []map[string]string{{"name": b.Name, "credentials_file": cred}},
 		"agents": map[string]any{"codex": map[string]string{"model": "", "effort": ""}},

@@ -41,6 +41,7 @@ type projectCatalog struct {
 	mu       sync.Mutex
 	cfg      *config.Config
 	snapshot projectSnapshot
+	drafts   map[descriptionOwner]*descriptionDraft
 }
 
 func (c projectSnapshot) fresh() bool {
@@ -242,22 +243,47 @@ func (s projectSnapshot) readPaths(cfg *config.Config) []string {
 
 // Keep the visible list short. Projects explicitly named in a question or
 // the group's notes take priority without changing the session's read scope.
-func projectHints(paths []string, text string) []string {
+func (b *Bot) projectHints(paths []string, text string, group bool) ([]string, []string) {
 	low := strings.ToLower(text)
-	var first, rest []string
+	mentioned := func(p string) bool {
+		return strings.Contains(low, strings.ToLower(filepath.Base(p))) || strings.Contains(low, strings.ToLower(projectAlias(p)))
+	}
+	var notes map[string]projectDescription
+	if group && len(paths) > 0 {
+		b.projectIndex.mu.Lock()
+		snap := b.projectIndex.snapshot
+		b.projectIndex.mu.Unlock()
+		notes = b.matchingDescriptions(snap, func(p string, note projectDescription) bool {
+			return mentioned(p) || note.matches(low)
+		})
+	}
+	var first, rest, summaries []string
 	for _, p := range paths {
-		if strings.Contains(low, strings.ToLower(filepath.Base(p))) || strings.Contains(low, strings.ToLower(projectAlias(p))) {
+		if note, ok := notes[p]; ok || mentioned(p) {
 			first = append(first, p)
+			if len(first) <= 60 && len(summaries) < 3 && note.Summary != "" {
+				summaries = append(summaries, projectAlias(p)+" "+note.display())
+			}
 		} else {
 			rest = append(rest, p)
 		}
 	}
 	ordered := append(first, rest...)
-	return ordered[:min(len(ordered), 60)]
+	return ordered[:min(len(ordered), 60)], summaries
 }
 
 func (b *Bot) projectSearch(cfg *config.Config, term string, refresh bool) string {
 	snap, err := b.catalog(cfg, refresh)
+	term = strings.ToLower(term)
+	matchesName := func(p string) bool {
+		return strings.Contains(strings.ToLower(projectAlias(p)), term) || strings.Contains(strings.ToLower(filepath.Base(p)), term)
+	}
+	var notes map[string]projectDescription
+	if term != "" {
+		notes = b.matchingDescriptions(snap, func(p string, note projectDescription) bool {
+			return matchesName(p) || strings.Contains(strings.ToLower(note.display()), term)
+		})
+	}
 	matched := 0
 	stale := false
 	var out strings.Builder
@@ -265,10 +291,10 @@ func (b *Bot) projectSearch(cfg *config.Config, term string, refresh bool) strin
 	for _, project := range snap.Projects {
 		counts[strings.ToLower(project.Alias)]++
 	}
-	term = strings.ToLower(term)
 	for _, project := range snap.Projects {
 		key := strings.ToLower(project.Alias)
-		if !strings.Contains(key, term) && !strings.Contains(strings.ToLower(filepath.Base(project.Path)), term) {
+		note, ok := notes[project.Path]
+		if !ok && !matchesName(project.Path) {
 			continue
 		}
 		if !workspace.IsDiscoveredProject(snap.Roots, cfg.DataDir, project.Path) {
@@ -280,6 +306,9 @@ func (b *Bot) projectSearch(cfg *config.Config, term string, refresh bool) strin
 			fmt.Fprintf(&out, "\n- %s", project.Alias)
 			if counts[key] > 1 {
 				out.WriteString("（同名，请在 repos 中指定唯一别名）")
+			}
+			if term != "" && note.Summary != "" {
+				out.WriteString(" " + note.display())
 			}
 		}
 	}

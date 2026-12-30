@@ -87,13 +87,25 @@ func parseTTL(s string) (int, error) {
 }
 
 func (w *setupWizard) chooseTTL(current int) (int, error) {
+	return w.chooseNumber("分支按需刷新间隔（分钟，0 仅手动同步）", current, parseTTL)
+}
+
+func parseTimeout(s string) (int, error) {
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 || int64(n) > config.MaxTimeoutSec {
+		return 0, errors.New("超时时间应为有效的正整数秒。")
+	}
+	return n, nil
+}
+
+func (w *setupWizard) chooseNumber(label string, current int, parse func(string) (int, error)) (int, error) {
 	for {
-		fmt.Fprintf(w.out, "分支按需刷新间隔（分钟，0 仅手动同步）[回车保留 %d] ", current)
+		fmt.Fprintf(w.out, "%s [回车保留 %d] ", label, current)
 		s, err := w.line()
 		if err != nil || s == "" {
 			return current, err
 		}
-		n, err := parseTTL(s)
+		n, err := parse(s)
 		if err == nil {
 			return n, nil
 		}
@@ -136,7 +148,7 @@ func (w *setupWizard) summary(path string, cfg *config.Config) {
 		}
 	}
 	fmt.Fprintf(w.out, "  扫描范围      %s · 手动别名 %d 个\n  分支同步      %s\n", root, len(cfg.Repos), ttl)
-	fmt.Fprintf(w.out, "  并发与超时    全局 %d · 每群 %d · %d 秒\n  健康检查      %s\n", cfg.Concurrency.MaxGlobal, cfg.Concurrency.MaxPerGroup, cfg.Concurrency.TurnTimeoutSeconds, health)
+	fmt.Fprintf(w.out, "  并发与超时    全局 %d · 每群 %d · 排队 %d 秒 · 普通执行 %d 秒 · /long %d 秒\n  健康检查      %s\n", cfg.Concurrency.MaxGlobal, cfg.Concurrency.MaxPerGroup, cfg.Concurrency.QueueTimeoutSeconds, cfg.Concurrency.TurnTimeoutSeconds, config.LongTurnTimeoutSec, health)
 	if m := cfg.NativeGroupMode(); m != "" {
 		fmt.Fprintln(w.out, "  ⚠ "+m.Notice()+" 扫描目录不限制原生工具的访问范围。")
 	}
@@ -172,7 +184,7 @@ func (w *setupWizard) confirm(cfg, prior *config.Config) error {
 	return errors.New("已取消，未保存配置。")
 }
 
-var settingKeys = []string{"default_agent", "default_role", "group_mode", "project_root", "sync.ttl_minutes", "dm_policy"}
+var settingKeys = []string{"default_agent", "default_role", "group_mode", "project_root", "sync.ttl_minutes", "dm_policy", "concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds"}
 
 func cmdSettings(args []string, input io.Reader, out io.Writer) int {
 	if len(args) == 0 {
@@ -224,7 +236,7 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 			key = args[0]
 			value, err = settingValue(next, key, strings.TrimSpace(args[1]))
 		} else {
-			fmt.Fprintln(w.out, "\n1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录   5 分支刷新间隔   6 私聊策略")
+			fmt.Fprintln(w.out, "\n常用设置    1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录\n高级设置    5 分支刷新间隔   6 私聊策略   7 普通执行超时   8 排队超时")
 			fmt.Fprint(w.out, "输入序号或设置键，回车结束选择，q 取消。 ")
 			key, err = w.line()
 			if err != nil {
@@ -316,6 +328,8 @@ func settingValue(cfg *config.Config, key, s string) (any, error) {
 		}
 	case "sync.ttl_minutes":
 		return parseTTL(s)
+	case "concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds":
+		return parseTimeout(s)
 	case "project_root":
 		if s == "auto" {
 			return "", nil
@@ -339,6 +353,10 @@ func (w *setupWizard) promptSetting(cfg *config.Config, key string) (any, error)
 		return w.chooseDM(cfg)
 	case "sync.ttl_minutes":
 		return w.chooseTTL(cfg.Sync.TTLMinutes)
+	case "concurrency.turn_timeout_seconds":
+		return w.chooseNumber("普通执行超时（秒）", cfg.Concurrency.TurnTimeoutSeconds, parseTimeout)
+	case "concurrency.queue_timeout_seconds":
+		return w.chooseNumber("排队超时（秒）", cfg.Concurrency.QueueTimeoutSeconds, parseTimeout)
 	case "project_root":
 		return w.chooseRoot(cfg.DataDir)
 	}
