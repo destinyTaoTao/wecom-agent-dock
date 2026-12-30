@@ -336,6 +336,7 @@ func cloneStringMap(in map[string]string) map[string]string {
 }
 
 func scanLiveSkillsCached(user, codexSource string) (map[string]string, []liveSkillRawEntry) {
+	codexSource = strings.TrimSpace(codexSource)
 	cacheKey := normalizePathForCompare(user) + "\x00" + normalizePathForCompare(codexSource)
 	now := time.Now()
 	liveSkillCacheMu.Lock()
@@ -495,20 +496,29 @@ func DelegableSkill(cfg *config.Config, skill string) (string, bool) {
 
 // Never fall back to a parent directory as the number of skills grows.
 func (r TurnRequest) trustedSkillAddDirs() []string {
+	return r.trustedSkillAddDirsFrom("")
+}
+
+func (r TurnRequest) trustedSkillAddDirsFrom(codexSource string) []string {
 	user, err := os.UserHomeDir()
 	if err != nil || user == "" {
 		return nil
 	}
+	codexSource = strings.TrimSpace(codexSource)
 	policy := r.skillPolicy()
 	var candidates []string
 	if policy.hasFilteringRules() {
-		all, entries := scanLiveSkillsCached(user, "")
+		all, entries := scanLiveSkillsCached(user, codexSource)
 		for _, dir := range policy.visibleSkills(all, entries) {
 			candidates = append(candidates, dir)
 		}
 		slices.Sort(candidates)
 	} else {
-		candidates = []string{filepath.Join(user, ".agents", "skills"), filepath.Join(user, ".codex", "skills"), filepath.Join(user, ".claude", "skills")}
+		codexSkills := filepath.Join(user, ".codex", "skills")
+		if codexSource != "" {
+			codexSkills = filepath.Join(codexSource, "skills")
+		}
+		candidates = []string{filepath.Join(user, ".agents", "skills"), codexSkills, filepath.Join(user, ".claude", "skills")}
 	}
 	for _, name := range r.StateDirs {
 		dir := filepath.Join(user, name)
@@ -613,6 +623,10 @@ func mirrorLiveSkills(user, codexSource, dstSkillsDir string, policy skillFilter
 // Model auth settings (when use_model_settings=true) are injected via subprocess
 // env overrides in ClaudeAdapter.buildEnv instead of writing plaintext keys to disk.
 func (r TurnRequest) claudeTrustedHome() (string, error) {
+	return r.claudeTrustedHomeFrom("")
+}
+
+func (r TurnRequest) claudeTrustedHomeFrom(codexSource string) (string, error) {
 	user, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -624,7 +638,7 @@ func (r TurnRequest) claudeTrustedHome() (string, error) {
 	if err := writeFileIfChanged(filepath.Join(dir, "settings.json"), []byte("{}\n"), 0600); err != nil {
 		return "", err
 	}
-	if mirrorLiveSkills(user, "", filepath.Join(dir, "skills"), r.skillPolicy()) == nil {
+	if mirrorLiveSkills(user, strings.TrimSpace(codexSource), filepath.Join(dir, "skills"), r.skillPolicy()) == nil {
 		return "", errors.New("无法核验技能镜像，请检查目录冲突与符号链接权限")
 	}
 	return dir, nil

@@ -1,12 +1,15 @@
 package observability
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -161,6 +164,128 @@ func TestInstanceLockPreventsDuplicate(t *testing.T) {
 		t.Fatalf("lock after Release should succeed: %v", err)
 	}
 	l2.Release()
+}
+
+func TestInspectInstanceLockZeroSideEffects(t *testing.T) {
+	base := t.TempDir()
+	missingDir := filepath.Join(base, "uncreated-data-dir")
+	missingLock := filepath.Join(missingDir, "wecom-agent-dock.lock")
+
+	if InspectInstanceLock("") || InspectInstanceLock("   ") {
+		t.Fatal("empty lockPath must return false")
+	}
+	if InspectInstanceLock(missingLock) {
+		t.Fatal("missing lockPath must return false")
+	}
+	if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("InspectInstanceLock must not create parent directories, stat err=%v", err)
+	}
+	if InspectInstanceLock(base) {
+		t.Fatal("directory path must return false")
+	}
+
+	existingLock := filepath.Join(base, "wecom-agent-dock.lock")
+	if InspectInstanceLock(existingLock) {
+		t.Fatal("uncreated lock file in existing dir must return false")
+	}
+	if _, err := os.Stat(existingLock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("InspectInstanceLock must not create lock file, stat err=%v", err)
+	}
+
+	lock, err := AcquireInstanceLock(existingLock)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock failed: %v", err)
+	}
+	if !InspectInstanceLock(existingLock) {
+		lock.Release()
+		t.Fatal("expected InspectInstanceLock=true while instance holds lock")
+	}
+	lock.Release()
+
+	beforeBytes, err := os.ReadFile(existingLock)
+	if err != nil || len(beforeBytes) == 0 {
+		t.Fatalf("expected stale lock file on disk after Release: %v", err)
+	}
+
+	// Concurrent probes on an unlocked stale file must all return false without colliding or deleting the file.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if InspectInstanceLock(existingLock) {
+				t.Error("expected InspectInstanceLock=false on released lock file")
+			}
+		}()
+	}
+	wg.Wait()
+
+	afterBytes, err := os.ReadFile(existingLock)
+	if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("InspectInstanceLock deleted or mutated lock file: before=%q after=%q err=%v", beforeBytes, afterBytes, err)
+	}
+
+	// Re-acquiring after probe must still succeed cleanly.
+	reacquired, err := AcquireInstanceLock(existingLock)
+	if err != nil {
+		t.Fatalf("AcquireInstanceLock after InspectInstanceLock failed: %v", err)
+	}
+	reacquired.Release()
+}
+
+func TestNewRedactingWriter(t *testing.T) {
+	// Safe defaults on nil dst / nil redact.
+	noop := NewRedactingWriter(nil, nil)
+	if n, err := noop.Write([]byte("plain")); err != nil || n != 5 {
+		t.Fatalf("noop write got (%d, %v), want (5, nil)", n, err)
+	}
+
+	redact := func(s string) string {
+		s = strings.ReplaceAll(s, "super-long-secret-credential-12345", "[REDACTED]")
+		s = strings.ReplaceAll(s, "tiny", "[EXPANDED_REDACTED_PLACEHOLDER]")
+		return s
+	}
+
+	var bufA, bufB bytes.Buffer
+	mw := io.MultiWriter(NewRedactingWriter(&bufA, redact), &bufB)
+
+	// Test both shrinking and expanding replacements inside io.MultiWriter (must never trigger io.ErrShortWrite).
+	input := "line1 token=super-long-secret-credential-12345\nline2 key=tiny\n"
+	n, err := mw.Write([]byte(input))
+	if err != nil || n != len(input) {
+		t.Fatalf("MultiWriter with NewRedactingWriter failed: n=%d want=%d err=%v", n, len(input), err)
+	}
+	got := bufA.String()
+	if strings.Contains(got, "super-long-secret-credential-12345") || strings.Contains(got, "key=tiny") {
+		t.Fatalf("redaction did not run: %q", got)
+	}
+	if !strings.Contains(got, "token=[REDACTED]") || !strings.Contains(got, "key=[EXPANDED_REDACTED_PLACEHOLDER]") {
+		t.Fatalf("unexpected redacted output: %q", got)
+	}
+
+	// Concurrent writes must be serialized cleanly without races or lost lines.
+	var concurrentBuf bytes.Buffer
+	cw := NewRedactingWriter(&concurrentBuf, redact)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				msg := "entry secret=super-long-secret-credential-12345\n"
+				if wn, werr := cw.Write([]byte(msg)); werr != nil || wn != len(msg) {
+					t.Errorf("concurrent write got (%d, %v)", wn, werr)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if strings.Contains(concurrentBuf.String(), "super-long-secret-credential-12345") {
+		t.Fatal("concurrent redacting writer leaked secret")
+	}
+	if lines := strings.Count(concurrentBuf.String(), "entry secret=[REDACTED]\n"); lines != 160 {
+		t.Fatalf("expected 160 redacted lines, got %d", lines)
+	}
 }
 
 func TestRotatingFileWriterPreservesBackupsAndCoolsDownOnLock(t *testing.T) {

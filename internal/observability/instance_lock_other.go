@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -40,4 +41,29 @@ func (l *InstanceLock) Release() {
 	_ = syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
 	_ = l.file.Close()
 	l.file = nil
+}
+
+// InspectInstanceLock performs a zero-side-effect, non-blocking probe to report
+// whether lockPath is currently held by a running instance. It never creates
+// directories or files, never modifies file contents, and never deletes lockPath.
+func InspectInstanceLock(lockPath string) bool {
+	if strings.TrimSpace(lockPath) == "" {
+		return false
+	}
+	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
+	if err != nil {
+		return false
+	}
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		_ = f.Close()
+		return false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return true
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+	return false
 }

@@ -15,6 +15,10 @@ import (
 var privateID = regexp.MustCompile("^[a-f0-9]{32}$")
 var managedID = regexp.MustCompile("^id-[a-zA-Z0-9_-]{0,16}-[a-f0-9]{24}$")
 
+// Personal skill troubleshooting journals accumulate low-frequency empirical
+// lessons across sessions and must not be reaped by the 14-day CLI session cleanup.
+const skillJournalRetention = 180 * 24 * time.Hour
+
 // A symlink can point to an unrelated subtree even when its name looks
 // correct. Pin each parent and delete only direct children of that parent.
 func (m *Manager) cleanupRooms(area, sub string, maxAge time.Duration, skip func(string) bool) (int, error) {
@@ -34,12 +38,17 @@ func (m *Manager) cleanupRooms(area, sub string, maxAge time.Duration, skip func
 	if err != nil {
 		return 0, err
 	}
-	cutoff := time.Now().Add(-maxAge)
+	now := time.Now()
+	cutoff := now.Add(-maxAge)
 	var removed int
 	var firstErr error
 	for _, p := range parents {
 		if p.Type() != os.ModeDir || (area == "groups" && !managedID.MatchString(p.Name())) {
 			continue
+		}
+		parentCutoff := cutoff
+		if area == "private" && p.Name() == "skill-journals" && maxAge < skillJournalRetention {
+			parentCutoff = now.Add(-skillJournalRetention)
 		}
 		path := filepath.Join(base, p.Name(), sub)
 		parent, err := manageddir.Open(m.dataDir, path, false)
@@ -48,7 +57,7 @@ func (m *Manager) cleanupRooms(area, sub string, maxAge time.Duration, skip func
 		}
 		if err == nil {
 			var n int
-			n, err = removeExpired(parent, path, area == "private", cutoff, skip)
+			n, err = removeExpired(parent, path, area == "private", parentCutoff, skip)
 			parent.Close()
 			removed += n
 		}

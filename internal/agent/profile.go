@@ -81,27 +81,7 @@ func override(value, fallback string) string {
 
 // ResolveProfile is shared by status, session invalidation and dispatch.
 func ResolveProfile(cfg config.AgentsConfig, name, model, effort string) Profile {
-	p := Profile{Model: model, Effort: effort, AdminMode: "本机原生配置"}
-	switch name {
-	case "codex":
-		p.Model = override(model, cfg.Codex.Model)
-		p.Effort = override(effort, cfg.Codex.Effort)
-		mode := override(cfg.Codex.SandboxMode, "read-only")
-		p.AdminMode = fmt.Sprintf("`%s` · 本机原生 MCP", mode)
-	case "claude":
-		p.Model = override(model, cfg.Claude.Model)
-		p.Effort = override(effort, cfg.Claude.Effort)
-		p.InjectReadOnlyMCP = cfg.Claude.AdminInjectReadOnlyMCP
-		mode := override(cfg.Claude.PermissionMode, "dontAsk")
-		p.AdminMode = fmt.Sprintf("`%s` · 本机原生 MCP", mode)
-		if p.InjectReadOnlyMCP {
-			p.AdminMode += " + 附加 read_only_mcp"
-		}
-	case "opencode":
-		p.Model = override(model, cfg.OpenCode.Model)
-		p.Variant = cfg.OpenCode.AgentName
-	}
-	return p
+	return NewEngine(cfg, PoolOptions{}).ResolveProfile(name, model, effort)
 }
 
 func (p Profile) Label() string {
@@ -117,29 +97,15 @@ func (p Profile) Label() string {
 // ExecutionPolicy returns the CLI settings that may change the effective data
 // access of a turn. Use only for in-memory comparisons or hashing, never log it.
 func ExecutionPolicy(cfg config.AgentsConfig, name string) any {
-	switch name {
-	case "codex":
-		c := cfg.Codex
-		c.Model, c.Effort = "", ""
-		return c
-	case "claude":
-		c := cfg.Claude
-		c.Model, c.Effort = "", ""
-		return c
-	case "opencode":
-		c := cfg.OpenCode
-		c.Model = ""
-		return c
-	default:
-		return nil
-	}
+	return NewEngine(cfg, PoolOptions{}).ExecutionPolicy(name)
 }
 
 // ProviderSecrets is used only to construct a reply redactor, never logged.
 // Native tools can inherit credentials unknown to the gateway MCP catalog.
 // Do not remove or rewrite these variables in the CLI's environment.
 func ProviderSecrets(cfg config.AgentsConfig) []string {
-	envs := []map[string]string{cfg.Codex.Env, cfg.Claude.Env, cfg.OpenCode.Env}
+	user, _ := os.UserHomeDir()
+	adapters := builtinAdapters(cfg)
 	var values []string
 	add := func(key, value string) {
 		value = strings.TrimSpace(value)
@@ -155,63 +121,41 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 			add(key, value)
 		}
 	}
-	for _, env := range envs {
-		for key, value := range env {
+	var paths []string
+	seenPaths := make(map[string]bool)
+	for _, a := range adapters {
+		da, ok := a.(interface {
+			CredentialSpec(*config.Config, string) CredentialSpec
+		})
+		if !ok {
+			continue
+		}
+		spec := da.CredentialSpec(nil, user)
+		for key, value := range spec.Env {
 			add(key, value)
 		}
+		for _, p := range spec.Paths {
+			norm := normalizePathForCompare(p)
+			if norm != "" && !seenPaths[norm] {
+				seenPaths[norm] = true
+				paths = append(paths, p)
+			}
+		}
 	}
-	for _, path := range providerCredentialPaths(cfg) {
+	for _, path := range paths {
 		collectJSONSecrets(path, add)
 	}
 	return values
 }
 
-// providerCredentialPaths includes the host defaults used by scoped profiles
-// as well as the inherited and overridden homes used by native CLIs.
-func providerCredentialPaths(cfg config.AgentsConfig) []string {
-	var paths []string
-	seen := make(map[string]bool)
-	add := func(home string, names ...string) {
-		if strings.TrimSpace(home) == "" {
-			return
-		}
-		for _, name := range names {
-			path := filepath.Join(home, name)
-			key := normalizePathForCompare(path)
-			if !seen[key] {
-				seen[key] = true
-				paths = append(paths, path)
-			}
-		}
+func appendCredentialFiles(dst []string, home string, names ...string) []string {
+	if strings.TrimSpace(home) == "" {
+		return dst
 	}
-	claude := func(home string) { add(home, "settings.json", ".credentials.json") }
-	codex := func(home string) { add(home, "auth.json") }
-	openCode := func(data string) { add(data, filepath.Join("opencode", "auth.json")) }
-	if user, err := os.UserHomeDir(); err == nil && user != "" {
-		claude(filepath.Join(user, ".claude"))
-		codex(filepath.Join(user, ".codex"))
-		openCode(filepath.Join(user, ".local", "share"))
+	for _, name := range names {
+		dst = append(dst, filepath.Join(home, name))
 	}
-	claude(os.Getenv("CLAUDE_CONFIG_DIR"))
-	codex(os.Getenv("CODEX_HOME"))
-	openCode(os.Getenv("XDG_DATA_HOME"))
-	codex(cfg.Codex.CodexHome)
-	for name, home := range cfg.Claude.Env {
-		if envKeyNorm(name) == "CLAUDE_CONFIG_DIR" {
-			claude(home)
-		}
-	}
-	for name, home := range cfg.Codex.Env {
-		if envKeyNorm(name) == "CODEX_HOME" {
-			codex(home)
-		}
-	}
-	for name, home := range cfg.OpenCode.Env {
-		if envKeyNorm(name) == "XDG_DATA_HOME" {
-			openCode(home)
-		}
-	}
-	return paths
+	return dst
 }
 
 func isSecretKeyName(key string) bool {

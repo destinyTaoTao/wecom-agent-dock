@@ -28,19 +28,21 @@ func DraftFailureHint(err error) string {
 	return ""
 }
 
-// Draft deliberately bypasses RunTurn: no workspace prompt, user history,
+// DraftTurn deliberately bypasses RunTurn: no workspace prompt, user history,
 // persistent pool, automatic retry, previews or access to chat resources.
-func (e *Engine) Draft(ctx context.Context, selection Selection, instructions, input string, dropEnv []string) (string, error) {
+// It returns a sanitized TurnResult (Answer, Model, Usage) so upper layers can
+// audit isolated draft calls without leaking ephemeral thread IDs or raw errors.
+func (e *Engine) DraftTurn(ctx context.Context, selection Selection, instructions, input string, dropEnv []string) (*TurnResult, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
 	a, err := e.turnAdapter(selection.Agent)
 	if err != nil || !a.Capabilities().SupportsDraft || strings.TrimSpace(instructions) == "" || strings.TrimSpace(input) == "" {
-		return "", errDraftUnavailable
+		return nil, errDraftUnavailable
 	}
 	root, err := os.MkdirTemp("", "dock-draft-")
 	if err != nil {
-		return "", errDraftUnavailable
+		return nil, errDraftUnavailable
 	}
 	defer func() {
 		if err := os.RemoveAll(root); err != nil {
@@ -49,7 +51,7 @@ func (e *Engine) Draft(ctx context.Context, selection Selection, instructions, i
 	}()
 	work, err := isolatedWorkDir(root)
 	if err != nil {
-		return "", errDraftUnavailable
+		return nil, errDraftUnavailable
 	}
 	raw, _ := json.Marshal(map[string]string{"input": wecom.RedactSecrets(input)})
 	req := TurnRequest{
@@ -64,19 +66,38 @@ func (e *Engine) Draft(ctx context.Context, selection Selection, instructions, i
 	}
 	result, err := a.RunOneShot(ctx, req, func(Event) {})
 	if ctx.Err() != nil {
-		return "", ctx.Err()
+		return nil, ctx.Err()
 	}
 	if result != nil && (result.observedTool || result.ToolCalls != 0 || result.ToolReturns != 0 || result.ToolFailures != 0 || len(result.Tools) != 0 || len(result.Grants) != 0 || result.ForcedExit) {
 		slog.Warn("discarding unsafe draft result", "agent", a.Name(), "tools", result.ToolCalls, "forced_exit", result.ForcedExit)
-		return "", errDraftUnavailable
+		return nil, errDraftUnavailable
 	}
 	if hint := FailureHint(err); hint != "" {
-		return "", draftHint(hint)
+		return nil, draftHint(hint)
 	}
 	if err != nil || result == nil || strings.TrimSpace(result.Answer) == "" || result.WarmHit {
-		return "", errDraftUnavailable
+		return nil, errDraftUnavailable
 	}
-	return wecom.RedactSecrets(strings.TrimSpace(result.Answer)), nil
+	return &TurnResult{
+		Answer: wecom.RedactSecrets(strings.TrimSpace(result.Answer)),
+		Model:  wecom.RedactSecrets(strings.TrimSpace(result.Model)),
+		Usage: TokenUsage{
+			Cumulative:   result.Usage.Cumulative,
+			InputTokens:  max(0, result.Usage.InputTokens),
+			OutputTokens: max(0, result.Usage.OutputTokens),
+			CachedTokens: max(0, result.Usage.CachedTokens),
+		},
+	}, nil
+}
+
+// Draft deliberately bypasses RunTurn: no workspace prompt, user history,
+// persistent pool, automatic retry, previews or access to chat resources.
+func (e *Engine) Draft(ctx context.Context, selection Selection, instructions, input string, dropEnv []string) (string, error) {
+	res, err := e.DraftTurn(ctx, selection, instructions, input, dropEnv)
+	if err != nil {
+		return "", err
+	}
+	return res.Answer, nil
 }
 
 // Isolate product configuration and history beyond the per-CLI login home.

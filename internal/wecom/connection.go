@@ -1,9 +1,15 @@
 package wecom
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 var (
@@ -63,4 +69,95 @@ func ConnectionHint(status string, err error) string {
 		}
 	}
 	return "企微连接已中断，正在重连。"
+}
+
+var probeReqSeq atomic.Int64
+
+// ProbeSubscription performs a short-lived aibot_subscribe handshake over a
+// temporary WebSocket and closes the connection immediately after verifying
+// the ACK. Callers must confirm no local bot instance is running beforehand to
+// avoid triggering WeCom single-connection displacement. Returned errors work
+// directly with ConnectionHint and retain no remote errmsg, URL, or secret.
+func ProbeSubscription(ctx context.Context, wsURL, botID, botSecret string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wsURL = strings.TrimSpace(wsURL)
+	if wsURL == "" {
+		wsURL = DefaultWSEndpoint
+	}
+	botID = strings.TrimSpace(botID)
+	botSecret = strings.TrimSpace(botSecret)
+	if botID == "" || botSecret == "" {
+		return errors.New("wecom: bot_id and bot_secret are required")
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	conn, resp, err := websocket.DefaultDialer.DialContext(probeCtx, wsURL, nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		if probeCtx.Err() != nil {
+			return connectionError("dial", probeCtx.Err())
+		}
+		return connectionError("dial", err)
+	}
+	stopClose := context.AfterFunc(probeCtx, func() {
+		_ = conn.Close()
+	})
+	defer func() {
+		if stopClose() {
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+				time.Now().Add(100*time.Millisecond),
+			)
+		}
+		_ = conn.Close()
+	}()
+
+	conn.SetReadLimit(wsMaxInboundFrame)
+	deadline := time.Now().Add(15 * time.Second)
+	if d, ok := probeCtx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+
+	subReqID := fmt.Sprintf("aibot_subscribe_probe_%d_%d", time.Now().UnixMilli(), probeReqSeq.Add(1))
+	subFrame := map[string]any{
+		"cmd":     "aibot_subscribe",
+		"headers": map[string]string{"req_id": subReqID},
+		"body": map[string]string{
+			"bot_id": botID,
+			"secret": botSecret,
+		},
+	}
+	_ = conn.SetWriteDeadline(deadline)
+	if err := conn.WriteJSON(subFrame); err != nil {
+		if probeCtx.Err() != nil {
+			return connectionError("subscribe write", probeCtx.Err())
+		}
+		return connectionError("subscribe write", err)
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	_ = conn.SetReadDeadline(deadline)
+	var subResp Frame
+	if err := conn.ReadJSON(&subResp); err != nil {
+		if probeCtx.Err() != nil {
+			return connectionError("subscribe read", probeCtx.Err())
+		}
+		return connectionError("subscribe read", err)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	if subResp.Headers.ReqID != subReqID || subResp.ErrCode == nil {
+		return errInvalidSubscription
+	}
+	if *subResp.ErrCode != 0 {
+		return subscriptionRejected(*subResp.ErrCode)
+	}
+	return nil
 }

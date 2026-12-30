@@ -24,9 +24,12 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/subprocess"
 )
 
+var _ DescribedAdapter = (*ClaudeAdapter)(nil)
+
 type ClaudeAdapter struct {
-	mu  sync.RWMutex
-	cfg config.ClaudeConfig
+	mu        sync.RWMutex
+	cfg       config.ClaudeConfig
+	codexHome string
 }
 
 func NewClaudeAdapter(cfg config.ClaudeConfig) *ClaudeAdapter {
@@ -39,9 +42,23 @@ func (a *ClaudeAdapter) getConfig() config.ClaudeConfig {
 	return a.cfg
 }
 
-func (a *ClaudeAdapter) ApplyConfig(cfg config.AgentsConfig) { a.UpdateConfig(cfg.Claude) }
+func (a *ClaudeAdapter) getState() (config.ClaudeConfig, string) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.cfg, a.codexHome
+}
 
-func (a *ClaudeAdapter) snapshotForTurn() Adapter { return NewClaudeAdapter(a.getConfig()) }
+func (a *ClaudeAdapter) ApplyConfig(cfg config.AgentsConfig) {
+	a.mu.Lock()
+	a.cfg = cfg.Claude
+	a.codexHome = cfg.Codex.CodexHome
+	a.mu.Unlock()
+}
+
+func (a *ClaudeAdapter) snapshotForTurn() Adapter {
+	cfg, codexHome := a.getState()
+	return &ClaudeAdapter{cfg: cfg, codexHome: codexHome}
+}
 
 func (a *ClaudeAdapter) UpdateConfig(cfg config.ClaudeConfig) {
 	a.mu.Lock()
@@ -51,14 +68,41 @@ func (a *ClaudeAdapter) UpdateConfig(cfg config.ClaudeConfig) {
 
 func (a *ClaudeAdapter) Name() string        { return "claude" }
 func (a *ClaudeAdapter) DisplayName() string { return "Claude Code" }
+func (a *ClaudeAdapter) Aliases() []string   { return []string{"claude-code", "claudecode", "cc"} }
+
+func (a *ClaudeAdapter) WithSelection(s Selection) Adapter {
+	cfg, codexHome := a.getState()
+	cfg.Model, cfg.Effort = override(s.Model, cfg.Model), override(s.Effort, cfg.Effort)
+	return &ClaudeAdapter{cfg: cfg, codexHome: codexHome}
+}
+
+func (a *ClaudeAdapter) ResolveProfile(model, effort string) Profile {
+	cfg := a.getConfig()
+	mode := override(cfg.PermissionMode, "dontAsk")
+	adminMode := fmt.Sprintf("`%s` · 本机原生 MCP", mode)
+	if cfg.AdminInjectReadOnlyMCP {
+		adminMode += " + 附加 read_only_mcp"
+	}
+	return Profile{
+		Model:             override(model, cfg.Model),
+		Effort:            override(effort, cfg.Effort),
+		AdminMode:         adminMode,
+		InjectReadOnlyMCP: cfg.AdminInjectReadOnlyMCP,
+	}
+}
+
+func (a *ClaudeAdapter) ExecutionPolicy() any {
+	c := a.getConfig()
+	c.Model, c.Effort = "", ""
+	return c
+}
 
 func (a *ClaudeAdapter) Capabilities() Capabilities {
 	return Capabilities{
 		SupportsDraft:        true,
 		NativeSystemPrompt:   true,
-		NativeImages:         false, // Scoped turns use dock_read for this message’s images.
-		NativeFiles:          false,
 		PersistentSession:    true,
+		SupportsWorkspaceMCP: true,
 		SupportsScopedMCP:    true,
 		SupportsTrustedGroup: true,
 		SupportsNativeGroup:  true,
@@ -66,20 +110,66 @@ func (a *ClaudeAdapter) Capabilities() Capabilities {
 }
 
 func (a *ClaudeAdapter) Check(ctx context.Context) CheckStatus {
-	return a.checkScoped(ctx, CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary), false, true)
+	return a.CheckScope(ctx, SurfaceScoped, nil)
 }
 
-func (a *ClaudeAdapter) checkScoped(ctx context.Context, st CheckStatus, trusted, restricted bool) CheckStatus {
-	cfg := a.getConfig()
-	flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--tools", "--strict-mcp-config", "--permission-mode", "--permission-prompts",
-		"--exclude-dynamic-system-prompt-sections", "--resume", "--output-format", "--include-partial-messages", "--verbose", "--no-chrome")
-	if trusted {
-		flags = append(flags, "--setting-sources", "--settings")
+func (a *ClaudeAdapter) CheckScope(ctx context.Context, surface CheckSurface, cfg *config.Config) CheckStatus {
+	acfg := a.getConfig()
+	st := CheckBinaryVersion(ctx, a.Name(), acfg.Binary)
+	switch surface {
+	case SurfaceAdminDM:
+		flags := extractCheckFlags(a.coreArgs(acfg, TurnRequest{ThreadID: "probe", PromptInput: PromptInput{IsAdmin: true}}, "", false, false))
+		return checkFlags(ctx, st, "", flags...)
+	case SurfaceGroup:
+		if cfg != nil {
+			if mode := cfg.NativeGroupMode(); mode != "" {
+				var raw []string
+				if cfg.DMPolicy != config.DefaultDMPolicy {
+					raw = append(raw, a.coreArgs(acfg, TurnRequest{ThreadID: "probe", PromptInput: PromptInput{IsGroup: true}}, "", false, false)...)
+				}
+				raw = append(raw, a.coreArgs(acfg, TurnRequest{ThreadID: "probe", NativeMode: mode, PromptInput: PromptInput{IsGroup: true}}, "", false, false)...)
+				return checkFlags(ctx, st, "", extractCheckFlags(raw)...)
+			}
+			if cfg.IsTrustedGroupMode() {
+				raw := a.coreArgs(acfg, TurnRequest{ThreadID: "probe", TrustedGroup: true, PromptInput: PromptInput{IsGroup: true, TrustedGroup: true}}, "", false, false)
+				if cfg.DMPolicy != config.DefaultDMPolicy {
+					raw = append(raw, a.coreArgs(acfg, TurnRequest{ThreadID: "probe", PromptInput: PromptInput{IsGroup: true}}, "", false, false)...)
+				}
+				return checkFlags(ctx, st, "", extractCheckFlags(raw)...)
+			}
+		}
+		fallthrough
+	default:
+		flags := extractCheckFlags(a.coreArgs(acfg, TurnRequest{ThreadID: "probe", PromptInput: PromptInput{IsGroup: true}}, "", false, false))
+		return checkFlags(ctx, st, "", flags...)
 	}
-	if restricted {
-		flags = append(flags, "--restricted", "--disable-slash-commands")
+}
+
+func (a *ClaudeAdapter) CredentialSpec(cfg *config.Config, userHome string) CredentialSpec {
+	acfg := a.getConfig()
+	var paths []string
+	if userHome != "" {
+		paths = appendCredentialFiles(paths, filepath.Join(userHome, ".claude"), "settings.json", ".credentials.json")
 	}
-	return checkFlags(ctx, st, "", flags...)
+	paths = appendCredentialFiles(paths, os.Getenv("CLAUDE_CONFIG_DIR"), "settings.json", ".credentials.json")
+	for name, home := range acfg.Env {
+		if envKeyNorm(name) == "CLAUDE_CONFIG_DIR" {
+			paths = appendCredentialFiles(paths, home, "settings.json", ".credentials.json")
+		}
+	}
+	spec := CredentialSpec{Env: acfg.Env, Paths: paths}
+	if cfg != nil && userHome != "" {
+		login := hasRegularNonEmptyFile(filepath.Join(userHome, ".claude", ".credentials.json"))
+		spec.NeedLinks = login || cfg.IsTrustedGroupMode()
+		if acfg.UseModelSettings {
+			if _, err := readSafeClaudeModelEnv(userHome, false); err != nil {
+				spec.Warnings = append(spec.Warnings, "Claude Code 已启用 use_model_settings，但 "+err.Error()+"。使用 CLI 自带登录时可关闭此项。")
+			}
+		} else if !login && os.Getenv("ANTHROPIC_API_KEY") == "" && os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
+			spec.Warnings = append(spec.Warnings, "Claude Code 未检测到登录文件或认证环境变量。请确认系统钥匙串，使用 settings.json 的模型认证时开启 use_model_settings。")
+		}
+	}
+	return spec
 }
 
 func (a *ClaudeAdapter) effectiveModel(req TurnRequest) string {
@@ -93,7 +183,7 @@ func (a *ClaudeAdapter) buildBaseArgs(req TurnRequest, promptFile string, bidire
 	return a.buildBaseArgsWithMCP(req, promptFile, "", bidirectional)
 }
 
-func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFile string, bidirectional bool) []string {
+func (a *ClaudeAdapter) coreArgs(cfg config.ClaudeConfig, req TurnRequest, mcpFile string, bidirectional, includeMCP bool) []string {
 	args := []string{
 		"-p",
 		"--output-format", "stream-json",
@@ -107,7 +197,6 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 		args = append(args, "--input-format", "stream-json")
 	}
 
-	cfg := a.getConfig()
 	permMode := strings.TrimSpace(cfg.PermissionMode)
 	if req.nativeGroup() {
 		if req.NativeMode == config.NativeFull {
@@ -127,7 +216,7 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 			// user settings and never run project hooks or ambient plugins.
 			args = append(args, "--setting-sources", "user", "--settings", "{\"disableAllHooks\":true,\"permissions\":{\"blockReadsOutsideWorkingDirectories\":true}}")
 		}
-		if req.draftRoot == "" {
+		if includeMCP && req.draftRoot == "" {
 			args = append(args, req.claudeMCPArgs(mcpFile)...)
 		}
 	} else {
@@ -139,7 +228,7 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 		} else {
 			args = append(args, "--permission-mode", permMode)
 		}
-		if len(req.ReadOnlyMCP) > 0 {
+		if includeMCP && len(req.ReadOnlyMCP) > 0 {
 			mcpRef := strings.TrimSpace(mcpFile)
 			if mcpRef == "" {
 				if raw, ok := req.claudeMCPJSON(); ok {
@@ -161,6 +250,12 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 	if effort := override(req.Effort, cfg.Effort); effort != "" {
 		args = append(args, "--effort", effort)
 	}
+	return args
+}
+
+func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFile string, bidirectional bool) []string {
+	cfg, codexHome := a.getState()
+	args := a.coreArgs(cfg, req, mcpFile, bidirectional, true)
 
 	seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
 	addDirs := append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)
@@ -171,7 +266,7 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 	} else if req.scoped() {
 		addDirs = nil
 		if req.trustedOperator() {
-			addDirs = req.trustedSkillAddDirs()
+			addDirs = req.trustedSkillAddDirsFrom(codexHome)
 		}
 	}
 	for _, d := range addDirs {
@@ -191,7 +286,7 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 }
 
 func (a *ClaudeAdapter) buildEnv(req TurnRequest) (map[string]string, error) {
-	cfg := a.getConfig()
+	cfg, codexHome := a.getState()
 	overrides := map[string]string{}
 	if req.restricted() {
 		user, err := os.UserHomeDir()
@@ -214,7 +309,7 @@ func (a *ClaudeAdapter) buildEnv(req TurnRequest) (map[string]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		home, err := req.claudeTrustedHome()
+		home, err := req.claudeTrustedHomeFrom(codexHome)
 		if err != nil {
 			return nil, err
 		}
@@ -267,7 +362,8 @@ func writeClaudePromptFile(systemPrompt string) (string, error) {
 
 // RunOneShot executes a single turn via `claude -p --output-format stream-json`.
 func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
-	stopMCP, err := req.guardScopedTools("")
+	cfg, codexHome := a.getState()
+	stopMCP, err := req.guardScopedTools(codexHome)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +395,6 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 	if promptFile != "" {
 		defer os.Remove(promptFile)
 	}
-	cfg := a.getConfig()
 	model := a.effectiveModel(req)
 	res, err := RunProcessStream(ctx, a.Name(), req.ThreadID != "", ProcessSpec{
 		resultExitGrace: 8 * time.Second,
@@ -324,7 +419,7 @@ func (a *ClaudeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit Ev
 // change so SessionPool automatically recycles the warm process cleanly without
 // unnecessary misses on role-only switches (delivered via resumed user prompt).
 func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
-	cfg := a.getConfig()
+	cfg, codexHome := a.getState()
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
 		model = strings.TrimSpace(cfg.Model)
@@ -372,6 +467,8 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	h.Write([]byte(effort))
 	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimSpace(cfg.Binary)))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimSpace(codexHome)))
 	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimSpace(cfg.PermissionMode)))
 	h.Write([]byte{0})
@@ -427,14 +524,14 @@ func (a *ClaudeAdapter) OpenSession(ctx context.Context, req TurnRequest) (Persi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cfg := a.getConfig()
+	cfg, codexHome := a.getState()
 	fingerprint := a.SessionFingerprint(req)
 	exe, prefix, err := ResolveCommand(cfg.Binary)
 	if err != nil {
 		return nil, fmt.Errorf("claude binary not found (%s): %w", cfg.Binary, err)
 	}
 	active := &turnResources{}
-	stopMCP, err := req.guardSessionTools("", active)
+	stopMCP, err := req.guardSessionTools(codexHome, active)
 	if err != nil {
 		return nil, err
 	}
@@ -2082,7 +2179,7 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 		if usage, ok := evt["usage"].(map[string]any); ok {
 			d.res.Usage.InputTokens = jsonInt64(usage["input_tokens"])
 			d.res.Usage.OutputTokens = jsonInt64(usage["output_tokens"])
-			d.res.Usage.CachedTokens = jsonInt64(usage["cache_read_input_tokens"])
+			d.res.Usage.CachedTokens = jsonInt64(usage["cache_read_input_tokens"]) + jsonInt64(usage["cache_creation_input_tokens"])
 		}
 		isErr, hasErrorFlag := evt["is_error"].(bool)
 		subtype, _ := evt["subtype"].(string)

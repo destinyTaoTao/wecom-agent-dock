@@ -58,111 +58,60 @@ func profileFlags(model, effort, effortFlag string, flags ...string) []string {
 	return flags
 }
 
-// Admin DMs use the operator's CLI permission settings. They do not start
-// restricted sessions, even when ordinary members are allowed to DM the bot.
-func checkAdminDM(ctx context.Context, a Adapter) CheckStatus {
-	switch adapter := a.(type) {
-	case *CodexAdapter:
-		cfg := adapter.getConfig()
-		st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)
-		flags := profileFlags(cfg.Model, cfg.Effort, "--config", "--json", "--skip-git-repo-check")
-		mode := strings.ToLower(strings.TrimSpace(cfg.SandboxMode))
-		if mode == "yolo" {
-			flags = append(flags, "--dangerously-bypass-approvals-and-sandbox")
-		} else if cfg.Effort == "" {
-			flags = append(flags, "--config")
+// extractCheckFlags derives unique long CLI flags from an adapter's actual
+// runtime argument builder so `check` verification and turn execution stay
+// single-sourced without duplicate flag lists.
+func extractCheckFlags(args []string) []string {
+	var flags []string
+	add := func(f string) {
+		if !slices.Contains(flags, f) {
+			flags = append(flags, f)
 		}
-		first := flags
-		if mode == "read-only" || mode == "workspace-write" || mode == "danger-full-access" {
-			first = append(first, "--sandbox")
-		}
-		st = checkFlags(ctx, st, "exec", first...)
-		return checkFlags(ctx, st, "exec resume", flags...)
-	case *ClaudeAdapter:
-		cfg := adapter.getConfig()
-		mode := strings.TrimSpace(cfg.PermissionMode)
-		permission := "--permission-mode"
-		if strings.EqualFold(mode, "bypassPermissions") || strings.EqualFold(mode, "yolo") {
-			permission = "--dangerously-skip-permissions"
-		}
-		flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--resume", "--include-partial-messages", "--output-format", "--verbose", "--exclude-dynamic-system-prompt-sections", "--no-chrome", permission)
-		return checkFlags(ctx, CheckBinaryVersion(ctx, a.Name(), cfg.Binary), "", flags...)
-	case *OpenCodeAdapter:
-		cfg := adapter.getConfig()
-		flags := profileFlags(cfg.Model, "", "", "--auto", "--format", "--session")
-		if strings.TrimSpace(cfg.AgentName) != "" {
-			flags = append(flags, "--agent")
-		}
-		return checkFlags(ctx, CheckBinaryVersion(ctx, a.Name(), cfg.Binary), "run", flags...)
-	default:
-		return a.Check(ctx)
 	}
+	for _, arg := range args {
+		switch {
+		case arg == "--":
+			return flags
+		case arg == "-c":
+			add("--config")
+		case strings.HasPrefix(arg, "--") && len(arg) > 2:
+			flag, _, _ := strings.Cut(arg, "=")
+			add(flag)
+		}
+	}
+	return flags
 }
 
-func (a *CodexAdapter) checkNative(ctx context.Context, mode config.NativeMode, scopedDM bool) CheckStatus {
-	cfg := a.getConfig()
-	st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)
-	if scopedDM {
-		st = a.checkScoped(ctx, st)
-	}
-	flags := profileFlags(cfg.Model, cfg.Effort, "--config", "--json", "--skip-git-repo-check")
-	if mode == config.NativeFull {
-		flags = append(flags, "--dangerously-bypass-approvals-and-sandbox")
-	}
-	st = checkFlags(ctx, st, "exec", flags...)
-	return checkFlags(ctx, st, "exec resume", flags...)
-}
-
-func (a *ClaudeAdapter) checkNative(ctx context.Context, mode config.NativeMode, scopedDM bool) CheckStatus {
-	cfg := a.getConfig()
-	st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)
-	if scopedDM {
-		st = a.checkScoped(ctx, st, false, true)
-	}
-	flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--resume", "--include-partial-messages", "--output-format", "--verbose")
-	if mode == config.NativeFull {
-		flags = append(flags, "--dangerously-skip-permissions")
-	}
-	return checkFlags(ctx, st, "", flags...)
+func hasRegularNonEmptyFile(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular() && st.Size() > 0
 }
 
 // ScopedWarnings checks only local artifacts. Keychain credentials and
 // remote model entitlements cannot be confirmed by a filesystem probe.
 func ScopedWarnings(cfg *config.Config, available map[string]bool) []string {
-	if cfg.NativeGroupMode() != "" && cfg.DMPolicy == config.DefaultDMPolicy {
+	if cfg == nil || (cfg.NativeGroupMode() != "" && cfg.DMPolicy == config.DefaultDMPolicy) {
 		return nil // No login symlinks or private profile in either group or admin DM.
 	}
 	user, err := os.UserHomeDir()
 	if err != nil {
 		return []string{"无法定位用户主目录，请确认服务的运行账号。"}
 	}
-	has := func(path string) bool {
-		st, e := os.Stat(path)
-		return e == nil && st.Mode().IsRegular() && st.Size() > 0
-	}
 	var warnings []string
 	needLinks := false
-	if available["codex"] {
-		root := cfg.Agents.Codex.CodexHome
-		if root == "" {
-			root = filepath.Join(user, ".codex")
+	for _, a := range builtinAdapters(cfg.Agents) {
+		if !available[a.Name()] {
+			continue
 		}
-		login := has(filepath.Join(root, "auth.json"))
-		needLinks = login || cfg.IsTrustedGroupMode()
-		if !login && os.Getenv("OPENAI_API_KEY") == "" {
-			warnings = append(warnings, "Codex 群聊未检测到 auth.json 或 OPENAI_API_KEY，请用运行账号确认登录。")
+		da, ok := a.(interface {
+			CredentialSpec(*config.Config, string) CredentialSpec
+		})
+		if !ok {
+			continue
 		}
-	}
-	if available["claude"] {
-		login := has(filepath.Join(user, ".claude", ".credentials.json"))
-		needLinks = needLinks || login || cfg.IsTrustedGroupMode()
-		if cfg.Agents.Claude.UseModelSettings {
-			if _, err := readSafeClaudeModelEnv(user, false); err != nil {
-				warnings = append(warnings, "Claude Code 已启用 use_model_settings，但 "+err.Error()+"。使用 CLI 自带登录时可关闭此项。")
-			}
-		} else if !login && os.Getenv("ANTHROPIC_API_KEY") == "" && os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
-			warnings = append(warnings, "Claude Code 未检测到登录文件或认证环境变量。请确认系统钥匙串，使用 settings.json 的模型认证时开启 use_model_settings。")
-		}
+		spec := da.CredentialSpec(cfg, user)
+		warnings = append(warnings, spec.Warnings...)
+		needLinks = needLinks || spec.NeedLinks
 	}
 	if needLinks {
 		if err := checkLinks(cfg.DataDir); err != nil {

@@ -15,6 +15,8 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
+var _ DescribedAdapter = (*OpenCodeAdapter)(nil)
+
 type OpenCodeAdapter struct {
 	mu  sync.RWMutex
 	cfg config.OpenCodeConfig
@@ -42,27 +44,106 @@ func (a *OpenCodeAdapter) UpdateConfig(cfg config.OpenCodeConfig) {
 
 func (a *OpenCodeAdapter) Name() string        { return "opencode" }
 func (a *OpenCodeAdapter) DisplayName() string { return "OpenCode" }
+func (a *OpenCodeAdapter) Aliases() []string   { return []string{"oc"} }
+
+func (a *OpenCodeAdapter) WithSelection(s Selection) Adapter {
+	c := a.getConfig()
+	c.Model = override(s.Model, c.Model)
+	return NewOpenCodeAdapter(c)
+}
+
+func (a *OpenCodeAdapter) ResolveProfile(model, effort string) Profile {
+	cfg := a.getConfig()
+	return Profile{
+		Model:     override(model, cfg.Model),
+		Effort:    effort,
+		Variant:   cfg.AgentName,
+		AdminMode: "本机原生配置",
+	}
+}
+
+func (a *OpenCodeAdapter) ExecutionPolicy() any {
+	c := a.getConfig()
+	c.Model = ""
+	return c
+}
 
 func (a *OpenCodeAdapter) Capabilities() Capabilities {
 	return Capabilities{
 		SupportsDraft:        true,
 		NativeSystemPrompt:   false,
-		NativeImages:         true,
-		NativeFiles:          true,
 		PersistentSession:    false,
+		SupportsWorkspaceMCP: true,
 		SupportsScopedMCP:    false,
 		SupportsTrustedGroup: false,
 	}
 }
 
 func (a *OpenCodeAdapter) Check(ctx context.Context) CheckStatus {
-	cfg := a.getConfig()
-	st := openCodeVersion(ctx, cfg.Binary)
-	flags := []string{"--standalone", "--format", "--session"}
-	if cfg.Model != "" {
-		flags = append(flags, "--model")
+	return a.CheckScope(ctx, SurfaceScoped, nil)
+}
+
+func (a *OpenCodeAdapter) CheckScope(ctx context.Context, surface CheckSurface, cfg *config.Config) CheckStatus {
+	acfg := a.getConfig()
+	switch surface {
+	case SurfaceAdminDM:
+		flags := extractCheckFlags(a.coreArgs(acfg, TurnRequest{ThreadID: "probe", PromptInput: PromptInput{IsAdmin: true}}))
+		return checkFlags(ctx, CheckBinaryVersion(ctx, a.Name(), acfg.Binary), "run", flags...)
+	case SurfaceGroup:
+		if cfg != nil && cfg.NativeGroupMode() != "" {
+			return CheckStatus{Name: a.Name(), hint: "不支持原生群"}
+		}
+		fallthrough
+	default:
+		flags := extractCheckFlags(a.coreArgs(acfg, TurnRequest{ThreadID: "probe", PromptInput: PromptInput{IsGroup: true}}))
+		return checkFlags(ctx, openCodeVersion(ctx, acfg.Binary), "run", flags...)
 	}
-	return checkFlags(ctx, st, "run", flags...)
+}
+
+func (a *OpenCodeAdapter) CredentialSpec(cfg *config.Config, userHome string) CredentialSpec {
+	acfg := a.getConfig()
+	var paths []string
+	if userHome != "" {
+		paths = appendCredentialFiles(paths, filepath.Join(userHome, ".local", "share"), filepath.Join("opencode", "auth.json"))
+	}
+	paths = appendCredentialFiles(paths, os.Getenv("XDG_DATA_HOME"), filepath.Join("opencode", "auth.json"))
+	for name, home := range acfg.Env {
+		if envKeyNorm(name) == "XDG_DATA_HOME" {
+			paths = appendCredentialFiles(paths, home, filepath.Join("opencode", "auth.json"))
+		}
+	}
+	spec := CredentialSpec{Env: acfg.Env, Paths: paths}
+	if cfg != nil && userHome != "" {
+		login := hasRegularNonEmptyFile(filepath.Join(userHome, ".local", "share", "opencode", "auth.json"))
+		spec.NeedLinks = login
+		cfgDir := os.Getenv("XDG_CONFIG_HOME")
+		if !filepath.IsAbs(cfgDir) {
+			cfgDir = filepath.Join(userHome, ".config")
+		}
+		ocCfgPath := filepath.Join(cfgDir, "opencode", "opencode.json")
+		hasCfg := hasRegularNonEmptyFile(ocCfgPath)
+		if !login {
+			if hasCfg {
+				spec.Warnings = append(spec.Warnings, "OpenCode 受限会话未检测到 auth.json；检测到本地 opencode.json，受限群聊不继承自定义供应商配置，请用运行账号确认登录。")
+			} else {
+				spec.Warnings = append(spec.Warnings, "OpenCode 受限会话未检测到 auth.json，请用运行账号确认登录。")
+			}
+		} else if hasOpenCodeCustomProviders(ocCfgPath) {
+			spec.Warnings = append(spec.Warnings, "OpenCode 检测到本地 opencode.json 自定义供应商配置；受限会话仅挂载 auth.json，不继承本地 opencode.json。")
+		}
+	}
+	return spec
+}
+
+func hasOpenCodeCustomProviders(path string) bool {
+	var settings struct {
+		Provider  map[string]json.RawMessage
+		Providers map[string]json.RawMessage
+	}
+	if json.Unmarshal(readModelFile(path), &settings) != nil {
+		return false
+	}
+	return len(settings.Provider) > 0 || len(settings.Providers) > 0
 }
 
 func openCodeVersion(ctx context.Context, binary string) CheckStatus {
@@ -80,8 +161,7 @@ func openCodeV2(raw string) bool {
 	return strings.HasPrefix(strings.TrimPrefix(version, "v"), "2.")
 }
 
-func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
-	cfg := a.getConfig()
+func (a *OpenCodeAdapter) coreArgs(cfg config.OpenCodeConfig, req TurnRequest) []string {
 	args := []string{"run", "--format", "json"}
 	if req.scoped() {
 		args = append(args, "--standalone")
@@ -91,16 +171,18 @@ func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
 	if strings.TrimSpace(req.ThreadID) != "" {
 		args = append(args, "--session", req.ThreadID)
 	}
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = strings.TrimSpace(cfg.Model)
-	}
-	if model != "" {
+	if model := override(req.Model, cfg.Model); model != "" {
 		args = append(args, "--model", model)
 	}
 	if agentName := strings.TrimSpace(cfg.AgentName); agentName != "" && !req.scoped() {
 		args = append(args, "--agent", agentName)
 	}
+	return args
+}
+
+func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
+	cfg := a.getConfig()
+	args := a.coreArgs(cfg, req)
 	if !req.scoped() {
 		for _, p := range append(append([]string{}, req.ImagePaths...), req.FilePaths...) {
 			if strings.TrimSpace(p) != "" {
@@ -285,6 +367,7 @@ func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*
 	var textParts []string
 	var explicitErr error
 	var completed bool
+	calls := make(map[string]bool)
 
 	err := ReadJSONLines(r, func(trimmed []byte) bool {
 		var evt map[string]any
@@ -320,13 +403,13 @@ func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*
 			res.observedTool = true
 			if part != nil {
 				toolName, _ := part["tool"].(string)
-				res.recordTool(toolName)
-				if st, ok := part["state"].(map[string]any); ok && st["status"] == "error" {
+				firstSeen := recordOpenCodeTool(res, part, toolName, calls)
+				if st, ok := part["state"].(map[string]any); ok && (st["status"] == "error" || st["status"] == "failed") {
 					service := cliService(toolName, st["input"])
 					res.recordCLIError(service, st["error"])
 					res.recordCLIError(service, st["output"])
 				}
-				if emit == nil {
+				if emit == nil || !firstSeen {
 					return false
 				}
 				var inputStr string
@@ -350,7 +433,7 @@ func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*
 					res.Usage.InputTokens += jsonInt64(tokens["input"])
 					res.Usage.OutputTokens += jsonInt64(tokens["output"])
 					if cache, ok := tokens["cache"].(map[string]any); ok {
-						res.Usage.CachedTokens += jsonInt64(cache["read"])
+						res.Usage.CachedTokens += jsonInt64(cache["read"]) + jsonInt64(cache["write"])
 					}
 				}
 			}
@@ -399,4 +482,38 @@ func extractOpenCodeError(evt map[string]any) string {
 func isStaleOpenCodeError(a, b string) bool {
 	s := strings.ToLower(a + " " + b)
 	return strings.Contains(s, "session not found") || strings.Contains(s, "unknown session")
+}
+
+// recordOpenCodeTool tracks unique tool call lifecycles (pending/running ->
+// completed/error) by callID (or part id fallback) so multi-event OpenCode
+// streams produce accurate paired ToolCalls, ToolReturns and ToolFailures.
+// It returns true on the first event for a call (or when no ID is present).
+func recordOpenCodeTool(r *TurnResult, part map[string]any, toolName string, calls map[string]bool) bool {
+	r.recordTool(toolName)
+	id, _ := part["callID"].(string)
+	if id == "" {
+		id, _ = part["id"].(string)
+	}
+	if id == "" || len(id) > 256 {
+		return true
+	}
+	done, seen := calls[id]
+	if done {
+		return false
+	}
+	if !seen {
+		r.ToolCalls++
+		calls[id] = false
+	}
+	st, _ := part["state"].(map[string]any)
+	status, _ := st["status"].(string)
+	switch {
+	case status == "error" || status == "failed" || st["error"] != nil || st["isError"] == true || st["is_error"] == true:
+		calls[id] = true
+		r.ToolFailures++
+	case status == "completed" || status == "success":
+		calls[id] = true
+		r.ToolReturns++
+	}
+	return !seen
 }

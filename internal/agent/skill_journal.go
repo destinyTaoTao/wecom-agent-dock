@@ -113,12 +113,38 @@ func (p *journalProofs) take(tool string) string {
 }
 
 type journalBinding struct {
-	base, root, source string
-	query              config.TrustedQuery
+	base, root, legacyRoot, source string
+	query                          config.TrustedQuery
+}
+
+var sessionSegmentUnescape = strings.NewReplacer("%3A", ":", "%3a", ":", "%25", "%")
+
+func (r TurnRequest) journalUserID() string {
+	if u := strings.TrimSpace(r.UserID); u != "" {
+		return u
+	}
+	key := strings.TrimSpace(r.SessionKey)
+	if key == "" {
+		return ""
+	}
+	key = strings.TrimSuffix(key, ":exec")
+	last := strings.LastIndexByte(key, ':')
+	if last <= 0 || last == len(key)-1 {
+		return ""
+	}
+	head := key[:last]
+	if sep := strings.LastIndexByte(head, ':'); sep >= 0 {
+		if sep == 0 || sep == len(head)-1 {
+			return ""
+		}
+		return sessionSegmentUnescape.Replace(head[sep+1:])
+	}
+	return sessionSegmentUnescape.Replace(key[last+1:])
 }
 
 func (r TurnRequest) journalBinding(dir, tool string, q config.TrustedQuery, params map[string]config.QueryParam) (journalBinding, bool) {
-	if q.Journal == "" || q.CodeSHA256 == "" || r.SessionKey == "" || !filepath.IsAbs(r.GroupDir) {
+	userID := r.journalUserID()
+	if q.Journal == "" || q.CodeSHA256 == "" || userID == "" || !filepath.IsAbs(r.GroupDir) {
 		return journalBinding{}, false
 	}
 	if _, err := skillEntry(dir, config.TrustedQuery{Script: journalScript}); err != nil {
@@ -133,10 +159,20 @@ func (r TurnRequest) journalBinding(dir, tool string, q config.TrustedQuery, par
 			site = p.Values[0]
 		}
 	}
-	// A change of action, environment or policy starts a separate notebook.
-	data, _ := json.Marshal([]any{r.GroupDir, tool, q, site, r.ReadOnlyMCP[q.MCPSource], r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness})
+	base := filepath.Dir(filepath.Dir(r.GroupDir))
+	// Bind notebook location to (GroupDir, UserID, Skill, tool, site, IsAdmin, OriginalBusiness),
+	// decoupled from CLI agent name (SessionKey suffix) and reviewed CodeSHA256 updates.
+	data, _ := json.Marshal([]any{r.GroupDir, userID, q.Skill, tool, site, r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness})
 	key := sha256.Sum256(data)
-	return journalBinding{base: filepath.Dir(filepath.Dir(r.GroupDir)), root: filepath.Join(r.privateHomePath("skill-journals"), fmt.Sprintf("%x", key[:16])), source: dir, query: q}, true
+	root := filepath.Join(base, "private", "skill-journals", fmt.Sprintf("%x", key[:16]))
+
+	var legacyRoot string
+	if r.SessionKey != "" {
+		legacyData, _ := json.Marshal([]any{r.GroupDir, tool, q, site, r.ReadOnlyMCP[q.MCPSource], r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness})
+		legacyKey := sha256.Sum256(legacyData)
+		legacyRoot = filepath.Join(r.privateHomePath("skill-journals"), fmt.Sprintf("%x", legacyKey[:16]))
+	}
+	return journalBinding{base: base, root: root, legacyRoot: legacyRoot, source: dir, query: q}, true
 }
 
 func addJournalTools(tools localTools, active *turnResources, id [32]byte, drop []string, bindings map[string]journalBinding) {
@@ -153,12 +189,16 @@ func addJournalTools(tools localTools, active *turnResources, id [32]byte, drop 
 			if !ok || turn == nil || !turn.trusted {
 				return "", fs.ErrPermission
 			}
-			data, err := j.read()
+			data, activePath, err := j.readWithSource()
 			if err != nil {
 				return "", err
 			}
 			if len(data) == 0 {
 				return "暂无本会话的排查笔记。", nil
+			}
+			if activePath != "" {
+				now := time.Now()
+				_ = os.Chtimes(activePath, now, now)
 			}
 			if len(data) > 12000 {
 				data = data[len(data)-12000:]
@@ -200,38 +240,65 @@ func addJournalTools(tools localTools, active *turnResources, id [32]byte, drop 
 	}
 }
 
-func (j journalBinding) path() string {
-	return filepath.Join(j.root, filepath.FromSlash(j.query.Journal))
+func (j journalBinding) targetPath(root string) string {
+	return filepath.Join(root, filepath.FromSlash(j.query.Journal))
 }
 
-func (j journalBinding) read() ([]byte, error) {
-	path := j.path()
+func (j journalBinding) path() string {
+	return j.targetPath(j.root)
+}
+
+func (j journalBinding) readFrom(root string) ([]byte, bool, error) {
+	if root == "" {
+		return nil, false, nil
+	}
+	path := j.targetPath(root)
 	parent, err := manageddir.Open(j.base, filepath.Dir(path), false)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, fs.ErrPermission
+		return nil, false, fs.ErrPermission
 	}
 	defer parent.Close()
 	name := filepath.Base(path)
 	info, err := parent.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil || !info.Mode().IsRegular() || info.Size() > journalLimit {
-		return nil, fs.ErrPermission
+		return nil, false, fs.ErrPermission
 	}
 	f, err := parent.Open(name)
 	if err != nil {
-		return nil, errQueryUnavailable
+		return nil, false, errQueryUnavailable
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, journalLimit+1))
 	if err != nil || len(data) > journalLimit || !utf8.Valid(data) {
-		return nil, errQueryUnavailable
+		return nil, false, errQueryUnavailable
 	}
-	return data, nil
+	return data, true, nil
+}
+
+func (j journalBinding) readWithSource() ([]byte, string, error) {
+	data, exists, err := j.readFrom(j.root)
+	if err != nil || exists {
+		return data, j.path(), err
+	}
+	if j.legacyRoot != "" && j.legacyRoot != j.root {
+		legacyPath := j.targetPath(j.legacyRoot)
+		data, exists, err = j.readFrom(j.legacyRoot)
+		if err != nil || exists {
+			return data, legacyPath, err
+		}
+	}
+	return nil, "", nil
+}
+
+func (j journalBinding) read() ([]byte, error) {
+	data, _, err := j.readWithSource()
+	return data, err
 }
 
 // The optional writer must be a standalone standard-library script with
@@ -260,13 +327,20 @@ func (j journalBinding) append(ctx context.Context, note string, drop []string) 
 	if info, e := os.Lstat(target + ".lock"); !errors.Is(e, fs.ErrNotExist) && (e != nil || !info.Mode().IsRegular()) {
 		return fs.ErrPermission
 	}
-	old, err := j.read()
+	current, exists, err := j.readFrom(j.root)
 	if err != nil {
 		return err
 	}
 	expected := "missing"
-	if old != nil {
-		expected = fmt.Sprintf("%x", sha256.Sum256(old))
+	old := current
+	if exists {
+		expected = fmt.Sprintf("%x", sha256.Sum256(current))
+	} else if j.legacyRoot != "" && j.legacyRoot != j.root {
+		legacy, _, lerr := j.readFrom(j.legacyRoot)
+		if lerr != nil {
+			return lerr
+		}
+		old = legacy
 	}
 	body := append(old, []byte(note)...)
 	if len(body) > journalLimit {
@@ -286,8 +360,8 @@ func (j journalBinding) append(ctx context.Context, note string, drop []string) 
 	if _, err := runBoundedLookup(ctx, queryPython(), j.root, args, drop, nil); err != nil {
 		return err
 	}
-	saved, err := j.read()
-	if err != nil || !bytes.Equal(saved, body) {
+	saved, savedOK, err := j.readFrom(j.root)
+	if err != nil || !savedOK || !bytes.Equal(saved, body) {
 		return errQueryUnavailable
 	}
 	return nil

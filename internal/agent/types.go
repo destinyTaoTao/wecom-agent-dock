@@ -20,9 +20,8 @@ var ErrOutcomeUnknown = errors.New("执行结果未确认，请先核对工具�
 type Capabilities struct {
 	SupportsDraft        bool // accepts isolated one-shot text only, without tools
 	NativeSystemPrompt   bool // supports dedicated system-prompt flag/file
-	NativeImages         bool // accepts image paths via CLI flags (--image / --file)
-	NativeFiles          bool // accepts file paths via CLI flags (--file)
 	PersistentSession    bool // supports long-lived bidirectional session reuse
+	SupportsWorkspaceMCP bool // mounts loopback dock_read workspace MCP in scoped turns
 	SupportsScopedMCP    bool // mounts controlled read-only MCP via loopback mcp_guard in scoped turns
 	SupportsNativeGroup  bool // loads the CLI’s own skills, MCP and shared state without the controlled tool stack
 	SupportsTrustedGroup bool // supports trusted-group local troubleshooting skills/tools in group chats
@@ -79,6 +78,7 @@ type TurnRequest struct {
 	DocNames             []string // optional archived docs/ filenames (synced to PromptInput.DocNames when empty)
 	OnPreview            func(text string)
 	Agent                string // codex | claude | opencode | future adapters
+	UserID               string // optional explicit user ID; falls back to SessionKey user segment
 	SessionKey           string // "<chat_id>:<user_id>:<agent>" for warm pool lookup
 	ThreadID             string // empty for fresh session, non-empty to resume
 	Model                string // optional per-group override
@@ -150,6 +150,35 @@ type Adapter interface {
 	Capabilities() Capabilities
 	Check(ctx context.Context) CheckStatus
 	RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error)
+}
+
+type CheckSurface string
+
+const (
+	SurfaceGroup   CheckSurface = "group"
+	SurfaceScoped  CheckSurface = "scoped"
+	SurfaceAdminDM CheckSurface = "admin_dm"
+)
+
+type CredentialSpec struct {
+	Env       map[string]string
+	Paths     []string
+	Warnings  []string
+	NeedLinks bool
+}
+
+// DescribedAdapter is the self-describing metadata, profile, surface-probe, and
+// credential-isolation contract implemented by built-in CLI adapters so shared
+// engine layers never branch on concrete CLI names. Keeping Adapter minimal
+// preserves lightweight test fakes in upper packages.
+type DescribedAdapter interface {
+	Adapter
+	Aliases() []string
+	WithSelection(Selection) Adapter
+	ResolveProfile(model, effort string) Profile
+	ExecutionPolicy() any
+	CheckScope(ctx context.Context, surface CheckSurface, cfg *config.Config) CheckStatus
+	CredentialSpec(cfg *config.Config, userHome string) CredentialSpec
 }
 
 // PersistentAdapter is an optional extension for adapters that can keep a

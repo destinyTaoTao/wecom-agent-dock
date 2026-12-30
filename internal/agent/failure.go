@@ -54,12 +54,45 @@ func FailureHint(err error) string {
 		return "请管理员在运行机器核对 Agent 登录和供应商认证。请勿在聊天中发送密钥。"
 	case matches("insufficient_quota", "insufficient quota", "quota exceeded", "exceeded your current quota", "credit balance", "usage limit", "额度不足"):
 		return "模型服务提示额度不足，请管理员检查运行账号的用量和额度。"
+	case matches("context_length_exceeded", "context length exceeded", "context_window_exceeded", "context window", "maximum context length", "prompt is too long", "input is too long", "request_too_large", "tokens exceed", "exceeds the maximum number of tokens", "too many tokens", "上下文超限", "上下文长度"):
+		return "当前对话上下文已超出模型窗口限制，请发「换话题：<问题>」或 /new <问题> 开启新会话。"
 	case matches("rate_limit", "rate limit", "too many requests"):
 		return "模型服务可能正在限流，请稍后重试。"
+	case matches("overloaded", "overloaded_error", "bad gateway", "service unavailable", "gateway timeout", "gateway time-out", "temporarily unavailable", "upstream connect error", "connection reset", "econnreset", "etimedout", "tls handshake timeout", "网络重置", "服务繁忙") || hasGatewayHTTPStatus(text):
+		return "上游模型服务繁忙或网络波动，请稍后重试。"
 	case matches("reasoning_effort", "reasoning effort", "invalid effort", "unsupported effort"):
 		return effortHint
 	case matches("model not found", "model_not_found", "unknown model", "invalid model", "invalid_model", "unsupported model", "model is not supported", "model does not exist", "does not exist or you do not have access", "模型不存在"):
 		return modelHint
 	}
 	return ""
+}
+
+func hasGatewayHTTPStatus(lower string) bool {
+	for _, code := range []string{"502", "503", "504", "529"} {
+		for _, prefix := range []string{
+			"http " + code, "http/1.1 " + code, "http/2 " + code,
+			"status " + code, "status: " + code, "status=" + code,
+			"status code " + code, "status code: " + code,
+			"error " + code, "code " + code, "code: " + code,
+			"(" + code + ")",
+		} {
+			idx := strings.Index(lower, prefix)
+			if idx < 0 {
+				continue
+			}
+			end := idx + len(prefix)
+			if strings.HasSuffix(prefix, ")") || end == len(lower) || !isASCIIAlphaNum(lower[end]) {
+				return true
+			}
+		}
+		if strings.HasPrefix(lower, code+" ") {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }

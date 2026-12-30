@@ -20,18 +20,30 @@ import (
 type Engine struct {
 	mu       sync.RWMutex
 	adapters map[string]Adapter
+	aliases  map[string]string
 	order    []string
 	pool     *SessionPool
+}
+
+func builtinAdapters(cfg config.AgentsConfig) []Adapter {
+	cl := NewClaudeAdapter(cfg.Claude)
+	cl.ApplyConfig(cfg)
+	return []Adapter{
+		NewCodexAdapter(cfg.Codex),
+		cl,
+		NewOpenCodeAdapter(cfg.OpenCode),
+	}
 }
 
 func NewEngine(cfg config.AgentsConfig, poolOpts PoolOptions) *Engine {
 	e := &Engine{
 		adapters: make(map[string]Adapter),
+		aliases:  make(map[string]string),
 		pool:     NewSessionPool(poolOpts),
 	}
-	e.Register(NewCodexAdapter(cfg.Codex))
-	e.Register(NewClaudeAdapter(cfg.Claude))
-	e.Register(NewOpenCodeAdapter(cfg.OpenCode))
+	for _, a := range builtinAdapters(cfg) {
+		e.Register(a)
+	}
 	return e
 }
 
@@ -42,19 +54,45 @@ func (e *Engine) Register(a Adapter) {
 	name := a.Name()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.aliases == nil {
+		e.aliases = make(map[string]string)
+	}
+	for alias, target := range e.aliases {
+		if target == name {
+			delete(e.aliases, alias)
+		}
+	}
 	if _, exists := e.adapters[name]; !exists {
 		e.order = append(e.order, name)
 	}
 	e.adapters[name] = a
+	if low := strings.ToLower(strings.TrimSpace(name)); low != "" {
+		e.aliases[low] = name
+	}
+	if da, ok := a.(interface{ Aliases() []string }); ok {
+		for _, raw := range da.Aliases() {
+			if alias := strings.ToLower(strings.TrimSpace(raw)); alias != "" {
+				e.aliases[alias] = name
+			}
+		}
+	}
 }
 
 func (e *Engine) Get(name string) (Adapter, error) {
-	norm := config.NormalizeAgent(name)
-	if norm == "" {
-		norm = name
-	}
+	trimmed := strings.TrimSpace(name)
+	low := strings.ToLower(trimmed)
 	e.mu.RLock()
-	a, ok := e.adapters[norm]
+	a, ok := e.adapters[trimmed]
+	if !ok && low != "" {
+		if canonical, found := e.aliases[low]; found {
+			a, ok = e.adapters[canonical]
+		}
+	}
+	if !ok {
+		if norm := config.NormalizeAgent(trimmed); norm != "" {
+			a, ok = e.adapters[norm]
+		}
+	}
 	e.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("不支持的 Agent 引擎 %q（可选：%s）", name, strings.Join(e.Names(), " / "))
@@ -96,6 +134,33 @@ func (e *Engine) Capabilities(name string) Capabilities {
 		return a.Capabilities()
 	}
 	return Capabilities{}
+}
+
+func (e *Engine) Aliases(name string) []string {
+	if a, err := e.Get(name); err == nil {
+		if da, ok := a.(interface{ Aliases() []string }); ok {
+			return slices.Clone(da.Aliases())
+		}
+	}
+	return nil
+}
+
+func (e *Engine) ResolveProfile(name, model, effort string) Profile {
+	if a, err := e.Get(name); err == nil {
+		if da, ok := a.(interface{ ResolveProfile(string, string) Profile }); ok {
+			return da.ResolveProfile(model, effort)
+		}
+	}
+	return Profile{Model: model, Effort: effort, AdminMode: "本机原生配置"}
+}
+
+func (e *Engine) ExecutionPolicy(name string) any {
+	if a, err := e.Get(name); err == nil {
+		if da, ok := a.(interface{ ExecutionPolicy() any }); ok {
+			return da.ExecutionPolicy()
+		}
+	}
+	return nil
 }
 
 func (e *Engine) PoolStats() PoolStats {
@@ -193,20 +258,15 @@ func (e *Engine) CheckScopes(ctx context.Context, cfg *config.Config) []ScopeChe
 	for i, a := range list {
 		wg.Go(func() {
 			c := &out[i]
-			native := group.NativeGroupMode() != ""
-			if native && !a.Capabilities().SupportsNativeGroup {
-				c.Group = CheckStatus{Name: a.Name(), hint: "不支持原生群"}
-			} else {
-				c.Group = checkAdapter(ctx, a, &group)
-			}
+			c.Group = checkSurface(ctx, a, SurfaceGroup, &group)
 			if cfg.DMPolicy != config.DefaultDMPolicy {
 				scoped := c.Group
-				if native || group.IsTrustedGroupMode() {
-					scoped = a.Check(ctx)
+				if group.NativeGroupMode() != "" || group.IsTrustedGroupMode() {
+					scoped = checkSurface(ctx, a, SurfaceScoped, cfg)
 				}
 				c.MemberDM = &scoped
 			}
-			c.AdminDM = checkAdminDM(ctx, a)
+			c.AdminDM = checkSurface(ctx, a, SurfaceAdminDM, cfg)
 		})
 	}
 	wg.Wait()
@@ -229,15 +289,20 @@ func (e *Engine) CheckForConfig(ctx context.Context, cfg *config.Config) []Check
 }
 
 func checkAdapter(ctx context.Context, a Adapter, cfg *config.Config) CheckStatus {
-	if claude, ok := a.(*ClaudeAdapter); ok && cfg != nil && cfg.IsTrustedGroupMode() {
-		return claude.checkScoped(ctx, CheckBinaryVersion(ctx, claude.Name(), claude.getConfig().Binary), true, cfg.DMPolicy != config.DefaultDMPolicy)
+	if cfg == nil {
+		return checkSurface(ctx, a, SurfaceScoped, nil)
 	}
-	if mode := cfg.NativeGroupMode(); mode != "" && a.Capabilities().SupportsNativeGroup {
-		if checker, ok := a.(interface {
-			checkNative(context.Context, config.NativeMode, bool) CheckStatus
-		}); ok {
-			return checker.checkNative(ctx, mode, cfg.DMPolicy != config.DefaultDMPolicy)
-		}
+	return checkSurface(ctx, a, SurfaceGroup, cfg)
+}
+
+func checkSurface(ctx context.Context, a Adapter, surface CheckSurface, cfg *config.Config) CheckStatus {
+	if surface == SurfaceGroup && cfg != nil && cfg.NativeGroupMode() != "" && !a.Capabilities().SupportsNativeGroup {
+		return CheckStatus{Name: a.Name(), hint: "不支持原生群"}
+	}
+	if checker, ok := a.(interface {
+		CheckScope(context.Context, CheckSurface, *config.Config) CheckStatus
+	}); ok {
+		return checker.CheckScope(ctx, surface, cfg)
 	}
 	return a.Check(ctx)
 }
@@ -247,27 +312,19 @@ func checkAdapter(ctx context.Context, a Adapter, cfg *config.Config) CheckStatu
 // A nil config selects the admin DM path, independent of group/DM policy.
 func (e *Engine) CheckSelection(ctx context.Context, cfg *config.Config, s Selection) CheckStatus {
 	a, err := e.Get(s.Agent)
-	if err != nil || cfg.NativeGroupMode() != "" && !a.Capabilities().SupportsNativeGroup {
+	if err != nil {
 		return CheckStatus{Name: s.Agent}
 	}
-	switch adapter := a.(type) {
-	case *CodexAdapter:
-		c := adapter.getConfig()
-		c.Model, c.Effort = override(s.Model, c.Model), override(s.Effort, c.Effort)
-		a = NewCodexAdapter(c)
-	case *ClaudeAdapter:
-		c := adapter.getConfig()
-		c.Model, c.Effort = override(s.Model, c.Model), override(s.Effort, c.Effort)
-		a = NewClaudeAdapter(c)
-	case *OpenCodeAdapter:
-		c := adapter.getConfig()
-		c.Model = override(s.Model, c.Model)
-		a = NewOpenCodeAdapter(c)
+	if cfg != nil && cfg.NativeGroupMode() != "" && !a.Capabilities().SupportsNativeGroup {
+		return CheckStatus{Name: a.Name(), hint: "不支持原生群"}
+	}
+	if selectable, ok := a.(interface{ WithSelection(Selection) Adapter }); ok {
+		a = selectable.WithSelection(s)
 	}
 	if cfg == nil {
-		return checkAdminDM(ctx, a)
+		return checkSurface(ctx, a, SurfaceAdminDM, nil)
 	}
-	return checkAdapter(ctx, a, cfg)
+	return checkSurface(ctx, a, SurfaceGroup, cfg)
 }
 
 // RunTurn executes a turn against the selected Adapter, transparently handling:

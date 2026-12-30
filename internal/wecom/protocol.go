@@ -197,6 +197,17 @@ type FeedbackEvent struct {
 	CreateTime int64
 }
 
+type EnterChatEvent struct {
+	BotName    string
+	BotID      string
+	MsgID      string
+	ChatID     string // internal conversation key; use ReplyCtx for delivery
+	ChatType   string // "single" or "group"
+	UserID     string
+	CreateTime int64
+	ReplyCtx   ReplyContext
+}
+
 // Admitted releases the next callback from this sender once FIFO order is established.
 func (m *IncomingMessage) Admitted() {
 	if m.release != nil {

@@ -20,7 +20,7 @@ type ReviewCounts struct {
 
 func (s *Store) ReviewCounts(chatID string, since time.Time) (ReviewCounts, error) {
 	var c ReviewCounts
-	err := s.db.QueryRow(`SELECT
+	err := s.reader().QueryRow(`SELECT
 		COUNT(*) FILTER (WHERE status='ok'),
 		COUNT(*) FILTER (WHERE status IN ('error','partial')),
 		COUNT(*) FILTER (WHERE status='timeout'),
@@ -40,7 +40,7 @@ type ReviewEntry struct {
 func (s *Store) ReviewEntries(chatID string, since time.Time, code string) ([]ReviewEntry, error) {
 	// Only surface delivered, current-context replies. A code is scoped to the
 	// chat and still has to match a single candidate at pin time.
-	rows, err := s.db.Query(`WITH votes AS (
+	rows, err := s.reader().Query(`WITH votes AS (
 		SELECT r.stream_id, r.created_at,
 			COUNT(*) FILTER (WHERE f.rating=1) AS likes,
 			COUNT(*) FILTER (WHERE f.rating=2) AS dislikes
@@ -72,9 +72,28 @@ func (s *Store) ReviewEntries(chatID string, since time.Time, code string) ([]Re
 	return entries, rows.Err()
 }
 
+// PendingPositiveReviewCount returns the number of unarchived public replies in
+// chatID since cutoff that have positive feedback and no negative feedback.
+func (s *Store) PendingPositiveReviewCount(chatID string, since time.Time) (int, error) {
+	var n int
+	err := s.reader().QueryRow(`WITH votes AS (
+		SELECT r.stream_id,
+			COUNT(*) FILTER (WHERE f.rating=1) AS likes,
+			COUNT(*) FILTER (WHERE f.rating=2) AS dislikes
+		FROM recent_replies r
+		JOIN feedback_logs f ON f.stream_id=r.stream_id AND f.chat_id=r.chat_id
+		WHERE r.chat_id=? AND r.created_at>=? AND r.agent NOT LIKE '%:exec'
+			AND r.stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
+			AND f.rating IN (1,2) AND `+latestVote+`
+		GROUP BY r.stream_id
+	)
+	SELECT COUNT(*) FROM votes WHERE likes > 0 AND dislikes = 0`, chatID, since.Unix()).Scan(&n)
+	return n, err
+}
+
 func (s *Store) LastPublicStream(chatID, userID string, since time.Time) (string, error) {
 	var id string
-	err := s.db.QueryRow(`SELECT CASE WHEN agent LIKE '%:exec' OR EXISTS (
+	err := s.reader().QueryRow(`SELECT CASE WHEN agent LIKE '%:exec' OR EXISTS (
 			SELECT 1 FROM kv_state WHERE key='replay:blocked:' || stream_id
 		) THEN '' ELSE stream_id END FROM recent_replies
 		WHERE chat_id=? AND user_id=? AND created_at>=?

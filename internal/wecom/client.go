@@ -23,6 +23,7 @@ const (
 	wsPartWaitBudget  = 90 * time.Second
 	wsReconnectWait   = 40 * time.Second
 	wsChunkMaxBytes   = 20480 // UTF-8 bytes per Markdown or stream content field
+	wsWelcomeMaxBytes = 2048  // UTF-8 bytes per enter_chat text welcome reply
 	wsMaxMessageAge   = 10 * time.Minute
 	wsMaxInboundFrame = 2 << 20 // Message metadata; media is downloaded separately.
 )
@@ -39,16 +40,18 @@ var (
 
 type MessageHandler func(*Client, *IncomingMessage)
 type FeedbackHandler func(*Client, *FeedbackEvent)
+type EnterChatHandler func(*Client, *EnterChatEvent)
 type StatusHandler func(botName, status string, err error)
 
 type ClientOptions struct {
-	Name       string
-	BotID      string
-	BotSecret  string
-	WSURL      string
-	OnMessage  MessageHandler
-	OnFeedback FeedbackHandler
-	OnStatus   StatusHandler
+	Name        string
+	BotID       string
+	BotSecret   string
+	WSURL       string
+	OnMessage   MessageHandler
+	OnFeedback  FeedbackHandler
+	OnEnterChat EnterChatHandler
+	OnStatus    StatusHandler
 }
 
 type ackResult struct {
@@ -483,6 +486,62 @@ func (c *Client) handleEventCallback(frame Frame) {
 			}()
 			c.opts.OnFeedback(c, ev)
 		}()
+	case "enter_chat":
+		if c.opts.OnEnterChat == nil || strings.TrimSpace(frame.Headers.ReqID) == "" {
+			return
+		}
+		if body.CreateTime > 0 {
+			ts := body.CreateTime
+			if ts > 1e12 {
+				ts /= 1000
+			}
+			if time.Since(time.Unix(ts, 0)) > wsMaxMessageAge {
+				slog.Debug("wecom ws dropping stale enter_chat", "bot", c.opts.Name, "msgid", body.MsgID)
+				return
+			}
+		}
+		userID := strings.TrimSpace(body.From.UserID)
+		if userID == "" {
+			return
+		}
+		chatType := strings.TrimSpace(body.ChatType)
+		chatID := strings.TrimSpace(body.ChatID)
+		if chatType == "" && chatID == "" {
+			chatType = "single"
+		}
+		if chatType == "single" {
+			chatID = userID
+		} else if chatType != "group" || chatID == "" {
+			return
+		}
+		rctx := ReplyContext{
+			subscription: c.subscription.Load(),
+			ReqID:        frame.Headers.ReqID,
+			ChatID:       chatID,
+			ChatType:     chatType,
+			UserID:       userID,
+		}
+		ev := &EnterChatEvent{
+			BotName:    c.opts.Name,
+			BotID:      c.opts.BotID,
+			MsgID:      body.MsgID,
+			ChatID:     rctx.conversationID(),
+			ChatType:   chatType,
+			UserID:     userID,
+			CreateTime: body.CreateTime,
+			ReplyCtx:   rctx,
+		}
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("wecom enter_chat handler panic recovered",
+						"bot", c.opts.Name, "panic", r, "stack", string(debug.Stack()))
+				}
+			}()
+			c.opts.OnEnterChat(c, ev)
+		}()
 	case "disconnected_event":
 		c.kickedByOther.Store(true)
 		c.closeCurrent()
@@ -710,6 +769,39 @@ func (c *Client) ReplyStreamFrame(ctx context.Context, rctx ReplyContext, stream
 // ReplyText sends a quick single-frame final stream reply.
 func (c *Client) ReplyText(ctx context.Context, rctx ReplyContext, content string) error {
 	return c.ReplyStreamFrame(ctx, rctx, c.nextReqID("reply"), content, true, false)
+}
+
+// ReplyWelcomeText responds to a single-chat enter_chat event via
+// aibot_respond_welcome_msg. It never waits across reconnects or resets the
+// shared WebSocket on timeout because welcome req_ids expire quickly.
+func (c *Client) ReplyWelcomeText(ctx context.Context, rctx ReplyContext, content string) error {
+	redacted := RedactSecrets(content)
+	if rctx.ReqID == "" || strings.TrimSpace(redacted) == "" {
+		return errors.New("wecom: invalid welcome reply parameters")
+	}
+	if len(redacted) > wsWelcomeMaxBytes {
+		redacted = SplitByBytes(redacted, wsWelcomeMaxBytes)[0]
+	}
+	if rctx.subscription != 0 && (!c.Connected() || rctx.subscription != c.subscription.Load()) {
+		return ErrReconnected
+	}
+	if !c.Connected() {
+		return errOffline
+	}
+	if !c.pacer.TryProgress(rctx.conversationID()) {
+		return errThrottled
+	}
+	frame := map[string]any{
+		"cmd":     "aibot_respond_welcome_msg",
+		"headers": map[string]string{"req_id": rctx.ReqID},
+		"body": map[string]any{
+			"msgtype": "text",
+			"text": map[string]string{
+				"content": redacted,
+			},
+		},
+	}
+	return c.writeAndWaitAck(ctx, frame, rctx.ReqID, rctx.subscription, false, false)
 }
 
 // SendMarkdownConfirmed explicitly addresses the callback's conversation.

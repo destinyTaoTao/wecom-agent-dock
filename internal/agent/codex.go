@@ -17,6 +17,8 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
+var _ DescribedAdapter = (*CodexAdapter)(nil)
+
 type CodexAdapter struct {
 	mu  sync.RWMutex
 	cfg config.CodexConfig
@@ -44,14 +46,36 @@ func (a *CodexAdapter) UpdateConfig(cfg config.CodexConfig) {
 
 func (a *CodexAdapter) Name() string        { return "codex" }
 func (a *CodexAdapter) DisplayName() string { return "Codex" }
+func (a *CodexAdapter) Aliases() []string   { return []string{"gpt"} }
+
+func (a *CodexAdapter) WithSelection(s Selection) Adapter {
+	c := a.getConfig()
+	c.Model, c.Effort = override(s.Model, c.Model), override(s.Effort, c.Effort)
+	return NewCodexAdapter(c)
+}
+
+func (a *CodexAdapter) ResolveProfile(model, effort string) Profile {
+	cfg := a.getConfig()
+	mode := override(cfg.SandboxMode, "read-only")
+	return Profile{
+		Model:     override(model, cfg.Model),
+		Effort:    override(effort, cfg.Effort),
+		AdminMode: fmt.Sprintf("`%s` · 本机原生 MCP", mode),
+	}
+}
+
+func (a *CodexAdapter) ExecutionPolicy() any {
+	c := a.getConfig()
+	c.Model, c.Effort = "", ""
+	return c
+}
 
 func (a *CodexAdapter) Capabilities() Capabilities {
 	return Capabilities{
 		SupportsDraft:        true,
 		NativeSystemPrompt:   false,
-		NativeImages:         true,
-		NativeFiles:          false,
 		PersistentSession:    false,
+		SupportsWorkspaceMCP: true,
 		SupportsScopedMCP:    true,
 		SupportsTrustedGroup: true,
 		SupportsNativeGroup:  true,
@@ -59,18 +83,68 @@ func (a *CodexAdapter) Capabilities() Capabilities {
 }
 
 func (a *CodexAdapter) Check(ctx context.Context) CheckStatus {
-	return a.checkScoped(ctx, CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary))
+	return a.CheckScope(ctx, SurfaceScoped, nil)
 }
 
-func (a *CodexAdapter) checkScoped(ctx context.Context, st CheckStatus) CheckStatus {
-	cfg := a.getConfig()
-	common := profileFlags(cfg.Model, cfg.Effort, "--config", "--strict-config", "--ignore-rules", "--disable", "--json", "--skip-git-repo-check")
-	st = checkFlags(ctx, st, "exec", append(common, "--no-subagents")...)
-	return checkFlags(ctx, st, "exec resume", common...)
+func (a *CodexAdapter) CheckScope(ctx context.Context, surface CheckSurface, cfg *config.Config) CheckStatus {
+	acfg := a.getConfig()
+	st := CheckBinaryVersion(ctx, a.Name(), acfg.Binary)
+	switch surface {
+	case SurfaceAdminDM:
+		return a.probeSurface(ctx, st, acfg, TurnRequest{PromptInput: PromptInput{IsAdmin: true}})
+	case SurfaceGroup:
+		if cfg != nil {
+			if mode := cfg.NativeGroupMode(); mode != "" {
+				if cfg.DMPolicy != config.DefaultDMPolicy {
+					st = a.probeSurface(ctx, st, acfg, TurnRequest{PromptInput: PromptInput{IsGroup: true}})
+				}
+				return a.probeSurface(ctx, st, acfg, TurnRequest{NativeMode: mode, PromptInput: PromptInput{IsGroup: true}})
+			}
+		}
+		fallthrough
+	default:
+		return a.probeSurface(ctx, st, acfg, TurnRequest{PromptInput: PromptInput{IsGroup: true}})
+	}
 }
 
-func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
-	cfg := a.getConfig()
+func (a *CodexAdapter) probeSurface(ctx context.Context, st CheckStatus, cfg config.CodexConfig, reqFresh TurnRequest) CheckStatus {
+	reqResume := reqFresh
+	reqResume.ThreadID = "probe"
+	freshFlags := extractCheckFlags(append(a.coreArgs(cfg, reqFresh), "--json"))
+	resumeFlags := extractCheckFlags(append(a.coreArgs(cfg, reqResume), "--json"))
+	st = checkFlags(ctx, st, "exec", freshFlags...)
+	return checkFlags(ctx, st, "exec resume", resumeFlags...)
+}
+
+func (a *CodexAdapter) CredentialSpec(cfg *config.Config, userHome string) CredentialSpec {
+	acfg := a.getConfig()
+	var paths []string
+	if userHome != "" {
+		paths = appendCredentialFiles(paths, filepath.Join(userHome, ".codex"), "auth.json")
+	}
+	paths = appendCredentialFiles(paths, os.Getenv("CODEX_HOME"), "auth.json")
+	paths = appendCredentialFiles(paths, acfg.CodexHome, "auth.json")
+	for name, home := range acfg.Env {
+		if envKeyNorm(name) == "CODEX_HOME" {
+			paths = appendCredentialFiles(paths, home, "auth.json")
+		}
+	}
+	spec := CredentialSpec{Env: acfg.Env, Paths: paths}
+	if cfg != nil && userHome != "" {
+		root := strings.TrimSpace(acfg.CodexHome)
+		if root == "" {
+			root = filepath.Join(userHome, ".codex")
+		}
+		login := hasRegularNonEmptyFile(filepath.Join(root, "auth.json"))
+		spec.NeedLinks = login || cfg.IsTrustedGroupMode()
+		if !login && os.Getenv("OPENAI_API_KEY") == "" {
+			spec.Warnings = append(spec.Warnings, "Codex 群聊未检测到 auth.json 或 OPENAI_API_KEY，请用运行账号确认登录。")
+		}
+	}
+	return spec
+}
+
+func (a *CodexAdapter) coreArgs(cfg config.CodexConfig, req TurnRequest) []string {
 	isResume := strings.TrimSpace(req.ThreadID) != ""
 	var args []string
 	if isResume {
@@ -95,24 +169,13 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 			args = append(args, "--disable", feature)
 		}
 	} else {
-		switch strings.ToLower(strings.TrimSpace(cfg.SandboxMode)) {
-		case "read-only":
+		mode := strings.ToLower(strings.TrimSpace(cfg.SandboxMode))
+		switch mode {
+		case "read-only", "workspace-write", "danger-full-access":
 			if isResume {
-				args = append(args, "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
+				args = append(args, "-c", fmt.Sprintf("sandbox_mode=%q", mode), "-c", `approval_policy="never"`)
 			} else {
-				args = append(args, "--sandbox", "read-only", "-c", `approval_policy="never"`)
-			}
-		case "workspace-write":
-			if isResume {
-				args = append(args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
-			} else {
-				args = append(args, "--sandbox", "workspace-write", "-c", `approval_policy="never"`)
-			}
-		case "danger-full-access":
-			if isResume {
-				args = append(args, "-c", `sandbox_mode="danger-full-access"`, "-c", `approval_policy="never"`)
-			} else {
-				args = append(args, "--sandbox", "danger-full-access", "-c", `approval_policy="never"`)
+				args = append(args, "-c", `approval_policy="never"`, "--sandbox", mode)
 			}
 		case "yolo":
 			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
@@ -121,16 +184,19 @@ func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
 		}
 	}
 
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = strings.TrimSpace(cfg.Model)
-	}
-	if model != "" {
+	if model := override(req.Model, cfg.Model); model != "" {
 		args = append(args, "--model", model)
 	}
 	if effort := override(req.Effort, cfg.Effort); effort != "" {
 		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", effort))
 	}
+	return args
+}
+
+func (a *CodexAdapter) buildArgs(req TurnRequest) []string {
+	cfg := a.getConfig()
+	isResume := strings.TrimSpace(req.ThreadID) != ""
+	args := a.coreArgs(cfg, req)
 	if !req.scoped() && !req.nativeGroup() {
 		args = append(args, cfg.ExtraArgs...)
 	}

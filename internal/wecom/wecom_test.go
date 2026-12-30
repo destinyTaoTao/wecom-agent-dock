@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -449,4 +450,138 @@ func TestPrependMentionAndLivePreview(t *testing.T) {
 		}
 	}
 	trC.mu.Unlock()
+}
+
+func TestClientEnterChatAndReplyWelcomeText(t *testing.T) {
+	var _ WelcomeTransport = (*Client)(nil)
+
+	offlineClient := NewClient(ClientOptions{BotID: "bot-1", BotSecret: "sec-1"})
+	if err := offlineClient.ReplyWelcomeText(context.Background(), ReplyContext{ReqID: "r1", ChatID: "bob", ChatType: "single", UserID: "bob"}, "hi"); !errors.Is(err, errOffline) {
+		t.Fatalf("expected errOffline when disconnected, got %v", err)
+	}
+	if err := offlineClient.ReplyWelcomeText(context.Background(), ReplyContext{ReqID: "r1", ChatID: "bob", ChatType: "single", UserID: "bob", subscription: 1}, "hi"); !errors.Is(err, ErrReconnected) {
+		t.Fatalf("expected ErrReconnected on stale subscription, got %v", err)
+	}
+
+	upgrader := websocket.Upgrader{}
+	welcomeFrames := make(chan Frame, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		var sub Frame
+		if err := conn.ReadJSON(&sub); err != nil || sub.Cmd != "aibot_subscribe" {
+			return
+		}
+		zero := 0
+		_ = conn.WriteJSON(Frame{Headers: sub.Headers, ErrCode: &zero, ErrMsg: "ok"})
+
+		// 1. Stale enter_chat (>10m old) should be dropped silently.
+		staleBody, _ := json.Marshal(map[string]any{
+			"msgid":       "ev-stale",
+			"aibotid":     "bot-1",
+			"chattype":    "single",
+			"create_time": time.Now().Add(-20 * time.Minute).Unix(),
+			"from":        map[string]string{"userid": "stale-user"},
+			"msgtype":     "event",
+			"event":       map[string]string{"eventtype": "enter_chat"},
+		})
+		_ = conn.WriteJSON(Frame{Cmd: "aibot_event_callback", Headers: FrameHeaders{ReqID: "req-stale"}, Body: staleBody})
+
+		// 2. First valid enter_chat triggers an intentional panic in handler to verify recovery.
+		panicBody, _ := json.Marshal(map[string]any{
+			"msgid":       "ev-panic",
+			"aibotid":     "bot-1",
+			"chattype":    "single",
+			"create_time": time.Now().Unix(),
+			"from":        map[string]string{"userid": "panic-user"},
+			"msgtype":     "event",
+			"event":       map[string]string{"eventtype": "enter_chat"},
+		})
+		_ = conn.WriteJSON(Frame{Cmd: "aibot_event_callback", Headers: FrameHeaders{ReqID: "req-panic"}, Body: panicBody})
+
+		// 3. Second valid enter_chat sends a welcome reply containing a secret to verify wire format + redaction.
+		validBody, _ := json.Marshal(map[string]any{
+			"msgid":       "ev-welcome",
+			"aibotid":     "bot-1",
+			"chattype":    "single",
+			"create_time": time.Now().Unix(),
+			"from":        map[string]string{"userid": "bob"},
+			"msgtype":     "event",
+			"event":       map[string]string{"eventtype": "enter_chat"},
+		})
+		_ = conn.WriteJSON(Frame{Cmd: "aibot_event_callback", Headers: FrameHeaders{ReqID: "req-welcome-1"}, Body: validBody})
+
+		var reply Frame
+		if err := conn.ReadJSON(&reply); err != nil {
+			return
+		}
+		welcomeFrames <- reply
+		_ = conn.WriteJSON(Frame{Headers: reply.Headers, ErrCode: &zero, ErrMsg: "ok"})
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	gotEvent := make(chan *EnterChatEvent, 2)
+	replyErrCh := make(chan error, 1)
+
+	client := NewClient(ClientOptions{
+		Name:      "welcome-bot",
+		BotID:     "bot-1",
+		BotSecret: "sec-1",
+		WSURL:     wsURL,
+		OnEnterChat: func(c *Client, ev *EnterChatEvent) {
+			if ev.UserID == "panic-user" {
+				panic("simulated enter_chat panic")
+			}
+			gotEvent <- ev
+			replyErrCh <- c.ReplyWelcomeText(context.Background(), ev.ReplyCtx, "你好 bob！测试脱敏 Bearer secret_welcome_token_123456")
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := client.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Stop()
+
+	select {
+	case ev := <-gotEvent:
+		if ev.UserID != "bob" || ev.ChatType != "single" || ev.ChatID != "~dm~bob" || ev.BotName != "welcome-bot" || ev.ReplyCtx.ReqID != "req-welcome-1" {
+			t.Fatalf("unexpected EnterChatEvent: %+v", ev)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for EnterChatEvent after panic recovery")
+	}
+
+	select {
+	case err := <-replyErrCh:
+		if err != nil {
+			t.Fatalf("ReplyWelcomeText failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ReplyWelcomeText ACK")
+	}
+
+	select {
+	case wf := <-welcomeFrames:
+		if wf.Cmd != "aibot_respond_welcome_msg" || wf.Headers.ReqID != "req-welcome-1" {
+			t.Fatalf("unexpected welcome frame envelope: %+v", wf)
+		}
+		var body struct {
+			MsgType string      `json:"msgtype"`
+			Text    TextPayload `json:"text"`
+		}
+		if err := json.Unmarshal(wf.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.MsgType != "text" || !strings.Contains(body.Text.Content, "你好 bob！") || strings.Contains(body.Text.Content, "secret_welcome_token_123456") || !strings.Contains(body.Text.Content, "[REDACTED]") {
+			t.Fatalf("unexpected welcome body (or secret leaked): %+v", body)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for server welcome frame")
+	}
 }

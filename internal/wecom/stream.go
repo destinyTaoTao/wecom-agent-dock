@@ -27,6 +27,12 @@ type Transport interface {
 	SendMarkdownConfirmed(ctx context.Context, target ReplyContext, content, feedbackID string) (confirmed, total int, err error)
 }
 
+// WelcomeTransport is implemented by transports that support WeCom's zero-token
+// enter_chat welcome response (aibot_respond_welcome_msg).
+type WelcomeTransport interface {
+	ReplyWelcomeText(ctx context.Context, rctx ReplyContext, content string) error
+}
+
 const (
 	DefaultStreamWindow       = 5 * time.Minute
 	DefaultStreamGraceWindow  = 5*time.Minute + 30*time.Second

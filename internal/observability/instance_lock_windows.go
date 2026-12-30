@@ -3,10 +3,12 @@
 package observability
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"golang.org/x/sys/windows"
 )
@@ -52,4 +54,34 @@ func (l *InstanceLock) Release() {
 	_ = windows.UnlockFileEx(windows.Handle(l.file.Fd()), 0, 1, 0, ol)
 	_ = l.file.Close()
 	l.file = nil
+}
+
+// InspectInstanceLock performs a zero-side-effect, non-blocking probe to report
+// whether lockPath is currently held by a running instance. It never creates
+// directories or files, never modifies file contents, and never deletes lockPath.
+func InspectInstanceLock(lockPath string) bool {
+	if strings.TrimSpace(lockPath) == "" {
+		return false
+	}
+	f, err := os.OpenFile(lockPath, os.O_RDONLY, 0)
+	if err != nil {
+		return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+	}
+	st, err := f.Stat()
+	if err != nil || st.IsDir() {
+		_ = f.Close()
+		return false
+	}
+	ol := new(windows.Overlapped)
+	if err := windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, ol,
+	); err != nil {
+		_ = f.Close()
+		return true
+	}
+	_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, ol)
+	_ = f.Close()
+	return false
 }

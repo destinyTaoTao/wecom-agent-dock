@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -223,4 +224,43 @@ func (w *RotatingFileWriter) Close() error {
 	w.file = nil
 	w.curSize = 0
 	return err
+}
+
+type redactingWriter struct {
+	mu     sync.Mutex
+	dst    io.Writer
+	redact func(string) string
+}
+
+// NewRedactingWriter wraps dst with a thread-safe credential redaction filter
+// on each written log record or block while preserving io.Writer byte-count
+// semantics when composed inside io.MultiWriter.
+func NewRedactingWriter(dst io.Writer, redact func(string) string) io.Writer {
+	if dst == nil {
+		dst = io.Discard
+	}
+	return &redactingWriter{
+		dst:    dst,
+		redact: redact,
+	}
+}
+
+func (w *redactingWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	out := p
+	if w.redact != nil {
+		out = []byte(w.redact(string(p)))
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.dst.Write(out)
+	if err != nil {
+		return 0, err
+	}
+	if n != len(out) {
+		return 0, io.ErrShortWrite
+	}
+	return len(p), nil
 }

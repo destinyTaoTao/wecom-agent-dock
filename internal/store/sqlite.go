@@ -16,7 +16,8 @@ import (
 )
 
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	readDB *sql.DB
 }
 
 type Project struct{ Alias, Repo, Branch, Dir string }
@@ -67,6 +68,7 @@ type AuditDetails struct {
 	QueueMS      int64    `json:"queue_ms,omitempty"`
 	EngineMS     int64    `json:"engine_ms,omitempty"`
 	DeliveryMS   int64    `json:"delivery_ms,omitempty"`
+	CachedTokens int64    `json:"cached_tokens,omitempty"`
 	Tools        []string `json:"tools,omitempty"`
 	ToolCalls    int      `json:"tool_calls,omitempty"`
 	ToolReturns  int      `json:"tool_returns,omitempty"`
@@ -187,6 +189,8 @@ CREATE TABLE IF NOT EXISTS turn_recovery (
  scope_hash TEXT NOT NULL DEFAULT '',
  updated_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_recovery_chat ON turn_recovery(chat_id);
+CREATE INDEX IF NOT EXISTS idx_recovery_updated ON turn_recovery(updated_at);
 
 CREATE TABLE IF NOT EXISTS sessions (
 	session_key    TEXT PRIMARY KEY,
@@ -265,10 +269,25 @@ CREATE TABLE IF NOT EXISTS kv_state (
 );
 `
 
+func isEphemeralSQLitePath(dbPath string) bool {
+	trimmed := strings.TrimSpace(dbPath)
+	return trimmed == "" ||
+		trimmed == ":memory:" ||
+		strings.HasPrefix(trimmed, "file::memory:") ||
+		strings.Contains(trimmed, "mode=memory")
+}
+
 func sqliteDSN(dbPath string) string {
 	const pragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)"
 	if dbPath == ":memory:" {
 		return "file::memory:?" + pragmas
+	}
+	if strings.HasPrefix(strings.TrimSpace(dbPath), "file:") {
+		sep := "?"
+		if strings.Contains(dbPath, "?") {
+			sep = "&"
+		}
+		return strings.TrimSpace(dbPath) + sep + pragmas
 	}
 	if abs, err := filepath.Abs(dbPath); err == nil {
 		dbPath = abs
@@ -282,8 +301,13 @@ func sqliteDSN(dbPath string) string {
 	return "file://" + escaped + "?" + pragmas
 }
 
+func sqliteReadOnlyDSN(dbPath string) string {
+	return sqliteDSN(dbPath) + "&_pragma=query_only(1)"
+}
+
 func Open(dbPath string) (*Store, error) {
-	if dbPath != ":memory:" {
+	ephemeral := isEphemeralSQLitePath(dbPath)
+	if !ephemeral {
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 			return nil, fmt.Errorf("create db dir: %w", err)
 		}
@@ -296,13 +320,19 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	pragmas := []string{
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA journal_mode=WAL;",
+	var journalMode string
+	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite pragma %q: %w", "PRAGMA busy_timeout=5000;", err)
+	}
+	if err := db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&journalMode); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sqlite pragma %q: %w", "PRAGMA journal_mode=WAL;", err)
+	}
+	for _, p := range []string{
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA foreign_keys=ON;",
-	}
-	for _, p := range pragmas {
+	} {
 		if _, err := db.Exec(p); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("sqlite pragma %q: %w", p, err)
@@ -332,7 +362,23 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate audit_logs.details: %w", err)
 	}
-	return &Store{db: db}, nil
+
+	var readDB *sql.DB
+	if !ephemeral && strings.EqualFold(journalMode, "wal") {
+		readDB, err = sql.Open("sqlite", sqliteReadOnlyDSN(dbPath))
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("open sqlite reader: %w", err)
+		}
+		readDB.SetMaxOpenConns(4)
+		readDB.SetMaxIdleConns(4)
+		if err := readDB.Ping(); err != nil {
+			_ = readDB.Close()
+			_ = db.Close()
+			return nil, fmt.Errorf("ping sqlite reader: %w", err)
+		}
+	}
+	return &Store{db: db, readDB: readDB}, nil
 }
 
 func ensureColumn(db *sql.DB, table, column, def string) error {
@@ -360,11 +406,25 @@ func ensureColumn(db *sql.DB, table, column, def string) error {
 	return err
 }
 
+func (s *Store) reader() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var readErr, writeErr error
+	if s.readDB != nil && s.readDB != s.db {
+		readErr = s.readDB.Close()
+	}
+	if s.db != nil {
+		writeErr = s.db.Close()
+	}
+	return errors.Join(readErr, writeErr)
 }
 
 // --- Dedup ---
@@ -430,7 +490,7 @@ func (s *Store) PruneDedup(olderThan time.Time) (int64, error) {
 // --- Groups ---
 
 func (s *Store) GetGroup(chatID string) (*Group, error) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT chat_id, name, enabled, agent, model, role, repo_alias, repo_origin_path,
 		       branch, worktree_path, related_dirs, allowed_users, blocked_users,
 		       context_hash, epoch, last_sync_at, created_at, updated_at,
@@ -447,7 +507,7 @@ func (s *Store) GetGroup(chatID string) (*Group, error) {
 }
 
 func (s *Store) ListGroups() ([]*Group, error) {
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT chat_id, name, enabled, agent, model, role, repo_alias, repo_origin_path,
 		       branch, worktree_path, related_dirs, allowed_users, blocked_users,
 		       context_hash, epoch, last_sync_at, created_at, updated_at,
@@ -631,7 +691,7 @@ func SessionKey(chatID, userID, agent string) string {
 
 func (s *Store) GetSession(chatID, userID, agent string) (*Session, error) {
 	key := SessionKey(chatID, userID, agent)
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT session_key, chat_id, user_id, agent, thread_id, context_hash, turn_count, last_active_at, reported_input, reported_output
 		FROM sessions WHERE session_key = ? AND chat_id=? AND user_id=? AND agent=?`, key, chatID, userID, agent)
 	var sess Session
@@ -711,7 +771,7 @@ func (s *Store) ConfirmRecovery(chat, user, engine string) error {
 }
 func (s *Store) Recovery(chat, user, engine string) (Recovery, error) {
 	var r Recovery
-	err := s.db.QueryRow("SELECT answer,pending,scope_hash FROM turn_recovery WHERE session_key=? AND chat_id=? AND user_id=? AND updated_at>=?", SessionKey(chat, user, engine), chat, user, time.Now().Add(-30*time.Minute).Unix()).Scan(&r.Answer, &r.Pending, &r.Scope)
+	err := s.reader().QueryRow("SELECT answer,pending,scope_hash FROM turn_recovery WHERE session_key=? AND chat_id=? AND user_id=? AND updated_at>=?", SessionKey(chat, user, engine), chat, user, time.Now().Add(-30*time.Minute).Unix()).Scan(&r.Answer, &r.Pending, &r.Scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Recovery{}, nil
 	}
@@ -846,7 +906,7 @@ func (s *Store) SaveRecentReply(r *RecentReply) error {
 }
 
 func (s *Store) LatestReplyInChat(chatID string) (*RecentReply, error) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
 		FROM recent_replies WHERE chat_id = ? AND agent NOT LIKE '%:exec'
 			AND stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
@@ -868,7 +928,7 @@ func (s *Store) ListRecentRepliesInChat(chatID string, since time.Time, limit in
 	if limit <= 0 {
 		limit = 10
 	}
-	rows, err := s.db.Query(`
+	rows, err := s.reader().Query(`
 		SELECT stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
 		FROM recent_replies
 		WHERE chat_id = ? AND created_at >= ? AND agent NOT LIKE '%:exec'
@@ -895,7 +955,7 @@ func (s *Store) ListRecentRepliesInChat(chatID string, since time.Time, limit in
 }
 
 func (s *Store) GetReplyByStreamID(streamID string) (*RecentReply, error) {
-	row := s.db.QueryRow(`
+	row := s.reader().QueryRow(`
 		SELECT stream_id, chat_id, user_id, agent, model, role, question, answer, created_at
 		FROM recent_replies
 		WHERE stream_id = COALESCE((SELECT value FROM kv_state WHERE key='replay:' || ?), ?)
@@ -946,9 +1006,10 @@ func (s *Store) PruneOldReplies(olderThan time.Time) (int64, error) {
 // --- Stats ---
 
 func (s *Store) QueryStats(since time.Time) (*StatsSummary, error) {
+	rd := s.reader()
 	sinceUnix := since.Unix()
 	st := &StatsSummary{}
-	row := s.db.QueryRow(`
+	row := rd.QueryRow(`
 		SELECT
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0),
@@ -969,7 +1030,7 @@ func (s *Store) QueryStats(since time.Time) (*StatsSummary, error) {
 	}
 
 	// Collect per-agent breakdown and exact P50/P95 durations.
-	rows, err := s.db.Query(`
+	rows, err := rd.Query(`
 		SELECT agent, status, duration_ms, input_tokens, output_tokens
 		FROM audit_logs
 		WHERE created_at >= ? AND status NOT IN ('command','received','declined')`, sinceUnix)
@@ -1046,7 +1107,7 @@ func (s *Store) QueryStats(since time.Time) (*StatsSummary, error) {
 	})
 
 	// Latest feedback vote per (stream_id, voter)
-	fbRow := s.db.QueryRow(`
+	fbRow := rd.QueryRow(`
 		WITH latest AS (
 			SELECT f.rating
 			FROM feedback_logs f
@@ -1108,7 +1169,7 @@ func ReadKV(dbPath, key string) (string, error) {
 
 func (s *Store) GetKV(key string) (string, error) {
 	var val string
-	err := s.db.QueryRow(`SELECT value FROM kv_state WHERE key = ?`, key).Scan(&val)
+	err := s.reader().QueryRow(`SELECT value FROM kv_state WHERE key = ?`, key).Scan(&val)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
