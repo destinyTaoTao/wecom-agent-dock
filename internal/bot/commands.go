@@ -451,10 +451,12 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	}
 	out.WriteString("\n**项目和引擎**\n")
 	if isGroup {
-		out.WriteString("- `/init` 开群，`/init orders main` 绑定分支，`/init template` 查看多项目示例\n")
-		out.WriteString("- 也可发 `/init 绑定 orders 的 main 和 dev 分支，角色测试`。重新绑定会清空旧会话\n")
-		out.WriteString("- `/init ai <description>` 让 Agent 整理并开群，`/context <request>` 修改背景，校验通过后直接生效\n")
-		out.WriteString("- `/context` 查看背景，`/context history` 查看历史，`/context rollback [n]` 直接恢复\n")
+		out.WriteString("- `/init` 开群，`/init orders main` 绑定分支，`/init template` 看多项目示例\n")
+		out.WriteString("- 多分支可发 `/init 绑定 orders 的 main 和 dev 分支`。重新绑定会清空本群旧会话\n")
+		out.WriteString("- 让 AI 整理并开群可发 `/init ai 本群负责退款联调，绑定 orders 的 main 分支`\n")
+		out.WriteString("- `/context 补充验收要求，重复申请只能退款一次` 校验通过后直接保存。只改背景保留会话\n")
+		out.WriteString("- `/context` 看项目、环境和背景摘要，`/context show` 看全文\n")
+		out.WriteString("- 先用 `/context history` 查最新编号，`/context rollback 1` 直接恢复上一版\n")
 	}
 	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
 	out.WriteString("- `/project list` 查看绑定，`/project add <repo> <branch>` 追加分支，`/env <name|clear>` 设环境\n")
@@ -586,10 +588,14 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 	arg = strings.TrimSpace(arg)
 	if arg == "" || strings.EqualFold(arg, "show") {
 		cur := b.ws.ReadContext(msg.ChatID)
-		if cur == "" {
-			return "当前群尚未设置 `CONTEXT.md`，发送 `/context <text>` 添加。"
+		if arg == "" {
+			return "**本群背景**\n" + b.contextPreview(contextRevision(b.config(), g, cur), 600) +
+				"\n\n发 `/context show` 看全文，发 `/context history` 查看历史。"
 		}
-		return "**当前群 CONTEXT.md**\n\n" + cur
+		if cur == "" {
+			return "尚未填写群背景。试试 `/context 本群负责订单退款联调`。"
+		}
+		return "**群背景全文**\n\n" + cur
 	}
 
 	sub, rest := splitFirstToken(arg)
@@ -617,11 +623,12 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 		}
 		content = strings.TrimSpace(old + "\n\n" + addition)
 	}
-	err = b.saveContext(g, content, contextRevision(b.config(), g, old), false)
+	prior := contextRevision(b.config(), g, old)
+	err = b.saveContext(g, content, &prior, false)
 	if err != nil {
 		return "保存群背景失败：" + err.Error()
 	}
-	return "✅ 本群 `CONTEXT.md` 已更新，下一轮提问自动生效。"
+	return "✅ 群背景已更新。发 `/context` 查看，发 `/context rollback` 恢复上一版。"
 }
 
 func (b *Bot) handlePinCommand(msg *wecom.IncomingMessage, arg string) string {

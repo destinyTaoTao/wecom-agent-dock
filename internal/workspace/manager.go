@@ -330,7 +330,13 @@ func (m *Manager) RenderContextTemplate(spec ContextTemplateSpec) string {
 		b.WriteString(bg + "\n")
 	}
 
-	b.WriteString("\n# 排查规则\n")
+	b.WriteString("\n" + m.contextRules())
+	return b.String()
+}
+
+func (m *Manager) contextRules() string {
+	var b strings.Builder
+	b.WriteString("# 排查规则\n")
 	b.WriteString("1. 优先参考本文件、`FAQ.md` 与 `docs/`，结合接口定义和只读日志/数据库/配置工具按类或接口精准定位，避免无目的全仓扫描。\n")
 	b.WriteString("2. 结论优先，明确区分【已验证事实】、【代码推理】与【待确认项】，给出关键 `文件:行号`、表名、配置键或 `TraceId` 作为证据。\n")
 	b.WriteString(fmt.Sprintf("3. 若排查确认属于【代码缺陷需修复】、【需求逻辑歧义】或【缺少环境权限】，不要猜测，按以下格式输出升级单并提醒 @%s 介入：\n", m.AdminDisplayName()))
@@ -339,6 +345,26 @@ func (m *Manager) RenderContextTemplate(spec ContextTemplateSpec) string {
 	b.WriteString("   - 根因判断：\n")
 	b.WriteString("   - 建议修改点或待确认事项：\n")
 	return b.String()
+}
+
+// ContextNotes is for chat previews only. Keep literal notes, including
+// anything appended after the generated rules, out of the template parsing.
+func (m *Manager) ContextNotes(text string) string {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
+	header, body, ok := strings.Cut(text, "\n"+templateDocsLine+"\n")
+	if !ok || !strings.HasPrefix(header+"\n", "# 群背景\n") {
+		return text
+	}
+	notes, tail, ok := strings.Cut(body, "\n"+strings.TrimSpace(m.contextRules()))
+	if !ok {
+		return text
+	}
+	notes = strings.TrimPrefix(notes, "\n# 业务与联调说明\n")
+	if _, iter, ok := strings.Cut(header, "\n- 当前迭代："); ok {
+		line, _, _ := strings.Cut(iter, "\n")
+		notes = "当前迭代：" + line + "\n" + notes
+	}
+	return strings.TrimSpace(strings.TrimSpace(notes) + "\n" + strings.TrimSpace(tail))
 }
 
 func formatProjectSummaries(projects []ProjectSummary) string {

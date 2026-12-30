@@ -214,6 +214,15 @@ func (seen projectBranches) add(repo, branch string) error {
 	return nil
 }
 
+func (seen projectBranches) keepsRepositories(prior []store.Project) bool {
+	for _, p := range prior {
+		if seen[projectBindingKey(p.Repo)] == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func checkProjectAddition(g *store.Group, alias, repo, branch string) error {
 	if g == nil {
 		return nil
@@ -340,7 +349,11 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		return "保存绑定失败：" + err.Error()
 	}
 	room.mu.Unlock()
-	return fmt.Sprintf("已绑定 %s @ %s (%s)，开关状态保持不变。", alias, branch, info.Commit)
+	reply := fmt.Sprintf("已绑定 %s @ %s (%s)，旧会话已清空。\n%s", alias, branch, info.Commit, contextSettings(contextRevision(cfg, g, "")))
+	if !g.Enabled {
+		reply += "\n发 /on 开启成员提问。"
+	}
+	return reply
 }
 
 func (b *Bot) syncProjects(ctx context.Context, msg *wecom.IncomingMessage) string {

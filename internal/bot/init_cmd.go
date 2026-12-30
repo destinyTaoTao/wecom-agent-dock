@@ -301,6 +301,12 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		resolvedProjects = append(resolvedProjects, p)
 	}
 
+	// Branch edits and additions (like /project add) keep the environment.
+	// Replacements, explicit clears, /init and rollback have their own scope.
+	if update != nil && !update.open && !update.rollback && spec.envRaw == "" &&
+		update.prior.Env != "" && seen.keepsRepositories(update.prior.Projects) {
+		spec.envRaw = update.prior.Env
+	}
 	var detectedEnv string
 	if spec.envRaw != "" {
 		el := strings.ToLower(strings.TrimSpace(spec.envRaw))
@@ -340,11 +346,8 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 
 	// 2. Bind detached worktrees for every branched project (outside room.mu).
 	type boundProject struct {
-		entry  initProjectEntry
-		wtDir  string
-		syncOK bool
-		commit string
-		subj   string
+		entry initProjectEntry
+		wtDir string
 	}
 	bound := make([]boundProject, 0, len(resolvedProjects))
 	var op *projectSync
@@ -375,7 +378,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 					return "初始化失败，无法确认工作树状态：" + err.Error()
 				}
 			}
-			wtDir, sres, wtErr := b.ws.EnsureWorktree(op.ctx, msg.ChatID, p.repo, p.branch)
+			wtDir, _, wtErr := b.ws.EnsureWorktree(op.ctx, msg.ChatID, p.repo, p.branch)
 			if wtErr != nil {
 				if errors.Is(op.ctx.Err(), context.Canceled) {
 					return "⏹️ 初始化分支同步已取消。"
@@ -387,9 +390,6 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 				return fmt.Sprintf("❌ 初始化项目 `%s` @ `%s` worktree 失败：%v%s", p.alias, p.branch, wtErr, note)
 			}
 			bp.wtDir = wtDir
-			bp.syncOK = true
-			bp.commit = sres.Commit
-			bp.subj = sres.Subject
 		}
 		bound = append(bound, bp)
 	}
@@ -416,7 +416,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if spec.groupLabel {
 		if g, err := b.store.GetGroup(msg.ChatID); err != nil || g != nil {
 			room.mu.Unlock()
-			return "无法确定项目。未修改群配置。只设置背景请发 /init background: 群说明。"
+			return "无法确定项目。未修改群配置。已有群只改背景，请发 /context 补充群说明。"
 		}
 	}
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
@@ -475,8 +475,6 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if targetRole != "" {
 		g.Role = targetRole
 	}
-	// Replacing the project context also retires the previous default
-	// environment. Never silently attach a new project to a stale data source.
 	g.DefaultEnv = detectedEnv
 
 	projSummaries := make([]workspace.ProjectSummary, 0, len(bound))
@@ -496,7 +494,13 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if update != nil && update.rollback {
 		ctxMD = spec.background
 	}
-	if err := b.saveContext(g, ctxMD, prior, true); err != nil {
+	// Only initial setup skips an empty version. A rollback must itself
+	// be undoable, even if the previous background and bindings were empty.
+	previousVersion := &prior
+	if (update == nil || update.open) && prior.Text == "" && len(prior.Projects) == 0 && prior.Env == "" {
+		previousVersion = nil
+	}
+	if err := b.saveContext(g, ctxMD, previousVersion, true); err != nil {
 		room.mu.Unlock()
 		return "保存群配置失败：" + err.Error()
 	}
@@ -513,13 +517,9 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 
 	var summary strings.Builder
 	if update != nil && !update.open {
-		action := "已更新"
-		if update.rollback {
-			action = "已恢复"
-		}
-		return "✅ 本群背景、项目绑定和默认环境" + action + "，开关状态保持不变。重新绑定已清空旧会话。用 /project list 和 /context 查看。"
+		return b.contextChangeReply(g, ctxMD, update.rollback, true)
 	}
-	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
+	summary.WriteString("✅ **本群初始化完成，已开启成员提问**\n")
 	if mode != "" {
 		summary.WriteString("⚠️ " + mode.Notice() + "\n")
 	}
@@ -529,19 +529,13 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		snapshot, _ := b.catalog(cfg, false)
 		if len(snapshot.Projects) > 0 {
 			fmt.Fprintf(&summary, "- 代码范围：发现 %d 个 Git 项目，提问时带上项目名即可。\n", len(snapshot.Projects))
+		} else if len(cfg.Repos) > 0 {
+			fmt.Fprintf(&summary, "- 暂未绑定项目。已配置 %d 个项目别名，按别名绑定，例如 `/context 绑定 orders 的 main 分支`。\n", len(cfg.Repos))
 		} else {
-			summary.WriteString("- 暂未发现 Git 项目。可先查群文档，或由管理员用 /dir 绑定目录。\n")
+			summary.WriteString("- 暂未绑定项目。可先查群文档，或发 `/project scan` 查找本机仓库。\n")
 		}
 	} else {
-		var projLines []string
-		for _, bp := range bound {
-			if bp.syncOK {
-				projLines = append(projLines, fmt.Sprintf("`%s` @ `%s`（`%s` %s）", bp.entry.alias, bp.entry.branch, bp.commit, bp.subj))
-			} else {
-				projLines = append(projLines, fmt.Sprintf("`%s`", bp.entry.alias))
-			}
-		}
-		summary.WriteString("- 绑定项目：" + strings.Join(projLines, "；") + "\n")
+		summary.WriteString("- 绑定项目：" + strings.Join(bindingNames(contextRevision(cfg, g, "").Projects), "、") + "\n")
 	}
 	if spec.iteration != "" {
 		fmt.Fprintf(&summary, "- 当前迭代：%s\n", spec.iteration)
@@ -552,10 +546,12 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		fmt.Fprintf(&summary, "- 环境说明：%s\n", spec.envRaw)
 	}
 	if spec.background != "" {
-		preview := strings.ReplaceAll(spec.background, "\n", " / ")
-		fmt.Fprintf(&summary, "- 群背景：%s\n", truncateForLog(preview, 120))
+		fmt.Fprintf(&summary, "\n%s\n", truncateForLog(spec.background, 200))
 	}
-	summary.WriteString("\n**群成员用法**：直接 `@我 + 问题`（支持图文、语音与引用）；换话题发 `@我 /new <question>`，取消发 `@我 /stop`。")
+	if len(prior.Projects) > 0 {
+		summary.WriteString("重新绑定已清空旧会话。\n")
+	}
+	summary.WriteString("\n成员直接 @我 提问。管理员发 `/context` 查看背景，发 `/context 补充一条，重复提交只处理一次` 继续修改。")
 	return summary.String()
 }
 
@@ -590,7 +586,7 @@ func (b *Bot) handleLegacyInit(ctx context.Context, msg *wecom.IncomingMessage, 
 		partialEnv := errors.Is(lookupErr, errPartialNoCandidate) && numberedEnvironment(fields[0]) != "" &&
 			more == "" && (len(fields) == 1 || len(fields) == 2 && strings.HasSuffix(fields[1], "群") && !strings.ContainsAny(fields[1], "/\\@"))
 		if !partialEnv && (!errors.Is(lookupErr, errProjectNotFound) || (!isEnv && !spec.groupLabel)) {
-			return "❌ " + lookupErr.Error() + "，未修改群配置。只设置背景可发 /init background: 项目说明。"
+			return "❌ " + lookupErr.Error() + "，未修改群配置。已有群只改背景，请发 /context 补充项目说明。"
 		}
 		spec.envRaw = arg
 	}

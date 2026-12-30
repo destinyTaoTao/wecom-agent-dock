@@ -263,7 +263,7 @@ background: 下单超时后先用原请求号回查。
 | `/sync` | 同步本群的分支快照 |
 | `/dir orders` | 改用该本地目录，开始新会话 |
 | `/env stage`、`/env`、`/env clear` | 设置、查看、清空默认查询环境。使用已配置的环境名或 SIT 编号 |
-| `/context`、`/context show` | 查看本群背景 |
+| `/context`、`/context show` | 前者查看当前项目、默认环境和业务背景摘要，后者查看背景全文 |
 | `/context set <text>`、`/context append <text>`、`/context clear` | 直接替换、补充或清空背景，不调用模型，无需确认 |
 | `/doc save acceptance`、`/doc delete <file>` | 引用原消息归档，或按 `/doc` 列出的完整文件名删除 |
 
@@ -273,19 +273,25 @@ background: 下单超时后先用原请求号回查。
 
 ### 群背景编辑与回滚
 
-管理员在群里发 `/init ai <description>`，让当前 Agent 整理群用途、迭代、项目和环境并开群。`/init 本群负责退款联调` 这样的描述也会触发整理。已有群可直接发 `/context <request>`。下面每行单独发送，收到成功回复再发下一条。
+管理员在群里发 `/init ai <description>`，让当前 Agent 整理背景并开群。`/init 本群负责退款联调` 这样的描述也会触发整理。已有群可先发 `/context` 看当前项目、默认环境和业务背景摘要，发 `/context show` 看全文。下面每行单独发送，收到成功回复再发下一条。
 
 ```text
 /init ai 本群负责退款联调，绑定 orders 的 main 和 dev 分支，默认环境 SIT3。
 /context 补充验收要求，重复申请只能退款一次。
-/context 把默认环境改成 SIT6，保留两个分支。
+/context 把 orders 的 dev 分支换成 release/1.0，保留 main。
 ```
 
-以上修改校验通过后直接保存。发 `/context` 查看当前背景，发 `/context <request>` 在已保存的背景上继续修改。**只改背景保留问答会话，重新绑定项目会清空本群旧会话。** 整理期间可发 `/stop` 取消。遇到歧义提示或校验失败时不保存，请补全说明后重发，也可用 `/init template` 或 `/context append <text>` 手动填写。
+每次修改校验通过后直接保存。再次发 `/context <request>` 会在已保存的背景上继续修改。**只改背景保留问答会话，重新绑定项目或分支会清空本群旧会话。**
+
+用 `/context <request>` 切换分支或追加项目时，默认沿用原环境，上例仍是 SIT3。移除或替换仓库时请写明环境，例如 `/context 把 orders 换成 payments 的 main 分支，默认环境 SIT6`。
+
+整理期间可发 `/stop` 取消。遇到歧义提示或校验失败时不保存，请补全说明后重发，也可用 `/init template` 或 `/context append <text>` 手动填写。
 
 每次 AI 整理都另开临时会话，会消耗模型额度。模型收到请求、现有群背景、环境和项目候选名。网关不带入个人问答历史，也不授予群技能、MCP 和原生全权限。
 
-用 `/context history` 查看最近 5 个历史版本。`/context rollback [n]` 校验通过后直接恢复列表中第 `n` 版，省略编号恢复最近一版。仅恢复群背景、默认环境和项目绑定，不回退代码提交、权限、视角、引擎或问答会话。
+`/context history` 显示最近 5 版的摘要。`/context rollback [n]` 校验通过后直接恢复第 `n` 版，省略编号恢复上一版。只恢复群背景、默认环境和项目绑定，不回退代码提交、权限、视角、引擎或问答会话。
+
+**每次回滚都会更新编号。** 原来使用的版本会排到第 1 位。再次回滚前，请用 `/context history` 核对最新编号。
 
 ## 权限与数据边界
 

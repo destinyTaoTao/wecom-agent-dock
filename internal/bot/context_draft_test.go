@@ -220,6 +220,95 @@ func TestContextUpdateOnlyAppliesRequestedTargets(t *testing.T) {
 	}
 }
 
+func TestContextBranchSwitchKeepsEnvironment(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+	orders := initTestGitRepo(t, "main", "orders")
+	runGitCmd(t, orders, "branch", "dev")
+	pay := initTestGitRepo(t, "main", "pay")
+	runGitCmd(t, pay, "branch", "release/2.0")
+	repos := map[string]string{"orders": orders, "pay": pay, "other": t.TempDir()}
+	answer := `{"background":"退款到账","projects":["orders@main","orders@dev","pay@release/2.0"]}`
+	b, _, send := draftHarness(t, repos, func(agent.TurnRequest) string { return answer })
+	admin := func(cmd string) string { return send("admin1", cmd) }
+	if p := admin("/init orders@main,orders@dev env SIT3"); !strings.Contains(p, "初始化完成") {
+		t.Fatal(p)
+	}
+	// An unchanged environment can be omitted by the agent.
+	if p := admin("/context 再加上 pay 的 release/2.0 分支，环境继续用 SIT3"); !strings.Contains(p, "SIT3") || !strings.Contains(p, "pay@release/2.0") {
+		t.Fatal(p)
+	}
+	answer = `{"background":"退款到账","projects":["orders@main","orders@dev","pay@main"]}`
+	reply := admin("/context 把 pay 的 release/2.0 切到 main，保留其他设置")
+	g, err := b.store.GetGroup("draft")
+	if err != nil || g == nil || g.DefaultEnv != "sit3" || len(projects(g)) != 3 || projects(g)[2].Branch != "main" {
+		t.Fatalf("branch-only change lost environment: %+v %v", g, err)
+	}
+	if !strings.Contains(reply, "pay@main") || !strings.Contains(reply, "SIT3") || !strings.Contains(reply, "旧会话") {
+		t.Fatal(reply)
+	}
+	answer = `{"background":"退款到账","projects":["orders@main","orders@dev","pay@release/2.0"],"env":"clear"}`
+	admin("/context 把 pay 切到 release/2.0，清空默认环境")
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.DefaultEnv != "" || len(projects(g)) != 3 || projects(g)[2].Branch != "release/2.0" {
+		t.Fatalf("explicit clear ignored: %+v %v", g, err)
+	}
+	admin("/context rollback")
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.DefaultEnv != "sit3" {
+		t.Fatalf("wrong restored environment: %+v %v", g, err)
+	}
+	answer = `{"background":"新业务","projects":["orders@main","orders@dev","other"]}`
+	admin("/context 把 pay 项目换成 other")
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.DefaultEnv != "" || len(g.RelatedDirs) != 1 {
+		t.Fatalf("different repository inherited environment: %+v %v", g, err)
+	}
+}
+
+func TestContextUpdateFirstBindingAndReplacement(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	repos := map[string]string{"orders": t.TempDir(), "pay": t.TempDir()}
+	answer := `{"background":"订单联调","projects":["orders"]}`
+	b, _, send := draftHarness(t, repos, func(agent.TurnRequest) string { return answer })
+	admin := func(cmd string) string { return send("admin1", cmd) }
+	admin("/init SIT3")
+	admin("/context 追加 orders 项目")
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.RepoAlias != "orders" || g.DefaultEnv != "sit3" {
+		t.Error("first project lost the group's default environment")
+	}
+	admin("/init orders env SIT3")
+	answer = `{"background":"支付联调","projects":["pay"],"env":"SIT3"}`
+	admin("/context 把 orders 换成 pay")
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.RepoAlias != "pay" || g.DefaultEnv != "" {
+		t.Error("agent echo should not route a replacement repository to the old environment")
+	}
+	admin("/context rollback")
+	admin("/context 把 orders 换成 pay，继续用 SIT3")
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.RepoAlias != "pay" || g.DefaultEnv != "sit3" {
+		t.Error("explicit environment not applied")
+	}
+}
+
+func TestContextRollbackCanReturnToEmptyGroup(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, _, send := draftHarness(t, map[string]string{"orders": t.TempDir()}, nil)
+	admin := func(cmd string) string { return send("admin1", cmd) }
+	admin("/init orders")
+	admin("/context clear")
+	admin("/dir reset")
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.RepoOriginPath != "" || b.ws.ReadContext("draft") != "" {
+		t.Fatal("fixture not empty")
+	}
+	if p := admin("/context rollback"); !strings.Contains(p, "已恢复") || !strings.Contains(p, "orders") {
+		t.Fatal(p)
+	}
+	if p := admin("/context rollback"); !strings.Contains(p, "已恢复") || b.ws.ReadContext("draft") != "" {
+		t.Fatal(p)
+	}
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.RepoOriginPath != "" {
+		t.Fatal("empty binding not restored")
+	}
+}
+
 func TestContextUpdateKeepsUnmentionedBranches(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -371,6 +460,43 @@ func TestContextUpdateInterruptedOrStale(t *testing.T) {
 				t.Fatalf("next administrator blocked after rejection: %q", p)
 			}
 		})
+	}
+}
+
+func TestContextPreviewAndRollbackNumbers(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, a, send := draftHarness(t, map[string]string{"orders": t.TempDir()}, nil)
+	admin := func(cmd string) string { return send("admin1", cmd) }
+	if p := admin("/init\nprojects: orders\nenv: SIT3\niteration: 二期\nbackground: 退款到账"); !strings.Contains(p, "初始化完成") {
+		t.Fatal(p)
+	}
+	first := b.ws.ReadContext("draft")
+	admin("/context append 重复提交只退一次")
+	second := b.ws.ReadContext("draft")
+	brief := admin("/context")
+	for _, want := range []string{"orders", "SIT3", "二期", "退款到账", "重复提交只退一次", "/context show"} {
+		if !strings.Contains(brief, want) {
+			t.Fatalf("missing %s: %s", want, brief)
+		}
+	}
+	if strings.Contains(brief, "排查规则") || !strings.Contains(admin("/context show"), "排查规则") || b.ws.ReadContext("draft") != second {
+		t.Fatal("the preview changed the full context or exposed template boilerplate")
+	}
+	admin("/context set 手写背景")
+	if p := admin("/context history"); !strings.Contains(p, "重复提交只退一次") || !strings.Contains(p, "SIT3") || strings.Contains(p, "排查规则") {
+		t.Fatal(p)
+	}
+	if p := admin("/context rollback"); !strings.Contains(p, "第 1 位") || b.ws.ReadContext("draft") != second {
+		t.Fatal(p)
+	}
+	if p := admin("/context history"); !strings.Contains(p, "3. ") || !strings.Contains(p, "手写背景") {
+		t.Fatal(p)
+	}
+	if p := admin("/context rollback 3"); !strings.Contains(p, "退款到账") || b.ws.ReadContext("draft") != first {
+		t.Fatal(p)
+	}
+	if len(a.snapshotCalls()) != 0 {
+		t.Fatal("preview or rollback called the agent")
 	}
 }
 
