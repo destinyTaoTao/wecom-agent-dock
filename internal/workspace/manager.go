@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -274,6 +275,38 @@ func (m *Manager) DefaultContextTemplate(project, branch, envNote string) string
 	return m.RenderContextTemplate(spec)
 }
 
+const templateDocsLine = "- 群内资料：需求/接口文档见 `docs/`，历史高频结论见 `FAQ.md`"
+
+// PromptContext omits the role captured by /init. A turn already carries its
+// current role, which can change via /role or a member's own settings. Match
+// only the generated header and leave the stored file and custom notes intact.
+func (c ContextBundle) PromptContext() string {
+	before, rest, ok := strings.Cut(c.ContextMD, "\n- 默认视角：")
+	if !ok {
+		return c.ContextMD
+	}
+	title, fields, _ := strings.Cut(before, "\n")
+	if strings.TrimSuffix(title, "\r") != "# 群背景" {
+		return c.ContextMD
+	}
+	for line := range strings.SplitSeq(fields, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line != "" && !strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "- 绑定项目：") &&
+			!strings.HasPrefix(line, "- 当前迭代：") && !strings.HasPrefix(line, "- 环境说明：") {
+			return c.ContextMD
+		}
+	}
+	role, after, _ := strings.Cut(rest, "\n")
+	docs, _, _ := strings.Cut(after, "\n")
+	if strings.TrimSuffix(docs, "\r") == templateDocsLine {
+		switch strings.TrimSuffix(role, "\r") {
+		case formatRoleLabel("dev"), formatRoleLabel("pm"), formatRoleLabel("qa"):
+			return before + "\n" + after
+		}
+	}
+	return c.ContextMD
+}
+
 // RenderContextTemplate renders a clear, concise, structured CONTEXT.md template.
 func (m *Manager) RenderContextTemplate(spec ContextTemplateSpec) string {
 	var b strings.Builder
@@ -290,7 +323,7 @@ func (m *Manager) RenderContextTemplate(spec ContextTemplateSpec) string {
 	if role := formatRoleLabel(spec.Role); role != "" {
 		b.WriteString("- 默认视角：" + role + "\n")
 	}
-	b.WriteString("- 群内资料：需求/接口文档见 `docs/`，历史高频结论见 `FAQ.md`\n")
+	b.WriteString(templateDocsLine + "\n")
 
 	if bg := normalizeMultilineText(spec.Background); bg != "" {
 		b.WriteString("\n# 业务与联调说明\n")
@@ -557,19 +590,34 @@ func IsGitRepo(ctx context.Context, dir string) bool {
 	return err == nil
 }
 
-// BranchExistsInRepo checks whether branch exists locally or under origin/.
+// BranchExistsInRepo checks the exact source SyncWorktree would use, before a
+// multi-branch bind starts touching checkouts. Stale tracking refs don't count.
 func BranchExistsInRepo(ctx context.Context, repoDir, branch string) bool {
-	if !IsGitRepo(ctx, repoDir) || strings.TrimSpace(branch) == "" || strings.HasPrefix(branch, "-") {
+	if strings.TrimSpace(branch) == "" || strings.HasPrefix(branch, "-") || strings.TrimSpace(repoDir) == "" {
 		return false
 	}
-	for _, ref := range []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch} {
-		if _, err := runGit(ctx, repoDir, "show-ref", "--verify", "--quiet", ref); err == nil {
-			return true
-		}
+	ref := "refs/heads/" + branch
+	if _, err := runGit(ctx, repoDir, "check-ref-format", ref); err != nil {
+		return false
 	}
-	// Try remote ls-remote quickly if not yet fetched locally
-	out, err := runGit(ctx, repoDir, "ls-remote", "--heads", "origin", branch)
-	return err == nil && strings.TrimSpace(out) != ""
+	remotes, err := runGit(ctx, repoDir, "remote")
+	if err != nil {
+		return false
+	}
+	if slices.Contains(strings.Fields(remotes), "origin") {
+		out, err := runGit(ctx, repoDir, "ls-remote", "--exit-code", "--heads", "origin", ref)
+		if err != nil {
+			return false
+		}
+		for line := range strings.SplitSeq(out, "\n") {
+			if hash, name, ok := strings.Cut(line, "\t"); ok && name == ref && isHexSHA(hash) {
+				return true
+			}
+		}
+		return false
+	}
+	_, err = runGit(ctx, repoDir, "show-ref", "--verify", "--quiet", ref)
+	return err == nil
 }
 
 // Bind one directory to a single repository and branch. Never repurpose an

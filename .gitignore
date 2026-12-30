@@ -24,6 +24,8 @@
 /config*.yml
 !/config.example.yaml
 *.yaml.bak*
+.dock-config-*.tmp
+*.edit-lock
 .env*
 *.pem
 *.key

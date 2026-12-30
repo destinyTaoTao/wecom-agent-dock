@@ -183,6 +183,60 @@ func projects(g *store.Group) []store.Project {
 	return append(all, g.Projects...)
 }
 
+// A source directory and a detached snapshot for the same checkout would
+// expose two incompatible views of the code. Distinct branches are fine.
+type projectBranches map[string]map[string]bool
+
+// Older bindings and /dir may name a symlink to the same checkout.
+// Resolve it for comparison only. Existing worktree IDs depend on the
+// original spelling of the stored repository path.
+func projectBindingKey(repo string) string {
+	if real, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = real
+	}
+	return normalizeRepoSyncKey(repo)
+}
+
+func (seen projectBranches) add(repo, branch string) error {
+	key := projectBindingKey(repo)
+	branches := seen[key]
+	if branches == nil {
+		branches = make(map[string]bool)
+		seen[key] = branches
+	}
+	if branches[branch] {
+		return errors.New("重复绑定，请检查 /project list。更新已绑定分支请用 /sync。")
+	}
+	if len(branches) != 0 && (branch == "" || branches[""]) {
+		return errors.New("同一仓库不能混用本地目录和分支，请用 /init 明确列出需要的分支。")
+	}
+	branches[branch] = true
+	return nil
+}
+
+func checkProjectAddition(g *store.Group, alias, repo, branch string) error {
+	if g == nil {
+		return nil
+	}
+	seen := make(projectBranches)
+	prior := projects(g)
+	if g.RepoOriginPath != "" && g.WorktreePath == "" {
+		prior = append(prior, store.Project{Alias: g.RepoAlias, Repo: g.RepoOriginPath})
+	}
+	for _, dir := range g.RelatedDirs {
+		prior = append(prior, store.Project{Repo: dir})
+	}
+	for _, p := range prior {
+		if strings.EqualFold(p.Alias, alias) && projectBindingKey(p.Repo) != projectBindingKey(repo) {
+			return errors.New("该别名已经指向不同的仓库，请核对 /project list 并用 /init 重新绑定。")
+		}
+		if err := seen.add(p.Repo, p.Branch); err != nil {
+			return err
+		}
+	}
+	return seen.add(repo, branch)
+}
+
 func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg string) string {
 	parts := strings.Fields(arg)
 	if len(parts) > 0 {
@@ -224,10 +278,19 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	if arg == "同步" || arg == "sync" {
 		return b.handleSyncCommand(ctx, msg)
 	}
-	if len(parts) != 3 || (parts[0] != "添加" && parts[0] != "add") {
-		return "用法：/项目 添加 <仓库别名> <分支> | 列表 | 同步"
+	const usage = "用法：/project add <repo> <branch> 或 /project add <repo>@<branch>。查看绑定用 /project list，更新分支用 /sync。"
+	cmd, binding := splitFirstToken(arg)
+	if cmd != "添加" && !strings.EqualFold(cmd, "add") {
+		return usage
 	}
-	alias, branch := parts[1], parts[2]
+	alias, branch, at := strings.Cut(binding, "@")
+	if !at && len(parts) == 3 {
+		alias, branch = parts[1], parts[2]
+	}
+	alias, branch = strings.TrimSpace(alias), strings.TrimSpace(branch)
+	if alias == "" || strings.ContainsAny(alias, ",，、;；\r\n") || !validInitBranch(branch) {
+		return usage
+	}
 	cfg := b.config()
 	repo, err := b.resolveProject(cfg, alias)
 	if err != nil {
@@ -238,6 +301,9 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		return err.Error()
 	}
 	defer op.close()
+	if err := checkProjectAddition(op.before, alias, repo, branch); err != nil {
+		return err.Error()
+	}
 	if cfg.NativeGroupMode() != "" {
 		if err := b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, repo, branch); err != nil {
 			return "绑定失败，无法确认工作树状态：" + err.Error()
@@ -261,31 +327,17 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		room.mu.Unlock()
 		return "读取项目失败"
 	}
-	previous := projects(g)
-	p := store.Project{Alias: alias, Repo: repo, Branch: branch, Dir: dir}
-	if g.RepoOriginPath == "" || strings.EqualFold(g.RepoOriginPath, repo) {
+	if g.RepoOriginPath == "" {
 		g.RepoAlias, g.RepoOriginPath, g.Branch, g.WorktreePath = alias, repo, branch, dir
 	} else {
-		found := false
-		for i, other := range g.Projects {
-			if strings.EqualFold(other.Repo, repo) {
-				g.Projects[i] = p
-				found = true
-			}
-		}
-		if !found {
-			g.Projects = append(g.Projects, p)
-		}
+		g.Projects = append(g.Projects, store.Project{Alias: alias, Repo: repo, Branch: branch, Dir: dir})
 	}
-	g.RelatedDirs = removeString(g.RelatedDirs, repo)
 	g.LastSyncAt = 0
 	if err = b.replaceWorkspace(g); err != nil {
 		room.mu.Unlock()
 		return "保存绑定失败：" + err.Error()
 	}
 	room.mu.Unlock()
-	// op still holds room.code.Lock(); safely remove any superseded detached worktree.
-	b.pruneUnusedWorktrees(ctx, msg.ChatID, g, previous)
 	return fmt.Sprintf("已绑定 %s @ %s (%s)，开关状态保持不变。", alias, branch, info.Commit)
 }
 

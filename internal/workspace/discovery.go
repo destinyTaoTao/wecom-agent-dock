@@ -17,6 +17,32 @@ const (
 	maxProjects       = 512
 )
 
+// ProjectDirectory checks both the supplied path and its filesystem target.
+// The profile and its hidden state trees (including other bot instances) are
+// never project locations, even when selected through an ancestor symlink.
+func ProjectDirectory(path string) (string, bool) {
+	allowed := func(path, home string) bool {
+		if !filepath.IsAbs(path) || filepath.Dir(path) == path {
+			return false
+		}
+		rel, err := filepath.Rel(home, path)
+		return err != nil || !filepath.IsLocal(rel) || !strings.HasPrefix(rel, ".")
+	}
+	home, _ := os.UserHomeDir()
+	path = filepath.Clean(path)
+	if !allowed(path, home) {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	if resolved, err := filepath.EvalSymlinks(home); err == nil {
+		home = resolved
+	}
+	return real, allowed(real, home)
+}
+
 // ProjectSearchRoots returns only conventional local development directories
 // when project_root is unset. Never start a scan at a drive or profile root.
 func ProjectSearchRoots(explicit string) []string {
@@ -35,19 +61,15 @@ func ProjectSearchRoots(explicit string) []string {
 			}
 		}
 	}
-	home, _ := os.UserHomeDir()
 	var out []string
 	seen := map[string]bool{}
 	for _, candidate := range candidates {
 		abs, err := filepath.Abs(candidate)
-		if err != nil || filepath.Dir(abs) == abs || normalizeCachePath(abs) == normalizeCachePath(home) {
+		if err != nil {
 			continue
 		}
-		if !regularDir(abs) {
-			continue
-		}
-		real, err := filepath.EvalSymlinks(abs)
-		if err != nil || filepath.Dir(real) == real || normalizeCachePath(real) == normalizeCachePath(home) || seen[normalizeCachePath(real)] {
+		real, ok := ProjectDirectory(abs)
+		if !ok || !regularDir(abs) || seen[normalizeCachePath(real)] {
 			continue
 		}
 		seen[normalizeCachePath(real)] = true
@@ -96,7 +118,10 @@ func IsDiscoveredProject(roots []string, dataDir, path string) bool {
 	}
 	for _, root := range roots {
 		rel, err := filepath.Rel(root, path)
-		if err != nil || !filepath.IsLocal(rel) || !regularDir(root) {
+		if err != nil || !filepath.IsLocal(rel) {
+			continue
+		}
+		if _, ok := ProjectDirectory(root); !ok || !regularDir(root) {
 			continue
 		}
 		if rel != "." {
@@ -112,7 +137,7 @@ func IsDiscoveredProject(roots []string, dataDir, path string) bool {
 				}
 			}
 		}
-		return gitMarker(path)
+		return projectNameAllowed(filepath.Base(path)) && gitMarker(path)
 	}
 	return false
 }
@@ -126,7 +151,7 @@ func DiscoverProjects(ctx context.Context, roots []string, dataDir string) (path
 	}
 	queue := make([]node, 0, len(roots))
 	for _, root := range roots {
-		if filepath.IsAbs(root) && filepath.Dir(root) != root {
+		if _, ok := ProjectDirectory(root); ok {
 			queue = append(queue, node{dir: root})
 		}
 	}
@@ -145,7 +170,7 @@ func DiscoverProjects(ctx context.Context, roots []string, dataDir string) (path
 		}
 		seen[key] = true
 		if gitMarker(item.dir) {
-			if !withinDir(item.dir, dataDir) {
+			if projectNameAllowed(filepath.Base(item.dir)) && !withinDir(item.dir, dataDir) {
 				paths = append(paths, item.dir)
 			}
 			continue

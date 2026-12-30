@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -156,18 +157,46 @@ func TestInFlightProjectChangeCannotOverrideLaterAdminAction(t *testing.T) {
 	}
 }
 
+func TestRoleDefaultsAreScopedAndNewPrefix(t *testing.T) {
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) { c.DefaultRole = "qa" })
+	send := func(chat, cmd, want string) {
+		t.Helper()
+		sendMsg(b, tr, chat, "group", "admin1", chat+cmd, cmd, "")
+		g, err := b.store.GetGroup(chat)
+		if err != nil || g == nil || g.Role != want {
+			t.Fatalf("%s %s: expected %s, reply %q, err %v", chat, cmd, want, tr.latest(), err)
+		}
+	}
+	send("a", "/init", "qa")
+	send("a", "/role dev", "dev")
+	send("b", "/init", "qa")
+	send("b", "/role pm", "pm")
+	send("a", "/role default", "qa")
+	send("b", "/role", "pm")
+	send("b", "核对订单", "pm")
+	if calls := a.snapshotCalls(); len(calls) != 1 || calls[0].PromptInput.Role != "pm" || strings.Contains(calls[0].PromptInput.ContextMD, "- 默认视角：测试（qa）") {
+		t.Fatalf("unexpected role or stale context in prompt, calls=%d", len(calls))
+	}
+	if s, ok := extractInlineReset("/new 付款超时"); !ok || s != "付款超时" {
+		t.Fatal("failed to extract new question")
+	}
+	if _, ok := extractInlineReset("/news"); ok {
+		t.Fatal("unexpected prefix match")
+	}
+}
+
 func TestCopyableInitAndChatSpecificHelp(t *testing.T) {
-	txt := formatInitTemplateCard()
+	txt := formatInitTemplateCard("qa")
 	_, code, ok := strings.Cut(txt, "```\n")
 	body, _, closed := strings.Cut(code, "\n```")
 	cmd, parsed := parseCommand(body)
 	spec, structured := parseStructuredInit(cmd.arg)
-	if !ok || !closed || !parsed || cmd.name != "/init" || !structured || spec.invalid != "" || len(spec.projects) != 2 || spec.envRaw != "SIT3" || spec.agentRaw != "codex gpt-6.2-sol high" {
+	if !ok || !closed || !parsed || cmd.name != "/init" || !structured || spec.invalid != "" || len(spec.projects) != 2 || spec.envRaw != "SIT3" || spec.agentRaw != "default" || spec.roleRaw != "qa" {
 		t.Fatalf("template cannot be pasted into chat %q", txt)
 	}
 	b := new(Bot)
 	group := b.formatHelp(true, true)
-	for _, hint := range []string{"/agent default", "/review show", "/doc 保存", "/project scan", "全群可见"} {
+	for _, hint := range []string{"/agent default", "/review show", "/doc save", "/project scan", "/project list", "/project add", "/feedback good", "全群可见"} {
 		if !strings.Contains(group, hint) {
 			t.Errorf("missing %s", hint)
 		}

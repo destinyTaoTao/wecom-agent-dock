@@ -32,6 +32,12 @@ func main() {
 			os.Exit(cmdRun(os.Args[2:]))
 		case "check":
 			os.Exit(cmdCheck(os.Args[2:]))
+		case "setup":
+			os.Exit(cmdSetup(os.Args[2:]))
+		case "configure", "config":
+			os.Exit(cmdSettings(os.Args[1:], os.Stdin, os.Stdout))
+		case "projects":
+			os.Exit(cmdProjects(os.Args[2:], os.Stdout))
 		case "skills":
 			os.Exit(cmdSkills(os.Args[2:], os.Stdout))
 		case "stats":
@@ -53,6 +59,11 @@ func printUsage() {
 	fmt.Println(`WeCom Agent Dock (wecom-agent-dock) - Go gateway for Codex / Claude Code / OpenCode
 
 Usage:
+  wecom-agent-dock setup [-config config.yaml]      Detect agents and configure a new installation
+  wecom-agent-dock configure [-config config.yaml]  Edit an existing installation interactively
+  wecom-agent-dock config show [-config config.yaml]
+  wecom-agent-dock config set [-config config.yaml] <key> <value>
+  wecom-agent-dock projects [-config config.yaml]   Refresh and list local project aliases and Git remotes
   wecom-agent-dock [run] [-config config.yaml]      Start the WeCom WebSocket bot
   wecom-agent-dock check [-config config.yaml]      Verify config, SQLite, git, and agent CLIs
   wecom-agent-dock skills [-config config.yaml] [-pack actions.yaml]... [-inspect name] [-env name]
@@ -71,7 +82,7 @@ func cmdRun(args []string) int {
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "加载配置失败: %v\n提示：先复制 config.example.yaml 为 config.yaml（或运行 wecom-agent-dock init-config），填写 bot_id 和 bot_secret。\n", err)
+		fmt.Fprintf(os.Stderr, "加载配置失败: %v\n首次使用请运行 wecom-agent-dock setup。已有安装请核对 -config 指向的配置。\n", err)
 		return 1
 	}
 	if err := cfg.ValidateForRun(); err != nil {

@@ -165,7 +165,7 @@ func TestNativeCommandsReportActualPolicy(t *testing.T) {
 	} {
 		sendMsg(b, tr, "demo", "group", tc.who, string(rune('a'+i)), tc.text, "")
 		got := tr.latest()
-		if !strings.Contains(got, tc.want) || strings.Contains(got, "严格只读隔离") || strings.Contains(got, "挂载对应的只读 MCP") || strings.Contains(got, "/grant <技能>") {
+		if !strings.Contains(got, tc.want) || strings.Contains(got, "严格只读隔离") || strings.Contains(got, "挂载对应的只读 MCP") || strings.Contains(got, "/grant ") {
 			t.Errorf("%s: expected %s, got %.120s", tc.text, tc.want, got)
 		}
 	}
@@ -326,10 +326,21 @@ func TestNativeDirtyWorktreeDoesNotBrickGroupAndPrunesOnSwitch(t *testing.T) {
 		t.Fatalf("/sync bricked on dirty worktree: %q", tr.latest())
 	}
 
-	// Switching branch via /project add must prune the superseded main worktree.
-	sendMsg(b, tr, "room", "group", "admin1", "switch", "/project add orders feat/v2", "")
+	// Adding another branch must preserve the primary checkout. A replacement
+	// via /init still prunes superseded trees and keeps the requested one.
+	sendMsg(b, tr, "room", "group", "admin1", "add", "/project add orders feat/v2", "")
 	g2, _ := b.store.GetGroup("room")
-	if g2 == nil || g2.WorktreePath == wtMain {
+	if g2 == nil || g2.WorktreePath != wtMain || len(g2.Projects) != 1 ||
+		g2.Projects[0].Branch != "feat/v2" || g2.Projects[0].Dir == wtMain {
+		t.Fatalf("adding a branch replaced the primary: %q", tr.latest())
+	}
+	if _, err := os.Stat(wtMain); err != nil {
+		t.Fatal("main worktree was pruned by /project add")
+	}
+	wtV2 := g2.Projects[0].Dir
+	sendMsg(b, tr, "room", "group", "admin1", "switch", "/init orders feat/v2", "")
+	g3, _ := b.store.GetGroup("room")
+	if g3 == nil || g3.WorktreePath != wtV2 || len(g3.Projects) != 0 {
 		t.Fatalf("branch switch failed: %q", tr.latest())
 	}
 	if _, err := os.Stat(wtMain); !os.IsNotExist(err) {
@@ -337,7 +348,6 @@ func TestNativeDirtyWorktreeDoesNotBrickGroupAndPrunesOnSwitch(t *testing.T) {
 	}
 
 	// /dir reset must prune the remaining detached worktree.
-	wtV2 := g2.WorktreePath
 	sendMsg(b, tr, "room", "group", "admin1", "dirreset", "/dir reset", "")
 	if _, err := os.Stat(wtV2); !os.IsNotExist(err) {
 		t.Fatal("detached worktree was not pruned after /dir reset")

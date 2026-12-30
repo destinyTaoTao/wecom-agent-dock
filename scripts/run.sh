@@ -140,6 +140,10 @@ RESOLVED_CONFIG=$(resolve_path "$CONFIG_ARG" "$ROOT_DIR") || {
 }
 
 cd "$ROOT_DIR"
+if [ ! -f "$RESOLVED_CONFIG" ]; then
+    printf '未找到配置文件 %s。请先在终端执行 ./wecom-agent-dock setup -config "%s"。\n' "$RESOLVED_CONFIG" "$RESOLVED_CONFIG" >&2
+    exit 1
+fi
 if [ ! -x "$ROOT_DIR/wecom-agent-dock" ]; then
     if [ -f "$ROOT_DIR/scripts/build.sh" ]; then
         sh "$ROOT_DIR/scripts/build.sh" build
@@ -147,9 +151,5 @@ if [ ! -x "$ROOT_DIR/wecom-agent-dock" ]; then
         printf '%s\n' 'Cannot run ./wecom-agent-dock. Check executable permissions.' >&2
         exit 1
     fi
-fi
-if [ ! -f "$RESOLVED_CONFIG" ]; then
-    "$ROOT_DIR/wecom-agent-dock" init-config -out "$RESOLVED_CONFIG"
-    exit 0
 fi
 exec "$ROOT_DIR/wecom-agent-dock" run -config "$RESOLVED_CONFIG"

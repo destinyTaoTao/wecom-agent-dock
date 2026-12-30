@@ -924,7 +924,7 @@ func TestStructuredMultilineInitTemplateStatusHelpAndParallelSync(t *testing.T) 
 		t.Fatalf("non-admin should not access /init 模板: %q", tr.latest())
 	}
 	sendMsg(b, tr, "g1", "group", "admin1", "tpl-ok", "/init 模板", "")
-	if !strings.Contains(tr.latest(), "项目：") || !strings.Contains(tr.latest(), "环境：") || !strings.Contains(tr.latest(), "迭代：") {
+	if !strings.Contains(tr.latest(), "projects:") || !strings.Contains(tr.latest(), "env:") || !strings.Contains(tr.latest(), "iteration:") {
 		t.Fatalf("unexpected /init 模板 output: %q", tr.latest())
 	}
 
@@ -1020,7 +1020,7 @@ func TestStructuredMultilineInitTemplateStatusHelpAndParallelSync(t *testing.T) 
 	// /help layered output: admin sees new commands, member does not.
 	sendMsg(b, tr, "g1", "group", "admin1", "hp-adm", "/help", "")
 	admHelp := tr.latest()
-	for _, want := range []string{"/init 模板", "/exec", "/takeover", "/grant", "/revoke", "/grants"} {
+	for _, want := range []string{"/init template", "/project list", "/project add", "/role default", "/exec", "/takeover", "/grant", "/revoke", "/grants"} {
 		if !strings.Contains(admHelp, want) {
 			t.Fatalf("admin /help missing %q:\n%s", want, admHelp)
 		}

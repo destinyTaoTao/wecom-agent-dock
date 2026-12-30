@@ -1,0 +1,199 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"gopkg.in/yaml.v3"
+)
+
+var errEditYAML = errors.New("仅支持指定配置项和普通 YAML 键值，请核对格式或手动修改")
+var errEditChanged = errors.New("配置已变化、正被编辑或不是安全的普通文件，请重新读取后再试")
+var errEditSave = errors.New("无法安全写入配置，请检查目录和文件权限")
+
+// Use node locations in the original, unexpanded YAML. Never serialize a
+// loaded Config: it contains credentials, resolved variables and defaults.
+func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
+	var doc yaml.Node
+	if yaml.Unmarshal(before, &doc) != nil || len(doc.Content) != 1 {
+		return nil, errEditYAML
+	}
+	raw, bom := strings.CutPrefix(string(before), "\ufeff")
+	eol := "\n"
+	if strings.Contains(raw, "\r\n") {
+		eol = "\r\n"
+	}
+	if strings.ContainsAny(strings.ReplaceAll(raw, eol, ""), "\r\n\u0085\u2028\u2029") {
+		return nil, errEditYAML
+	}
+	lines := strings.Split(raw, eol)
+	var additions []string
+	root := doc.Content[0]
+	for key, change := range changes {
+		var value string
+		switch key {
+		case "default_agent", "default_role", "group_mode", "project_root", "dm_policy":
+			v, ok := change.(string)
+			if !ok || strings.ContainsAny(v, "\r\n\x00") || (key != "project_root" && strings.TrimSpace(v) == "") {
+				return nil, errEditYAML
+			}
+			value = strconv.Quote(v)
+		case "sync.ttl_minutes":
+			v, ok := change.(int)
+			if !ok || v < 0 {
+				return nil, errEditYAML
+			}
+			value = strconv.Itoa(v)
+		default:
+			return nil, errEditYAML
+		}
+		parent := root
+		for _, part := range strings.Split(key, ".") {
+			if parent.Kind != yaml.MappingNode || parent.Style != 0 || parent.Anchor != "" || len(parent.Content) == 0 {
+				return nil, errEditYAML
+			}
+			var k, v *yaml.Node
+			for i := 0; i < len(parent.Content); i += 2 {
+				name := parent.Content[i]
+				if name.ShortTag() == "!!merge" {
+					return nil, errEditYAML
+				}
+				if name.Value == part {
+					k, v = name, parent.Content[i+1]
+				}
+			}
+			if k == nil {
+				indent := strings.Repeat(" ", parent.Content[0].Column-1)
+				if part == "sync" {
+					additions = append(additions, indent+"sync:"+eol+indent+"  ttl_minutes: "+value)
+				} else if parent == root {
+					additions = append(additions, indent+part+": "+value)
+				} else {
+					i := parent.Content[0].Line - 1
+					lines[i] = indent + part + ": " + value + eol + lines[i]
+				}
+				break
+			}
+			if part == "sync" {
+				parent = v
+				continue
+			}
+			if v.Kind != yaml.ScalarNode || v.Anchor != "" || v.Line != k.Line || v.Line > len(lines) || v.Style&(yaml.LiteralStyle|yaml.FoldedStyle|yaml.TaggedStyle) != 0 {
+				return nil, errEditYAML
+			}
+			line := lines[v.Line-1]
+			start := v.Column - 1
+			if start < 0 || start > len([]rune(line)) {
+				return nil, errEditYAML
+			}
+			prefix := string([]rune(line)[:start])
+			end := len(line)
+			if v.LineComment != "" {
+				end = strings.LastIndex(line, v.LineComment)
+			} else if k.LineComment != "" {
+				end = strings.LastIndex(line, k.LineComment)
+			}
+			if end < len(prefix) || !strings.HasSuffix(strings.TrimSpace(prefix), ":") {
+				return nil, errEditYAML
+			}
+			suffix := line[len(strings.TrimRight(line[:end], " \t")):]
+			if strings.HasSuffix(prefix, ":") {
+				prefix += " "
+			}
+			lines[v.Line-1] = prefix + value + suffix
+		}
+	}
+	raw = strings.Join(lines, eol)
+	if len(additions) > 0 {
+		sort.Strings(additions)
+		if !strings.HasSuffix(raw, eol) {
+			raw += eol
+		}
+		raw += strings.Join(additions, eol) + eol
+	}
+	if bom {
+		raw = "\ufeff" + raw
+	}
+	return []byte(raw), nil
+}
+
+func editConfigFile(path string, before []byte, changes map[string]any) error {
+	original, err := os.Lstat(path)
+	if err != nil || !original.Mode().IsRegular() || original.Mode().Perm()&0200 == 0 {
+		return errEditChanged
+	}
+	// Windows requires closing the old file before replacement. Keep a
+	// separate writer lock across that last check and the rename.
+	guard, err := os.OpenFile(path+".edit-lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return errEditChanged
+	}
+	defer os.Remove(guard.Name())
+	defer guard.Close()
+	current, err := lockEditConfig(path)
+	if err != nil {
+		return errEditChanged
+	}
+	defer current.Close()
+	unchanged := func() bool {
+		live, err := os.Lstat(path)
+		if err != nil || !os.SameFile(original, live) {
+			return false
+		}
+		info, err := current.Stat()
+		if err != nil || !os.SameFile(info, live) {
+			return false
+		}
+		data, err := io.ReadAll(io.NewSectionReader(current, 0, int64(len(before))+1))
+		return err == nil && bytes.Equal(data, before)
+	}
+	if !unchanged() {
+		return errEditChanged
+	}
+	if len(changes) == 0 {
+		return nil
+	}
+	data, err := editConfigYAML(before, changes)
+	if err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(filepath.Dir(path), ".dock-config-*.tmp")
+	if err != nil {
+		return errEditSave
+	}
+	name := temp.Name()
+	defer os.Remove(name)
+	defer temp.Close()
+	if protectEditConfig(current, temp) != nil {
+		return errEditSave
+	}
+	if _, err = temp.Write(data); err != nil || temp.Sync() != nil || temp.Close() != nil {
+		return errEditSave
+	}
+	loaded, err := config.Load(name)
+	invalid := errors.New("新配置未通过校验，请检查配置项、凭据引用和引擎兼容性")
+	if err != nil || loaded.ValidateForRun() != nil {
+		return invalid
+	}
+	eng := agent.NewEngine(loaded.Agents, agent.PoolOptions{})
+	defer eng.Close()
+	if eng.ValidateGroupDefaults(loaded) != nil {
+		return invalid
+	}
+	candidate, err := os.ReadFile(name)
+	if err != nil || !bytes.Equal(candidate, data) || !unchanged() {
+		return errEditChanged
+	}
+	if current.Close() != nil || os.Rename(name, path) != nil {
+		return errEditSave
+	}
+	return nil
+}

@@ -22,6 +22,7 @@ type PromptInput struct {
 	OriginalBusiness    bool
 	CurrentSkill        string
 	ProjectNames        []string
+	BranchDirs          []string // verified alias@branch to checkout paths for the model only
 	SkillIndex          string
 	Revisions           string
 	AdminName           string
@@ -212,6 +213,12 @@ func BuildUserPrompt(in PromptInput) string {
 		if in.Revisions != "" {
 			b.WriteString("网关核验的当前工作树（优先于历史背景）：" + in.Revisions + "\n")
 		}
+		if len(in.BranchDirs) > 0 && !in.AdminElevated {
+			b.WriteString("按以下分支目录分别读取和对比，禁止在共享工作树切换分支或自行拉取。不要在回复中列出本机路径。\n")
+			for _, mapping := range in.BranchDirs {
+				b.WriteString("- " + mapping + "\n")
+			}
+		}
 		if len(in.RelatedDirs) > 0 {
 			b.WriteString("关联项目目录：" + strings.Join(in.RelatedDirs, ", ") + "\n")
 		} else if in.ProjectRoot != "" && in.RepoAlias == "" {
@@ -247,7 +254,7 @@ func BuildUserPrompt(in PromptInput) string {
 			if len(ctxText) <= maxInlineContextBytes {
 				b.WriteString("\n[CONTEXT.md]\n" + ctxText + "\n")
 			} else {
-				b.WriteString("\n[CONTEXT.md 较长，请按需读取：" + filepath.Join(in.GroupDir, "CONTEXT.md") + "]\n")
+				b.WriteString("\n[CONTEXT.md 较长，请按需读取：" + filepath.Join(in.GroupDir, "CONTEXT.md") + "。模板里的视角仅为初始化记录，按本轮视角回答。]\n")
 			}
 		}
 		if faqText := strings.TrimSpace(in.FAQMD); faqText != "" && !isDefaultFAQOnly(faqText) {

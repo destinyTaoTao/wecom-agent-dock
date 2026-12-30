@@ -924,7 +924,7 @@ func formatActiveEnvNote(selected map[string]config.ReadOnlyServer, missingEnvs,
 		if len(generalNames) > 0 {
 			extra = " 其他已挂载只读 MCP：" + strings.Join(generalNames, "、") + "。"
 		}
-		return "本轮请求切回默认环境，但当前群尚未设置默认测试环境（请明确告知缺口，可由管理员执行 /env <环境名> 设置或在提问中直接指定环境）。" + extra
+		return "本轮请求切回默认环境，但当前群尚未设置默认测试环境（请明确告知缺口，可由管理员执行 /env <env> 设置或在提问中直接指定环境）。" + extra
 	}
 	if len(generalNames) > 0 {
 		return fmt.Sprintf("本轮已挂载只读 MCP：%s（可直接按需调用）。", strings.Join(generalNames, "、"))

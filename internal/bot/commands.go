@@ -124,7 +124,7 @@ func extractInlineReset(raw string) (string, bool) {
 	if text == "" {
 		return "", false
 	}
-	for _, prefix := range []string{"新问题", "换话题", "重来"} {
+	for _, prefix := range []string{"/new", "新问题", "换话题", "重来"} {
 		if !strings.HasPrefix(text, prefix) {
 			continue
 		}
@@ -295,7 +295,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 	switch cmd.name {
 	case "/pair":
 		if isGroup {
-			return "请在私聊中发送 `/pair <配对码>` 完成管理员绑定。"
+			return "请在私聊中发送 `/pair <code>` 完成管理员绑定。"
 		}
 		return b.handlePairCommand(msg.UserID, cmd.arg)
 
@@ -426,44 +426,51 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("⚠️ " + mode.Notice() + "\n")
 	}
 	out.WriteString("\n**追问和进度**\n")
-	out.WriteString("- `新问题 <问题>` 换话题，`/reset` 清空自己的会话\n")
+	out.WriteString("- `/new <question>` 换话题，`/reset` 清空自己的会话\n")
 	out.WriteString("- `/stop` 停止自己的任务，`/last` 重发最近答案，`/continue` 续接未完成的排查\n")
 	out.WriteString("- `/status` 看当前项目和引擎，`/whoami` 查权限，`/faq` 看结论，`/doc` 看文档\n")
 	if isGroup {
-		out.WriteString("- `/反馈 有用`、`/反馈 有误` 或 `/反馈 取消` 评价自己最近 30 分钟内的答案\n")
+		out.WriteString("- `/feedback good`、`/feedback bad` 或 `/feedback clear` 评价自己最近 30 分钟内的答案\n")
 	}
 	if !isAdmin {
 		return strings.TrimSpace(out.String())
 	}
 	out.WriteString("\n**项目和引擎**\n")
 	if isGroup {
-		out.WriteString("- `/init 模板` 填写项目、分支、环境和迭代，或发 `/init orders main` 快速绑定并开群\n")
+		out.WriteString("- `/init` 开群，`/init orders main` 绑定分支，`/init template` 查看多项目示例\n")
+		out.WriteString("- 也可发 `/init 绑定 orders 的 main 和 dev 分支，角色测试`，核对预览再确认\n")
 	}
-	out.WriteString("- `/project scan` 刷新索引，`/project search 关键词` 查仓库，`/dir <仓库|reset>` 绑定或重置目录\n")
-	out.WriteString("- `/项目 添加 <仓库> <分支>` 加项目，`/sync` 同步代码，`/env <环境|clear>` 设环境\n")
-	out.WriteString("- `/agent <引擎> [模型] [推理强度]` 切换引擎，`/agent default` 恢复默认，`/role dev|pm|qa` 切换回答视角\n")
+	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
+	out.WriteString("- `/project list` 查看绑定，`/project add <repo> <branch>` 追加分支，`/env <name|clear>` 设环境\n")
+	if cfg := b.config(); cfg == nil || cfg.Sync.TTLMinutes > 0 {
+		out.WriteString("- 指定分支到期后随提问自动同步，需立即刷新时发 `/sync`\n")
+	} else {
+		out.WriteString("- 分支自动同步已关闭，发 `/sync` 手动刷新已绑定分支\n")
+	}
+	out.WriteString("- `/agent <name> [model] [effort]` 切换引擎，`/agent default` 恢复默认\n")
+	out.WriteString("- `/role dev|pm|qa` 设置当前会话的回答视角，`/role default` 恢复安装默认值\n")
 	if isGroup {
 		out.WriteString("\n**群管理**\n")
-		out.WriteString("- `/context append <内容>` 补背景，引用消息发 `/doc 保存 名称` 归档，`/pin` 收录到 FAQ\n")
-		out.WriteString("- `/复盘` 看反馈，`/review show <编号>` 看问答，`/review pin <编号>` 收录核实过的结论\n")
+		out.WriteString("- `/context append <text>` 补背景，引用消息发 `/doc save <name>` 归档，`/pin` 收录到 FAQ\n")
+		out.WriteString("- `/review` 看反馈，`/review show <id>` 看问答，`/review pin <id>` 收录核实过的结论\n")
 		out.WriteString("- `/on` 开群，`/off` 关群，`/allow <userid|all>` 或 `/deny <userid>` 调整名单\n")
-		out.WriteString("- `/reset [@人|all]` 重置会话，`/stop all` 停止本群任务\n")
+		out.WriteString("- `/reset [@userid|all]` 重置会话，`/stop all` 停止本群任务\n")
 		out.WriteString("\n**授权与接管**（仅限文字直发）\n")
 		if mode == "" {
-			out.WriteString("- `/grant <技能> [30m|2h|1d|on] [@user]` 授权，`/revoke <技能|all> [@user]` 撤销，`/grants` 查看\n")
+			out.WriteString("- `/grant <skill> [30m|2h|1d|on] [@user]` 授权，`/revoke <skill|all> [@user]` 撤销，`/grants` 查看\n")
 		}
-		out.WriteString("- 开启 admin_group_takeover 后，`/exec <指令>` 执行一次，`/takeover [分钟|status|off]` 限时接管。结果全群可见。\n")
+		out.WriteString("- 开启 admin_group_takeover 后，`/exec <instruction>` 执行一次，`/takeover [minutes|status|off]` 限时接管。结果全群可见。\n")
 	} else {
 		out.WriteString("\n**私聊管理**\n- `/member <userid> dev|qa|pm|member|clear` 设置成员角色，`/auth contact` 在本机授权通讯录\n")
 	}
-	out.WriteString("\n`/reload` 重载配置，`/stats [天数]` 查看统计。")
+	out.WriteString("\n`/reload` 重载配置，`/stats [days]` 查看统计。")
 	return out.String()
 }
 
 func (b *Bot) handlePairCommand(userID, code string) string {
 	code = strings.TrimSpace(code)
 	if code == "" {
-		return "用法：`/pair <6位配对码>`"
+		return "用法：`/pair <code>`"
 	}
 	var rotatedCode string
 	reply := func() string {
@@ -563,7 +570,7 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 	if arg == "" || strings.EqualFold(arg, "show") {
 		cur := b.ws.ReadContext(msg.ChatID)
 		if cur == "" {
-			return "当前群尚未设置 `CONTEXT.md`，发送 `/context <背景内容>` 添加。"
+			return "当前群尚未设置 `CONTEXT.md`，发送 `/context <text>` 添加。"
 		}
 		return "**当前群 CONTEXT.md**\n\n" + cur
 	}
@@ -573,7 +580,7 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 	switch strings.ToLower(sub) {
 	case "set":
 		if rest == "" {
-			return "用法：/context set <完整背景内容>"
+			return "用法：/context set <text>"
 		}
 		content = rest
 	case "clear":
@@ -581,7 +588,7 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 		addition := arg
 		if strings.EqualFold(sub, "append") {
 			if rest == "" {
-				return "用法：/context append <要追加的背景内容>"
+				return "用法：/context append <text>"
 			}
 			addition = rest
 		}
@@ -613,7 +620,7 @@ func (b *Bot) handlePinCommand(msg *wecom.IncomingMessage, arg string) string {
 	} else {
 		latest, err := b.store.LatestReplyInChat(msg.ChatID)
 		if err != nil || latest == nil || strings.TrimSpace(latest.Answer) == "" {
-			return "未找到可沉淀的回复。请**引用一条机器人答案**发送 `/pin`，或直接发 `/pin <结论摘要>`。"
+			return "未找到可沉淀的回复。请**引用一条机器人答案**发送 `/pin`，或直接发 `/pin <summary>`。"
 		}
 		question = latest.Question
 		conclusion = latest.Answer
@@ -665,7 +672,7 @@ func (b *Bot) handleAgentCommand(msg *wecom.IncomingMessage, arg string) string 
 		if native {
 			names = slices.DeleteFunc(names, func(name string) bool { return !b.engine.Capabilities(name).SupportsNativeGroup })
 		}
-		return fmt.Sprintf("🤖 当前 AI 引擎 %s\n可选 %s\n`/agent <引擎> [模型] [推理强度]`，`/agent default` 跟随配置。", describe(), strings.Join(names, " / "))
+		return fmt.Sprintf("🤖 当前 AI 引擎 %s\n可选 %s\n`/agent <agent> [model] [effort]`，`/agent default` 跟随配置。", describe(), strings.Join(names, " / "))
 	}
 	next, err := b.engine.ParseSelection(arg)
 	if err != nil {
@@ -698,9 +705,12 @@ func (b *Bot) handleRoleCommand(msg *wecom.IncomingMessage, arg string) string {
 		return "读取群配置失败：" + err.Error()
 	}
 	if strings.TrimSpace(arg) == "" {
-		return fmt.Sprintf("🎭 当前群回复角色：`%s`（可选：`dev` 研发 / `pm` 产品 / `qa` 测试）", g.Role)
+		return fmt.Sprintf("🎭 当前会话视角 `%s`，新群默认 `%s`。可选 `dev` 研发 / `pm` 产品 / `qa` 测试。使用 `/role default` 恢复默认视角，权限不变。", g.Role, b.config().DefaultRole)
 	}
 	role := config.NormalizeRole(arg)
+	if strings.EqualFold(strings.TrimSpace(arg), "default") {
+		role = b.config().DefaultRole
+	}
 	if role == "" {
 		return "无效角色。可选：`dev`（研发）、`pm`（产品/业务）、`qa`（测试）。"
 	}
@@ -708,7 +718,7 @@ func (b *Bot) handleRoleCommand(msg *wecom.IncomingMessage, arg string) string {
 	if err := b.store.UpsertGroup(g); err != nil {
 		return "保存角色失败：" + err.Error()
 	}
-	return fmt.Sprintf("✅ 本群已切换为 `%s` 视角，下一轮提问生效。", role)
+	return fmt.Sprintf("✅ 当前会话已切换为 `%s` 视角，下一轮提问生效。个人已指定的回答视角优先，权限不变。", role)
 }
 
 func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
@@ -721,12 +731,12 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 	arg = strings.TrimSpace(arg)
 	if arg == "" {
 		if g.DefaultEnv == "" {
-			return "🌐 当前群未设置默认测试环境（按提问关键词或 CONTEXT.md 自动匹配）。\n设置方式：`/env <环境名>`，清空发 `/env clear`。"
+			return "🌐 当前群未设置默认测试环境（按提问关键词或 CONTEXT.md 自动匹配）。\n设置方式：`/env <env>`，清空发 `/env clear`。"
 		}
 		if native {
 			return fmt.Sprintf("🌐 本群默认环境为 %s。每轮作为提示传给 CLI，实际连接由本机技能和 MCP 决定。", strings.ToUpper(g.DefaultEnv))
 		}
-		return fmt.Sprintf("🌐 当前群默认测试环境：`%s`（提问未写环境时将按配置挂载对应的只读 MCP）。\n切换发 `/env <环境名>`，清空发 `/env clear`。", strings.ToUpper(g.DefaultEnv))
+		return fmt.Sprintf("🌐 当前群默认测试环境：`%s`（提问未写环境时将按配置挂载对应的只读 MCP）。\n切换发 `/env <env>`，清空发 `/env clear`。", strings.ToUpper(g.DefaultEnv))
 	}
 	low := strings.ToLower(arg)
 	if low == "clear" || low == "reset" || low == "none" || low == "清除" || low == "重置" || low == "取消" {
@@ -984,7 +994,7 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 			out.WriteString(fmt.Sprintf("- 管理员接管：🛡️ 生效中（剩余 %s，%s 到期；发 `/takeover off` 退出）\n",
 				formatRemainingDuration(rem), exp.Format("15:04:05")))
 		} else if cfg.AdminGroupTakeover {
-			out.WriteString("- 管理员接管：已开启待命（可用 `/exec <指令>` 或 `/takeover [分钟]`）\n")
+			out.WriteString("- 管理员接管：已开启待命（可用 `/exec <command>` 或 `/takeover [minutes]`）\n")
 		} else {
 			out.WriteString("- 管理员接管：未开启（`admin_group_takeover: false`）\n")
 		}
@@ -1188,10 +1198,10 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 			return "🔒 仅管理员可删除群文档。"
 		}
 		if msg.FromVoice || msg.HasQuote {
-			return "⚠️ 删除文档请直接发送文字指令：`/doc 删除 <文件名>`。"
+			return "⚠️ 删除文档请直接发送文字指令：`/doc delete <file>`。"
 		}
 		if rest == "" {
-			return "用法：`/doc 删除 <文件名>`"
+			return "用法：`/doc delete <file>`"
 		}
 		room := b.room(msg.ChatID)
 		room.mu.Lock()
@@ -1219,7 +1229,7 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		}
 		if len(docs) == 0 {
 			if isAdmin {
-				return "文档库为空。引用需求消息后发 `/doc 保存 验收规则` 即可归档，附件需企微回调提供原文件。"
+				return "文档库为空。引用需求消息后发 `/doc save acceptance` 即可归档，附件需企微回调提供原文件。"
 			}
 			return "当前群尚未归档需求或接口文档。"
 		}
@@ -1229,13 +1239,13 @@ func (b *Bot) handleDocCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 			fmt.Fprintf(&out, "- `%s`（%s · %s）\n", d.Name, formatByteSize(d.Size), d.ModTime.Format("01-02 15:04"))
 		}
 		if isAdmin {
-			out.WriteString("\n管理员可引用文字或文件发 `/doc 保存 名称` 归档，或发 `/doc 删除 <文件名>` 清理。")
+			out.WriteString("\n管理员可引用文字或文件发 `/doc save <name>` 归档，或发 `/doc delete <file>` 清理。")
 		}
 		return strings.TrimSpace(out.String())
 	}
 
 	if isAdmin {
-		return "未收到可归档的内容。请引用文字发 `/doc 保存 名称`，或在企微能提供原文件时引用附件。查看列表发 `/doc`。"
+		return "未收到可归档的内容。请引用文字发 `/doc save <name>`，或在企微能提供原文件时引用附件。查看列表发 `/doc`。"
 	}
 	return "发送 `/doc` 可查看本群已归档文档列表。"
 }

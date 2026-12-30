@@ -1,5 +1,6 @@
 # WeCom Agent Dock 配置模板
-# 先运行 init-config，只编辑生成的 config.yaml。保存后运行 check，再运行 run。
+# 新安装推荐运行 setup 向导。手动配置时运行 init-config，只编辑生成的 config.yaml。
+# 保存后运行 check，再运行 run。
 # 在 bots 中配置企业微信长连接凭据。默认读取环境变量，也可改用仓库外的凭据文件。
 
 # 数据与状态目录（存放 bot.db、各群 CONTEXT.md / FAQ.md / docs / worktrees / tmp）
@@ -15,7 +16,7 @@ repo_patterns: []
 
 # 管理员企微 userid 列表（拥有 /init /on /off /agent /pin /sync /allow /deny /stats 等最高权限）
 # 如果还不确定自己的企微 userid，可以先留空 []：
-# 启动后控制台会打印 6 位配对码，在企微私聊机器人发送 `/pair <配对码>` 自动绑定；
+# 启动后控制台会打印 6 位配对码，在企微私聊机器人发送 `/pair <code>` 自动绑定。
 # 也可以随时发 `/whoami` 查看自己的 userid。
 admins: []
 #  - "你的企微userid"
@@ -33,7 +34,8 @@ dm_policy: "admin_only"
 allowed_dm_users: []
 
 # group_mode 影响本实例的所有群。普通成员私聊始终使用受限工具。
-# - restricted（默认）只开放限定范围的文件、搜索和 read_only_mcp。
+# - restricted（模板及缺省值）只开放限定范围的文件、搜索和 read_only_mcp。
+# 首次 setup 向导为完全信任的团队预选 native-full，必须明确确认才会写入。
 # - trusted 附加获准的技能、飞书读取和经过审查的查询脚本。
 # - native 直接复用运行账号的 Codex 或 Claude Code，权限跟随本机 CLI。
 # - native-full 还请求跳过 CLI 审批和 Codex 沙箱。仅限完全可信的团队。
@@ -98,7 +100,7 @@ trusted_drop_env_vars: []
 # 默认引擎可选 codex、claude、opencode。原生群只支持前两种。群管理员用 /agent 切换。
 default_agent: "codex"
 
-# 群默认回复角色（dev 研发视角 | pm 产品业务视角 | qa 测试视角），每群可通过 `/role` 切换
+# 新群默认视角（dev 研发 | pm 产品 | qa 测试）。/role 只改当前会话，/role default 恢复此值。
 default_role: "dev"
 
 # 群内普通成员的明确闲聊会直接拒绝，模糊问题由模型结合上下文判断。
@@ -125,7 +127,7 @@ bots:
   #   bot_secret: "${WECOM_CLAUDE_BOT_SECRET}"
   #   default_agent: "claude"
 
-# 常用本地 Git 仓库别名（用于 `/init <别名> <分支>` 快速创建独立 worktree，或 `/dir <别名>` 快速绑定）
+# 本地 Git 仓库别名优先于自动发现，可用 `/init <repo> <branch>` 或 `/dir <repo>` 绑定。
 repos: {}
 # repos:
 #   orders: "~/projects/orders"

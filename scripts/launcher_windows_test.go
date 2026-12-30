@@ -1,0 +1,152 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestWindowsEntryPoints(t *testing.T) {
+	t.Chdir("..")
+	root := filepath.Join(t.TempDir(), "release [中文] & space")
+	if err := os.MkdirAll(filepath.Join(root, "scripts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"setup.cmd", "scripts/start.cmd", "scripts/run.ps1", "scripts/instance-lib.ps1"} {
+		if err := copyPublicFile(name, root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Keep the real console detection but suppress the final "press Enter"
+	// pause in the test copy. No real CLI, configuration or login task is used.
+	lib, err := os.OpenFile(filepath.Join(root, "scripts", "instance-lib.ps1"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = lib.WriteString("\r\nfunction Read-Host { return '' }\r\n")
+	if closeErr := lib.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+	fixture := filepath.Join(root, "fixture.go")
+	const source = `package main
+import ("os"; "path/filepath"; "strings")
+func main() {
+    wd, _ := os.Getwd()
+    if len(os.Args) != 4 || os.Args[2] != "-config" || !strings.EqualFold(os.Args[3], filepath.Join(wd, "config.yaml")) { os.Exit(30) }
+    f, err := os.OpenFile("calls", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+    if err != nil { os.Exit(31) }
+    f.WriteString(os.Args[1]+" ")
+    f.Close()
+    switch os.Args[1] {
+    case "setup":
+        if _, err := os.Stat("cancel"); err == nil { os.Exit(7) }
+        if err := os.WriteFile("config.yaml", []byte("synthetic"), 0600); err != nil { os.Exit(32) }
+    case "check":
+        if data, _ := os.ReadFile("config.yaml"); string(data) == "invalid" { os.Exit(8) }
+    }
+}`
+	if err := os.WriteFile(fixture, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("go", "build", "-o", filepath.Join(root, project+".exe"), fixture).CombinedOutput(); err != nil {
+		t.Fatalf("build fixture: %v %s", err, out)
+	}
+	for _, tc := range []struct {
+		entry, config string
+		console       bool
+		exit          int
+		calls         string
+	}{
+		{"setup.cmd", "", false, 1, ""},
+		{"scripts\\start.cmd", "", false, 1, ""},
+		{"setup.cmd", "existing", false, 0, ""},
+		{"scripts\\start.cmd", "invalid", false, 8, "check"},
+		{"scripts\\run.ps1", "existing", false, 0, "run"},
+		{"setup.cmd", "", true, 0, "setup"},
+		{"scripts\\start.cmd", "", true, 0, "setup check run"},
+		{"scripts\\start.cmd", "existing", true, 0, "check run"},
+		{"scripts\\start.cmd", "", true, 7, "setup"},
+	} {
+		t.Run(tc.entry+"-"+strconv.Itoa(tc.exit)+"-"+strconv.FormatBool(tc.console), func(t *testing.T) {
+			config := filepath.Join(root, "config.yaml")
+			calls := filepath.Join(root, "calls")
+			result := filepath.Join(root, "result")
+			for _, f := range []string{config, calls, result, filepath.Join(root, "cancel")} {
+				if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal(err)
+				}
+			}
+			if tc.config != "" {
+				if err := os.WriteFile(config, []byte(tc.config), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.exit == 7 {
+				if err := os.WriteFile(filepath.Join(root, "cancel"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			args := []string{"cmd.exe", "/d", "/c", tc.entry}
+			if tc.console {
+				// A hidden console provides the same console handles as a double-click.
+				// Conhost has its own exit code, so capture the batch return separately.
+				driver := "@call " + tc.entry + "\r\n@>result echo %errorlevel%\r\n"
+				if err := os.WriteFile(filepath.Join(root, "driver.cmd"), []byte(driver), 0600); err != nil {
+					t.Fatal(err)
+				}
+				args = []string{"conhost.exe", "--headless", "cmd.exe", "/d", "/c", "driver.cmd"}
+			} else if strings.HasSuffix(tc.entry, ".ps1") {
+				args = []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tc.entry}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+			cmd.Dir = root
+			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+			if tc.console {
+				// Conhost exits immediately on EOF from its input stream.
+				in, err := cmd.StdinPipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer in.Close()
+			}
+			out, err := cmd.CombinedOutput()
+			if tc.entry == "setup.cmd" && tc.config != "" {
+				for _, command := range []string{"config show", "configure"} {
+					if !strings.Contains(string(out), ".\\wecom-agent-dock.exe "+command+" -config .\\config.yaml") {
+						t.Fatalf("missing %s hint for existing config: %s", command, out)
+					}
+				}
+			}
+			if ctx.Err() != nil || cmd.ProcessState == nil || !tc.console && cmd.ProcessState.ExitCode() != tc.exit {
+				t.Fatalf("want exit %d, got %v, %v: %s", tc.exit, cmd.ProcessState, err, out)
+			}
+			if tc.console {
+				code, err := os.ReadFile(result)
+				if err != nil || strings.TrimSpace(string(code)) != strconv.Itoa(tc.exit) {
+					t.Fatalf("want exit %d, got %q, %v: %s", tc.exit, code, err, out)
+				}
+			}
+			trace, _ := os.ReadFile(calls)
+			if strings.TrimSpace(string(trace)) != tc.calls {
+				t.Fatalf("want calls %q, got %q: %s", tc.calls, trace, out)
+			}
+			want := tc.config
+			if tc.exit == 0 && strings.HasPrefix(tc.calls, "setup") {
+				want = "synthetic"
+			}
+			got, err := os.ReadFile(config)
+			if string(got) != want || (want == "" && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("want config %q, got %q (%v)", want, got, err)
+			}
+		})
+	}
+}

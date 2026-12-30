@@ -8,6 +8,8 @@
 
 ### 选择程序包
 
+在 [GitHub Releases](https://github.com/destinyTaoTao/wecom-agent-dock/releases) 中选择包含安装向导的版本。找不到对应平台包时，可用带 `setup` 的源码构建。
+
 | 运行平台 | 文件后缀 | 需要准备 |
 | --- | --- | --- |
 | Windows x64 | `windows-amd64.zip` | PowerShell、可用的 Agent CLI |
@@ -27,7 +29,7 @@
 
 网关主动连接 `wss://openws.work.weixin.qq.com`。请使用智能机器人的凭据，普通群机器人 Webhook 地址不能填在这里。确认网络能访问企业微信和所用模型服务。[企微长连接协议](https://developer.work.weixin.qq.com/document/path/101463)
 
-使用将来运行网关的账号登录 Codex 或 Claude Code，先在终端发一个简单问题。读取指定分支、查看本地历史还需要 Git。Windows 上，受控工具使用的隔离登录和技能镜像需要创建符号链接的权限。仅用原生群和管理员私聊时，网关无需创建这些链接。
+使用将来运行网关的账号登录 Codex、Claude Code 或 OpenCode v2，先在终端发一个简单问题。读取指定分支、查看本地历史还需要 Git。Windows 上，受控工具使用的隔离登录和技能镜像需要创建符号链接的权限。仅用原生群和管理员私聊时，网关无需创建这些链接。
 
 | 常用设置 | 说明 |
 | --- | --- |
@@ -36,9 +38,50 @@
 | `default_agent: claude` | 使用 Claude Code。受限会话中，如果认证保存在 `~/.claude/settings.json` 的 `env` 下，可开启 `agents.claude.use_model_settings`，只读取适配器允许的模型和认证项 |
 | `agents.<引擎>.binary` | 后台启动找不到命令时，填可执行文件的绝对路径 |
 
+### 安装向导
+
+首次使用选下面任一入口。向导只在本机终端询问凭据，不要在企微聊天里发密钥。
+
+| 平台 | 入口 |
+| --- | --- |
+| Windows | 双击 `scripts\start.cmd`。首次配置成功后会自检并启动，以后直接自检启动。只生成配置用 `setup.cmd` 或 `.\wecom-agent-dock.exe setup -config .\config.yaml` |
+| macOS | 双击 `setup.command`，或在解压目录执行 `./wecom-agent-dock setup -config ./config.yaml`。随后执行 `./wecom-agent-dock check -config ./config.yaml && sh scripts/run.sh --config ./config.yaml` |
+
+1. **群权限和 Agent**。向导预选 `native-full`，只适合完全信任的团队。它会请求跳过 CLI 审批和 Codex 沙箱。所有已启用的群都会使用这项设置，未限制名单时所有群成员都能触发本机或远端写入。普通试用请选择 `restricted`。向导根据当前模式检测 CLI 版本与必要参数，回车选择第一个可用项，顺序为 Codex、Claude Code、OpenCode v2。也可输入名称或序号。原生群只支持前两种，只有 OpenCode 时按提示改选受控模式。检测不验证账号、额度和模型登录。
+2. **新群偏好**。视角默认为 `dev` 开发者，也可选 `qa` 测试或 `pm` 产品。默认仅管理员私聊，分支每 5 分钟按需刷新。回车沿用，输入 `edit` 可单独调整这两项。Codex 沿用本机的模型和推理强度。
+3. **代码目录**。输入包含多个仓库的父目录，例如 `C:\projects` 或 `~/projects`。回车会扫描常用开发目录。未绑定项目的群可查询发现的仓库。试用建议只选演示项目。原生模式下这个目录无法限制工具的读写范围。
+4. **机器人信息**。名称默认 `main`。管理员填企微 UserID，留空则启动后私聊配对。Bot ID 和 Secret 均隐藏输入，凭据保存在新数据目录的 `secrets/primary.yaml`，主配置只记录文件路径。
+5. **确认保存**。核对权限、模型、私聊、扫描目录、刷新间隔和并发等设置。按提示输入确认词，启用原生全权限必须输入 `native-full`，回车取消。完成后会显示扫描结果和最终设置。向导不会注册开机自启，不会覆盖已有配置或继承其他安装的授权。**升级原实例请使用原配置和数据目录**。手动模板与未指定模式的旧配置沿用 `restricted`。
+
+已经启动时，跳到[配对和第一条消息](#启动并验收第一条消息)第 2 步，无需重复启动。
+
+### 安装后修改设置
+
+在程序目录运行下列命令。macOS 请将 `.\wecom-agent-dock.exe` 换成 `./wecom-agent-dock`。多实例时在 `configure`、`config show` 或 `config set` 后、键名之前加 `-config <path>` 指定配置。
+
+```powershell
+.\wecom-agent-dock.exe config show
+.\wecom-agent-dock.exe configure
+```
+
+`config show` 只显示文件里的关键设置，不显示凭据和成员标识。`configure` 可以按序号连改几项，回车结束选择后核对并确认。输入 `q` 放弃全部修改。只改一项可以直接选择以下命令，按提示确认。
+
+| 示例 | 影响 |
+| --- | --- |
+| `config set default_agent claude` | 修改默认 Agent。单独指定引擎的机器人和群保留原选择，群内用 `/agent default` 恢复跟随 |
+| `config set default_role qa` | 修改新群视角。已有群可用 `/role default` 复制当前默认值 |
+| `config set group_mode restricted` | 修改整个实例的群权限。另可选 `trusted`、`native` 或 `native-full`，切换前核对所有已启用群的成员范围 |
+| `config set project_root "C:\projects"` | 更改扫描起点，`auto` 恢复常用目录。保留已绑定项目。重载后用 `/project scan` 刷新 |
+| `config set sync.ttl_minutes 10` | 设置按需自动刷新间隔，`0` 仅手动刷新 |
+| `config set dm_policy admin_only` | 限制为仅管理员私聊。选择 `open` 会允许可见成员私聊，普通成员仍走受控工具。已配置 `allowed_dm_users` 时还可选 `allowlist` |
+
+命令仅修改本机配置文件，保留凭据引用和其他字段。复杂 YAML 写法无法安全修改时会提示手动编辑。保存后先运行 `check`，再由管理员发送 `/reload` 并核对 `/status`。修改权限可能取消在途请求。原来指定 OpenCode 的群切换到原生模式后，需要改为支持的引擎。机器人身份、凭据和数据目录等其他配置请按[运行目录和更新](#运行目录和更新)处理。
+
+若保存时程序意外退出，先确认没有其他配置编辑进程在运行，并检查原配置是否完整。确认对应的 `config.yaml.edit-lock` 已失效后再移除它。残留的 `.dock-config-*.tmp` 可能包含凭据，按私有配置处理，不要上传。不要清理正在运行的机器人实例锁。
+
 ### 凭据和首次配对
 
-执行 `.\wecom-agent-dock.exe init-config`（Windows）或 `./wecom-agent-dock init-config`（macOS）。它会从[模板](../config.example.yaml)生成 `config.yaml`，已有文件不会被覆盖。配置使用 UTF-8，Windows 路径可写成 `C:/projects`。只编辑私有配置。
+**手动配置时使用**。执行 `.\wecom-agent-dock.exe init-config`（Windows）或 `./wecom-agent-dock init-config`（macOS），从[模板](../config.example.yaml)生成 `config.yaml`，已有文件不会被覆盖。配置使用 UTF-8，Windows 路径可写成 `C:/projects`。只编辑私有配置。
 
 **方式一**。沿用模板，把 `WECOM_BOT_ID` 和 `WECOM_BOT_SECRET` 放进实际运行进程的环境。不要把密钥写到命令参数或群消息。
 
@@ -80,7 +123,7 @@ bot_secret: "替换为 Secret"
 ```
 
 1. `check` 会打开 SQLite，检查默认引擎、CLI 版本与必要参数，提示凭据、符号链接和工具配置问题。未使用的引擎可以缺失。它不调用模型，也不验证企微远端登录。省略 `-config` 时依次使用 `WECOM_AGENT_DOCK_CONFIG` 和当前目录的 `config.yaml`。
-2. 已知企业微信 userid 时可以提前设置 `admins: ["owner_userid"]`。没有管理员时，前台启动后在 15 分钟内**私聊**发送控制台显示的 `/pair 六位码`。用 `/whoami` 确认身份。配对记录存在本地数据库，修改 `admins` 只影响静态名单。
+2. 已知企业微信 userid 时可以提前设置 `admins: ["owner_userid"]`。没有管理员时，前台启动后在 15 分钟内**私聊**发送控制台显示的 `/pair <code>`（替换为六位码）。用 `/whoami` 确认身份。配对记录存在本地数据库，修改 `admins` 只影响静态名单。
 3. 把机器人加入内部测试群。管理员 @ 机器人发 `/init orders main`，将 `orders` 和 `main` 换成现有的仓库和分支。只试用文档问答时，可先用空目录作为 `project_root`，再发 `/init`。
 4. 用 `/status` 确认当前引擎和项目。发送“这次联调关注订单超时，请列两项核查步骤”，再问“第一项需要哪些信息？”检查回答是否沿用本人的问题。
 
@@ -93,7 +136,7 @@ bot_secret: "替换为 Secret"
 | 场景 | 使用方法 |
 | --- | --- |
 | 继续追问 | 直接发下一句。引用同事的消息时，引用内容进入本人的会话，不接管对方的 CLI 线程 |
-| 切换话题 | `新问题 查一下支付回调` 重新开始并立即提问。`/reset` 清空本人的会话 |
+| 切换话题 | `/new 查一下支付回调` 重新开始并立即提问。`/reset` 清空本人的会话 |
 | 取消 | `/stop` 停止本人的任务，管理员可用 `/stop all` |
 | 未收到完整答案 | 30 分钟内发 `/last` 取回本人最近保存的答案，不重跑模型。管理员身份、技能授权、项目或工具权限变更后，旧权限下的答案不再补发 |
 | 超时后续查 | 收到可续接提示时，在提示的时限内发 `继续` 或 `/continue`，最长 30 分钟。已到轮次上限或线程失效时，先核对上次操作结果，再重新提问 |
@@ -129,15 +172,21 @@ Claude Code 单次调用返回最终事件后，若进程或输出管道在 8 �
 
 ### 反馈和复盘
 
-成员可在 30 分钟内发 `/反馈 有用`、`/反馈 有误` 或 `/反馈 取消`，作用于本人在这个群最近收到的答案。有负面评价的答复会退出自动关联，用户明确引用的原文仍按引用处理。
+成员可在 30 分钟内发 `/feedback good`、`/feedback bad` 或 `/feedback clear`，作用于本人在这个群最近收到的答案。有负面评价的答复会退出自动关联，用户明确引用的原文仍按引用处理。
 
 补发成功的普通群答复沿用同一条反馈记录。管理员接管、`/exec` 和缺少原始消息标识的旧版补发不接受文字评价，也不会将评价记到前一条答复。
 
-管理员用 `/复盘` 查看最近 7 天的反馈，或 `/review 14` 查看 14 天，范围为 1 到 30 天。先用 `/review show <编号>` 核对脱敏后的问题和回答，再用 `/review pin <编号>` 将有正向评价、没有负向评价的结论写入本群 FAQ。也可直接引用一条已核实的结论发 `/pin`。新结论会参与后续回答，程序不会据此自行改写技能或业务代码。
+管理员用 `/review` 查看最近 7 天的反馈，或 `/review 14` 查看 14 天，范围为 1 到 30 天。先用 `/review show <id>` 核对脱敏后的问题和回答，再用 `/review pin <id>` 将有正向评价、没有负向评价的结论写入本群 FAQ。也可直接引用一条已核实的结论发 `/pin`。新结论会参与后续回答，程序不会据此自行改写技能或业务代码。
 
 ## 项目和环境
 
 ### 自动发现与手动绑定
+
+向导确认后立即将项目别名、本地目录和可识别的 Git `origin` 地址写入本机 SQLite。别名取自目录名。普通仓库从 `.git/config` 读取地址，剔除 URL 里的凭据、查询参数和片段。没有远端、使用工作树链接或无法可靠解析时地址留空。扫描期间不会执行仓库脚本或拉取代码。
+
+- 在本机运行 `.\wecom-agent-dock.exe projects -config .\config.yaml` 或 `./wecom-agent-dock projects -config ./config.yaml` 重新扫描并显示完整清单。输出含私有路径和仓库地址，请勿直接转发。
+- 机器人运行期间，管理员发 `/project scan` 可立即刷新内存中的清单。用 `/project search orders` 搜索别名，`/project list` 只看当前会话已绑定的项目。
+- 目录重名时用下面的 `repos` 明确映射。扫描不完整时请缩小范围再试，或显式配置别名。
 
 `project_root` 留空时，程序从主目录下的 `projects`、`project`、`code`、`workspace`、`repos`、`src`、`source/repos` 和 `go/src` 查找 Git 仓库。Windows 也会查看本地固定磁盘根下常用的开发目录。不会遍历整块磁盘或整个用户主目录。单次扫描最多 4 层、3,000 个目录、40,000 个条目、512 个项目。索引保存在本机 SQLite，通常复用 10 分钟。扫描不拉取代码。未绑定项目的群每轮会复核发现的仓库。受控模式下，可读范围变化会开启新会话，旧范围下的答案不能用 `/last` 补发。
 
@@ -156,18 +205,38 @@ repo_patterns: ["services/{name}"]
 
 ### 多项目与迭代
 
-管理员可发 `/init 模板` 后整段复制修改。下面的 `SIT3` 作为示例环境，实际数据查询还要接入对应的 MCP。
+管理员在群里 @ 机器人发送。以下写法任选一种，项目名替换成本机别名。
+
+**用一句话预览**。保留 `/init` 前缀，可以合写多个仓库、同仓多个分支、环境、视角和引擎。
+
+```text
+/init 绑定 orders 的 main 和 release/1.0 分支，还有 payments 的 dev 分支，环境 SIT6，角色测试，用 codex
+```
+
+机器人按常见句式解析，返回可复制的指令。预览不会更改群配置，也不会调用模型。核对后将整段指令复制发回，届时才会检查实际分支并绑定。遇到歧义可改用下面的英文短命令。省略引擎可沿用当前选项。
+
+**用短命令直接生效**。分支用 `@` 指定。一个仓库可绑定不同分支，同一分支不要重复，也不要在同一次初始化里把该仓库的本地目录和指定分支混用。
+
+同时绑定多个分支时，会先检查所有目标分支。存在 `origin` 时以远端为准，分支名错误会在同步前停止。若校验通过后网络中断或远端发生变化，本次群绑定不会生效，前面成功同步的快照可能已经更新。恢复后用 `/project list` 核对绑定，再按需重新初始化。
+
+```text
+/init orders@main, orders@release/1.0, payments@dev env SIT6 role qa
+```
+
+**需要写迭代和背景时**，可用 `/init template` 获取模板，按需删行。英文命令和字段名为推荐写法，旧中文指令仍可用。示例中的环境仅作说明，实际数据查询还要接入对应工具。
 
 ```text
 /init
-项目：orders@main，payments@release/1.0
-环境：SIT3
-迭代：订单重试和支付回调联调
-视角：qa
-引擎：codex gpt-6.2-sol high
-背景：下单超时后先用原请求号回查。
+projects: orders@main, orders@release/1.0, payments@dev
+env: SIT6
+iteration: 订单重试和支付回调联调
+role: qa
+agent: default
+background: 下单超时后先用原请求号回查。
 本轮重点验证重复提交、支付超时和退款。
 ```
+
+**日常提问不用先发 `/sync`**。网关准备各分支的独立快照，Agent 根据项目和目录对应关系分析。刚推送、需要立刻核对时再用 `/sync`。设置 `sync.ttl_minutes: 0` 可关闭到期自动刷新。
 
 没有分支的项目直接使用本地目录，可能读到未提交的改动。指定分支时，网关创建独立的 detached Git 工作树。存在 `origin` 时会拉取对应分支并更新远程跟踪引用，没有 `origin` 时使用本地分支。后台 Git 命令会禁用钩子并保留开发者的分支和 `FETCH_HEAD`。只绑定可信仓库，Git 仍需使用本机的凭据助手和已配置的文件过滤器。默认超过 5 分钟会在下一次查询前检查是否需要同步。同步失败请先排查分支、网络、只读凭据和工作树状态。
 
@@ -180,13 +249,13 @@ repo_patterns: ["services/{name}"]
 | 管理员操作 | 效果 |
 | --- | --- |
 | `/init` | 首次开群。已有群保留原项目和背景。带新配置的初始化会替换原绑定，请先核对 |
-| `/init orders -- 预发布` | 绑定仓库目录，`--` 后写环境说明 |
-| `/项目 添加 payments main`、`/项目 列表` | 追加分支项目、查看绑定。一个仓库不能在同一份初始化模板里指定两个分支 |
-| `/sync`、`/项目 同步` | 同步本群的分支快照 |
+| `/init orders -- stage` | 绑定仓库目录，`--` 后写环境说明 |
+| `/project add orders release/2.0`、`/project list` | 追加分支、查看本群绑定。更换整份绑定用 `/init` 加新的项目清单 |
+| `/sync` | 同步本群的分支快照 |
 | `/dir orders` | 改用该本地目录，开始新会话 |
 | `/env stage`、`/env`、`/env clear` | 设置、查看、清空默认查询环境。使用已配置的环境名或 SIT 编号 |
-| `/context set 内容`、`/context append 内容` | 替换、补充本群背景。只改备注无需重新初始化 |
-| `/doc 保存 验收规则`、`/doc 删除 文件名` | 引用原消息归档，或按 `/doc` 列出的完整文件名删除 |
+| `/context set <text>`、`/context append <text>` | 替换、补充本群背景。只改备注无需重新初始化 |
+| `/doc save acceptance`、`/doc delete <file>` | 引用原消息归档，或按 `/doc` 列出的完整文件名删除 |
 
 每个群有自己的 `groups/id-…/` 目录。`CONTEXT.md` 保存项目背景，`FAQ.md` 保存确认结论，`docs/` 保存长期资料，`tmp/` 暂存本次附件，`worktrees/` 保存分支快照。目录名含原始 ID 的摘要，能区分仅大小写或特殊字符不同的标识。不要把这些目录链接到其他位置。
 
@@ -203,8 +272,10 @@ repo_patterns: ["services/{name}"]
 | `/on`、`/off` | 开启或关闭当前群 |
 | `/allow userid`、`/deny userid` | 管理本群名单。首次 `/allow` 开启白名单，`/allow all` 清空白名单和黑名单 |
 | `group_mode` | 同一实例的所有群共用。默认为 `restricted`。切换到 `trusted`、`native` 或 `native-full` 前，核对已开群和准入名单 |
-| `/role dev`、`/role qa`、`/role pm` | 只改变回答视角 |
+| `/role dev`、`/role qa`、`/role pm`、`/role default` | 只改当前群或私聊的回答视角，不授予权限。`/role` 查看当前和默认视角 |
 | `work_only` | 默认开启。明确的非工作闲聊可在调用模型前拒绝，其余由模型判断。这个选项不能阻止工具写入 |
+
+安装时的 `default_role` 是新群的默认值，后续修改不会批量改已有群。`/role default` 将当前会话恢复为当时配置的默认值。成员已有个人研发、测试或产品视角时，优先使用个人视角。修改回答视角不会改变管理员身份或数据展示权限。
 
 ### 谁可以看到结果
 
@@ -238,7 +309,7 @@ access:
 
 正常提问按 `group_mode` 执行，管理员也一样。以下接管功能独立使用管理员私聊的权限设置。只有主动开启 `admin_group_takeover: true` 后，管理员才可**在群中直接发送文字**调用以下命令。原生工具可能有写权限，混合成员的群建议保持关闭。
 
-- `/exec <指令>` 仅执行一次，保留审计和线程记录，后续提问不复用该线程。它不会覆盖正在进行的限时接管对话，也不提供本次结果的 `/last` 恢复。
+- `/exec <command>` 仅执行一次，保留审计和线程记录，后续提问不复用该线程。它不会覆盖正在进行的限时接管对话，也不提供本次结果的 `/last` 恢复。
 - `/takeover 10` 让当前管理员在该群接管 10 分钟。`/takeover status` 查询，`/takeover off` 退出。最长时间由 `admin_takeover_max_minutes` 设置，默认 15 分钟，可设 1 到 60。
 - 授权与当前群、当前管理员和本次接管绑定。权限到期、撤销、关群或重启后失效。已完成的动作无法自动撤销。高权执行使用源仓库或配置的项目根目录，不以共享分支快照作为工作目录。结果带有接管标记并写入审计，仍会发到本群。
 
@@ -462,7 +533,7 @@ wecom-cli auth init
 | 停止 | `.\scripts\stop.ps1` | `sh scripts/stop.sh` |
 | 移除自启 | `.\scripts\install-autostart.ps1 -Uninstall` | `sh scripts/install-autostart.sh --uninstall` |
 
-首次配对后先退出前台进程再启用自启。Windows 使用当前账号的登录任务，macOS 使用图形会话下的 LaunchAgent。自定义任务名、标签或配置文件时，启停与卸载使用同一组参数。不要将账号密钥写入脚本或 plist。macOS 扫码需要已登录的图形桌面。
+前台脚本 `run.ps1`、`run.sh` 和登录自启任务都需要已有配置，缺少配置时会退出。首次配对后先退出前台进程再启用自启。Windows 使用当前账号的登录任务，macOS 使用图形会话下的 LaunchAgent。自定义任务名、标签或配置文件时，启停与卸载使用同一组参数。不要将账号密钥写入脚本或 plist。macOS 扫码需要已登录的图形桌面。
 
 普通配置改动先运行 `check`，再由管理员发送 `/reload`，根据回复确认是否生效。更换程序、连接身份、凭据、数据目录、监听端口或进程环境变量时需要重启。
 
@@ -501,7 +572,7 @@ wecom-cli auth init
 3. **并发**。在受控群或未绑定分支的原生群验证五人并行、第六人等待、同人两问按顺序回答。在绑定分支的原生群验证第二人排队、可单独取消、其他群仍能提问，前一轮的临时文件不会进入下一轮。
 4. **进度与交付**。把 `background_after_seconds` 暂调为 5，使用耗时超过 5 秒的安全样本，观察转后台通知、完成提醒、`/last` 和超时后的 `/continue`。验证结束恢复原值。
 5. **模型与权限**。Codex 和 Claude Code 分别核对文件内容、续聊和切换。让测试工具返回约定标记，确认真实工具结果。受控模式用临时仓库和只读测试库验证写入、构建、提交、推送均被限制。原生模式用临时账号核对工具更新、学习记录共享和新旧权限切换。
-6. **资料与授权**。核对截图、引用归档、`/反馈`、`/复盘` 和 FAQ。仅在启用时测试飞书、技能委派到期和管理员私聊扫码。
+6. **资料与授权**。核对截图、引用归档、`/feedback`、`/review` 和 FAQ。仅在启用时测试飞书、技能委派到期和管理员私聊扫码。
 7. **恢复**。测试网络中断重连和停机重启，核对配对、群配置、会话和工作树。抽查审计与日志，禁止上传原始凭据、聊天记录和本机配置。
 
 ## 开发验证

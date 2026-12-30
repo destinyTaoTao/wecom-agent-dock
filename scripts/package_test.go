@@ -15,6 +15,10 @@ import (
 
 func TestPublicSourcesAndArchiveModes(t *testing.T) {
 	t.Chdir("..")
+	if !slices.Contains(windowsFiles, "setup.cmd") || slices.Contains(windowsFiles, "setup.command") ||
+		!slices.Contains(unixFiles, "setup.command") || slices.Contains(unixFiles, "setup.cmd") {
+		t.Fatal("binary archives must include only the matching setup launcher at the top level")
+	}
 	tmp := t.TempDir()
 	files, err := copySources(tmp)
 	if err != nil {
@@ -54,7 +58,10 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 		}
 	}
 	tgz := filepath.Join(tmp, "mac.tar.gz")
-	if err := archive(tgz, tmp, []string{"scripts/run.sh", "config.example.yaml"}); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, project), []byte("synthetic"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive(tgz, tmp, []string{project, "setup.command", "scripts/run.sh", "config.example.yaml"}); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.Open(tgz)
@@ -70,13 +77,13 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 	tr := tar.NewReader(gz)
 	for i := 0; ; i++ {
 		h, e := tr.Next()
-		if e == io.EOF && i == 2 {
+		if e == io.EOF && i == 4 {
 			break
 		}
 		if e != nil {
 			t.Fatal(e)
 		}
-		if (h.Mode&0111 != 0) != strings.HasSuffix(h.Name, ".sh") {
+		if (h.Mode&0111 != 0) != (h.Name != project+"/config.example.yaml") {
 			t.Fatal("bad macOS mode", h.Name)
 		}
 	}
@@ -126,7 +133,7 @@ func TestPackagingRejectsPrivateTemplate(t *testing.T) {
 
 func TestUnixOpsScriptsPackagingLineEndingsAndHygiene(t *testing.T) {
 	t.Chdir("..")
-	wantUnix := []string{"scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
+	wantUnix := []string{"setup.command", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
 	for _, script := range wantUnix {
 		if !slices.Contains(unixFiles, script) {
 			t.Fatalf("unixFiles missing %s: %v", script, unixFiles)
@@ -214,7 +221,7 @@ func TestUnixOpsScriptsPackagingLineEndingsAndHygiene(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.HasSuffix(rel, ".sh") {
+		if slices.Contains(wantUnix, rel) {
 			seenTar[rel] = true
 			if gotMode := h.Mode & 0o777; gotMode != 0o755 {
 				t.Fatalf("mac tar.gz %s mode=%04o, want 0755", rel, gotMode)

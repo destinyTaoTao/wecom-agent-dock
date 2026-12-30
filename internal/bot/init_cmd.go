@@ -30,20 +30,22 @@ type structuredInitSpec struct {
 	invalid    string
 	legacy     bool
 	bare       bool
+	preview    bool
+	groupLabel bool
 }
 
-func formatInitTemplateCard() string {
+func formatInitTemplateCard(defaultRole string) string {
 	return "📋 **初始化本群**\n请复制下面一整段，替换示例，删掉不需要的行再发给我。\n\n" +
 		"```\n/init\n" +
-		"项目：orders@release/1.0，payments@main\n" +
-		"环境：SIT3\n" +
-		"迭代：订单重试和支付回调联调\n" +
-		"视角：dev\n" +
-		"引擎：codex gpt-6.2-sol high\n" +
-		"背景：重点核对重复下单、支付超时和退款规则。\n```\n\n" +
-		"项目可以写 `仓库@分支` 或 `仓库`。环境填已配置的名称或 SIT 编号。\n" +
-		"引擎格式为 `引擎 [模型] [推理强度]`，视角可选 `dev`、`pm`、`qa`。\n" +
-		"只开群发 `/init`，只绑一个分支发 `/init orders main`。重新填模板会替换原有项目和背景。"
+		"projects: orders@release/1.0, payments@main\n" +
+		"env: SIT3\n" +
+		"iteration: 订单重试和支付回调联调\n" +
+		"role: " + defaultRole + "\n" +
+		"agent: default\n" +
+		"background: 重点核对重复下单、支付超时和退款规则。\n```\n\n" +
+		"项目写 `repo@branch` 或 `repo`，同仓多分支可写 `orders@main, orders@release/1.0`。环境填已配置的名称或 SIT 编号。\n" +
+		"引擎格式为 `agent [model] [effort]`，视角可选 `dev`、`pm`、`qa`。\n" +
+		"只开群发 `/init`。重新填模板会替换原有项目、环境和背景。只追加分支发 `/project add orders main`，查看绑定发 `/project list`。"
 }
 
 func canonicalInitFieldKey(raw string) string {
@@ -119,26 +121,18 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 
 	spec := &structuredInitSpec{}
 	var projectItems []string
-	var hasProjects, hasEnv bool
 	var bgLines []string
 	curKey := ""
+	seen := map[string]bool{}
 
 	appendField := func(k, v string) {
 		switch k {
 		case "projects":
-			hasProjects = true
 			if v != "" {
 				projectItems = append(projectItems, v)
 			}
 		case "env":
-			hasEnv = true
-			if v != "" {
-				if spec.envRaw != "" {
-					spec.envRaw += " " + v
-				} else {
-					spec.envRaw = v
-				}
-			}
+			spec.envRaw = v
 		case "iteration":
 			if v != "" {
 				if spec.iteration != "" {
@@ -148,13 +142,9 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 				}
 			}
 		case "role":
-			if v != "" {
-				spec.roleRaw = v
-			}
+			spec.roleRaw = v
 		case "agent":
-			if v != "" {
-				spec.agentRaw = v
-			}
+			spec.agentRaw = v
 		case "background":
 			if v != "" {
 				bgLines = append(bgLines, v)
@@ -164,6 +154,10 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 
 	for _, rawLine := range lines[firstIdx:] {
 		if k, v, ok := splitInitKVLine(rawLine); ok {
+			if seen[k] && (k == "env" || k == "role" || k == "agent") {
+				spec.invalid = "环境、视角和引擎各填一行，未指定的请删除整行。"
+			}
+			seen[k] = true
 			curKey = k
 			appendField(k, v)
 			continue
@@ -177,8 +171,10 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 		}
 		if curKey == "background" {
 			bgLines = append(bgLines, trimmed)
-		} else if curKey == "projects" {
-			projectItems = append(projectItems, trimmed)
+		} else if strings.ContainsAny(trimmed, ":：") ||
+			curKey == "role" && spec.roleRaw != "" || curKey == "agent" && spec.agentRaw != "" ||
+			curKey == "env" && spec.envRaw != "" {
+			spec.invalid = "无法识别单独一行的字段，请检查 /init template。"
 		} else if curKey != "" {
 			appendField(curKey, trimmed)
 		}
@@ -186,39 +182,12 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 
 	spec.background = strings.TrimSpace(strings.Join(bgLines, "\n"))
 	for _, chunk := range projectItems {
-		parts := strings.FieldsFunc(chunk, func(r rune) bool {
-			return r == ',' || r == '，' || r == '、' || r == ';' || r == '；'
-		})
-		for _, item := range parts {
-			item = strings.TrimSpace(item)
-			if item == "" {
-				continue
-			}
-			var alias, branch string
-			if left, right, hasAt := strings.Cut(item, "@"); hasAt {
-				alias = strings.TrimSpace(left)
-				branch = strings.TrimSpace(right)
-				if alias == "" || branch == "" {
-					spec.invalid = "仓库和分支都需要填写。只绑定仓库时请去掉 @。"
-				}
-			} else if toks := strings.Fields(item); len(toks) == 2 {
-				alias = toks[0]
-				branch = toks[1]
-			} else {
-				alias = item
-			}
-			if alias != "" {
-				spec.projects = append(spec.projects, initProjectEntry{
-					alias:  alias,
-					branch: branch,
-				})
-			}
-		}
+		spec.addProjectList(chunk, true)
 	}
-	if hasEnv && spec.envRaw == "" {
-		spec.invalid = "环境不能为空。请填写环境名或 clear。"
+	if seen["env"] && spec.envRaw == "" || seen["role"] && spec.roleRaw == "" || seen["agent"] && spec.agentRaw == "" {
+		spec.invalid = "环境、视角和引擎不能为空，未指定的请删除整行。"
 	}
-	if hasProjects && len(spec.projects) == 0 {
+	if seen["projects"] && len(spec.projects) == 0 {
 		spec.invalid = "请填写项目名，或删去项目这一行。"
 	}
 	return spec, true
@@ -228,9 +197,12 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	arg = strings.TrimSpace(arg)
 	low := strings.ToLower(arg)
 	if low == "模板" || low == "template" {
-		return formatInitTemplateCard()
+		return formatInitTemplateCard(b.config().DefaultRole)
 	}
 	if spec, ok := parseStructuredInit(arg); ok {
+		return b.handleStructuredInit(ctx, msg, spec)
+	}
+	if spec, ok := parseInitExpression(arg); ok {
 		return b.handleStructuredInit(ctx, msg, spec)
 	}
 	return b.handleLegacyInit(ctx, msg, arg)
@@ -274,20 +246,22 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		}
 	}
 	resolvedProjects := make([]initProjectEntry, 0, len(spec.projects))
-	seenRepo := make(map[string]int, len(spec.projects))
+	branchCount := 0
+	seen := make(projectBranches)
 	for _, p := range spec.projects {
+		if p.branch != "" {
+			if !validInitBranch(p.branch) {
+				return "❌ 分支名不明确或格式有误，请使用 repo@branch。未修改群配置。"
+			}
+			branchCount++
+		}
 		repoPath, err := b.resolveProject(cfg, p.alias)
 		if err != nil {
 			return "❌ " + err.Error() + "，未修改群配置。"
 		}
-		normKey := strings.ToLower(repoPath)
-		if prevIdx, dup := seenRepo[normKey]; dup {
-			if resolvedProjects[prevIdx].branch != p.branch {
-				return fmt.Sprintf("❌ 同一仓库 `%s` 不能同时绑定多个分支（`%s` vs `%s`）。", p.alias, resolvedProjects[prevIdx].branch, p.branch)
-			}
-			continue
+		if err := seen.add(repoPath, p.branch); err != nil {
+			return "❌ " + p.alias + " " + err.Error() + "未修改群配置。"
 		}
-		seenRepo[normKey] = len(resolvedProjects)
 		p.repo = repoPath
 		resolvedProjects = append(resolvedProjects, p)
 	}
@@ -308,6 +282,9 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		}
 	}
 
+	if spec.preview {
+		return spec.formatPreview(targetRole, selection)
+	}
 	if _, err := b.ws.EnsureGroupLayout(msg.ChatID); err != nil {
 		return "创建群目录失败：" + err.Error()
 	}
@@ -332,6 +309,17 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 					return err.Error()
 				}
 				defer op.close()
+				if branchCount > 1 {
+					for _, target := range resolvedProjects {
+						if target.branch == "" || workspace.BranchExistsInRepo(op.ctx, target.repo, target.branch) {
+							continue
+						}
+						if op.ctx.Err() != nil {
+							return "⏹️ 分支检查已取消或超时，未修改群配置。"
+						}
+						return fmt.Sprintf("❌ 无法确认分支 `%s@%s`，请检查分支名和仓库访问权限。未同步工作树或修改群配置。", target.alias, target.branch)
+					}
+				}
 			}
 			if mode != "" {
 				if err := b.ws.CleanBranchWorktree(op.ctx, msg.ChatID, p.repo, p.branch); err != nil {
@@ -343,7 +331,11 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 				if errors.Is(op.ctx.Err(), context.Canceled) {
 					return "⏹️ 初始化分支同步已取消。"
 				}
-				return fmt.Sprintf("❌ 初始化项目 `%s` @ `%s` worktree 失败：%v", p.alias, p.branch, wtErr)
+				note := ""
+				if len(bound) > 0 && branchCount > 1 {
+					note = " 群绑定未更改，已同步的工作树可能已刷新。"
+				}
+				return fmt.Sprintf("❌ 初始化项目 `%s` @ `%s` worktree 失败：%v%s", p.alias, p.branch, wtErr, note)
 			}
 			bp.wtDir = wtDir
 			bp.syncOK = true
@@ -365,6 +357,14 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	if ctx.Err() != nil || cfg != b.config() || !b.IsAdmin(msg.UserID) {
 		room.mu.Unlock()
 		return "初始化已取消或权限已变化，未修改群配置。"
+	}
+	// Preserve the legacy first-time "/init <群名>" shortcut only when it
+	// cannot overwrite an existing room or a binding created concurrently.
+	if spec.groupLabel {
+		if g, err := b.store.GetGroup(msg.ChatID); err != nil || g != nil {
+			room.mu.Unlock()
+			return "无法确定项目。未修改群配置。只设置背景请发 /init background: 群说明。"
+		}
 	}
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 	if err != nil {
@@ -463,8 +463,8 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	fmt.Fprintf(&summary, "- 引擎：%s | 视角：`%s`\n", agentLabel, role)
 	if len(bound) == 0 {
 		snapshot, _ := b.catalog(cfg, false)
-		if len(snapshot.Paths) > 0 {
-			fmt.Fprintf(&summary, "- 代码范围：发现 %d 个 Git 项目，提问时带上项目名即可。\n", len(snapshot.Paths))
+		if len(snapshot.Projects) > 0 {
+			fmt.Fprintf(&summary, "- 代码范围：发现 %d 个 Git 项目，提问时带上项目名即可。\n", len(snapshot.Projects))
 		} else {
 			summary.WriteString("- 暂未发现 Git 项目。可先查群文档，或由管理员用 /dir 绑定目录。\n")
 		}
@@ -491,7 +491,7 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 		preview := strings.ReplaceAll(spec.background, "\n", " / ")
 		fmt.Fprintf(&summary, "- 群背景：%s\n", truncateForLog(preview, 120))
 	}
-	summary.WriteString("\n**群成员用法**：直接 `@我 + 问题`（支持图文、语音与引用）；换话题发 `@我 新问题 <问题>`，取消发 `@我 取消`。")
+	summary.WriteString("\n**群成员用法**：直接 `@我 + 问题`（支持图文、语音与引用）；换话题发 `@我 /new <question>`，取消发 `@我 /stop`。")
 	return summary.String()
 }
 
@@ -519,10 +519,14 @@ func (b *Bot) handleLegacyInit(ctx context.Context, msg *wecom.IncomingMessage, 
 		spec.envRaw = strings.TrimSpace(strings.Join(fields[start:], " ") + "\n" + more)
 	} else {
 		isEnv := environmentNote(fields[0]) || environmentKey(cfg, fields[0]) != ""
-		likelyAlias := strings.Trim(fields[0], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") == "" || strings.ContainsAny(fields[0], "/\\@")
-		likelyBranch := len(fields) > 1 && (fields[1] == "--" || fields[1] == "main" || fields[1] == "master" || strings.Contains(fields[1], "/"))
-		if !isEnv && (likelyAlias || likelyBranch) {
-			return "❌ " + lookupErr.Error() + "，未修改群配置。只设置背景可发 /init 背景：项目说明。"
+		spec.groupLabel = !isEnv && len(fields) == 1 && more == "" && strings.HasSuffix(first, "群")
+		// A partial scan cannot rule out a repository. Preserve only explicit
+		// numbered environments with an optional group label, never an
+		// arbitrary configured alias (e.g. dev) or a branch-like argument.
+		partialEnv := errors.Is(lookupErr, errPartialNoCandidate) && numberedEnvironment(fields[0]) != "" &&
+			more == "" && (len(fields) == 1 || len(fields) == 2 && strings.HasSuffix(fields[1], "群") && !strings.ContainsAny(fields[1], "/\\@"))
+		if !partialEnv && (!errors.Is(lookupErr, errProjectNotFound) || (!isEnv && !spec.groupLabel)) {
+			return "❌ " + lookupErr.Error() + "，未修改群配置。只设置背景可发 /init background: 项目说明。"
 		}
 		spec.envRaw = arg
 	}

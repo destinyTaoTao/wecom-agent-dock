@@ -3,8 +3,55 @@ package workspace
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 )
+
+func TestPromptContextExcludesOnlyGeneratedRole(t *testing.T) {
+	m := NewManager(t.TempDir(), "owner")
+	spec := ContextTemplateSpec{
+		Projects:  []ProjectSummary{{Alias: "orders", Branch: "main"}},
+		Iteration: "v2\n联调", EnvNote: "SIT6",
+		Background: "流程文档示例\n- 默认视角：测试（qa）\n请保留这行。",
+	}
+	want := strings.TrimSpace(m.RenderContextTemplate(spec))
+	for _, role := range []string{"qa", "dev", "pm"} {
+		spec.Role = role
+		raw := strings.TrimSpace(m.RenderContextTemplate(spec))
+		hash, err := m.WriteContext("chat", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle := m.ReadContextBundle("chat")
+		if got := bundle.PromptContext(); got != want {
+			t.Errorf("%s: stale role or damaged custom notes in prompt:\n%s", role, got)
+		}
+		if bundle.Hash != hash || m.ReadContext("chat") != raw || bundle.ContextMD != raw {
+			t.Fatal("preparing a model prompt changed stored context or its hash")
+		}
+	}
+}
+
+func TestPromptContextHistoricalTemplateAndManualNotes(t *testing.T) {
+	const heading = "# 群背景\r\n"
+	const roleLine = "- 默认视角：研发（dev）\r\n"
+	const docs = "- 群内资料：需求/接口文档见 `docs/`，历史高频结论见 `FAQ.md`\r\n"
+	const extra = "\r\n# 业务与联调说明\r\n" + roleLine + docs
+	legacy := ContextBundle{ContextMD: heading + roleLine + docs + extra}
+	if legacy.PromptContext() != heading+docs+extra {
+		t.Fatal("historical generated header or custom CRLF body not preserved")
+	}
+	for _, text := range []string{
+		"", roleLine, roleLine + docs, heading + roleLine + "自定义说明",
+		heading + "自定义字段\r\n" + roleLine + docs,
+		heading + "- 默认视角：值班同学\r\n" + docs,
+		heading + docs + extra,
+	} {
+		if got := (ContextBundle{ContextMD: text}).PromptContext(); got != text {
+			t.Errorf("manual note changed: %q", got)
+		}
+	}
+}
 
 func TestCommitContextRestoresFileOnSaveFailure(t *testing.T) {
 	m := NewManager(t.TempDir(), "owner")

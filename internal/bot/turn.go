@@ -330,6 +330,7 @@ func (b *Bot) executeTurn(
 	// so hold exclusive access from inspection through post-turn cleanup.
 	// Elevated takeovers do not use these worktrees.
 	refs := ""
+	var branchDirs []string
 	locked := false
 	exclusive := nativeMode != ""
 	var postTurnClean []store.Project
@@ -435,6 +436,11 @@ func (b *Bot) executeTurn(
 			}
 			finish("error", "无法核对工作树，请重新同步。")
 			return
+		}
+		// Directory names are opaque. Give the model an explicit mapping
+		// without putting local paths into the public evidence footer.
+		for _, p := range lockedProjects {
+			branchDirs = append(branchDirs, fmt.Sprintf("%s@%s → %s", p.Alias, p.Branch, p.Dir))
 		}
 		if nativeMode != "" {
 			postTurnClean = lockedProjects
@@ -556,7 +562,7 @@ func (b *Bot) executeTurn(
 
 	// Single-pass disk read for CONTEXT.md, FAQ.md, docs/ filenames, and unified hash.
 	ctxBundle := b.ws.ReadContextBundle(msg.ChatID)
-	contextMD := ctxBundle.ContextMD
+	contextMD := ctxBundle.PromptContext()
 	faqMD := ctxBundle.FAQMD
 
 	// Discovery is only for unbound rooms. An explicit binding keeps its
@@ -783,6 +789,7 @@ func (b *Bot) executeTurn(
 			RepoAlias:        g.RepoAlias,
 			Branch:           g.Branch,
 			Revisions:        refs,
+			BranchDirs:       branchDirs,
 			RelatedDirs:      relatedDirs,
 			ContextMD:        contextMD,
 			FAQMD:            faqMD,
@@ -884,7 +891,7 @@ func (b *Bot) executeTurn(
 			if _, ok := valid(); ok {
 				if err := b.store.ForgetThread(msg.ChatID, msg.UserID, sessionAgent, threadID); err != nil {
 					audit.ErrorMsg = "failed to clear expired native session"
-					reply = "原生会话已失效，清理失败，本轮没有自动重试。请先核实上次执行结果，再发「新问题 + 问题内容」。"
+					reply = "原生会话已失效，清理失败，本轮没有自动重试。请先核实上次执行结果，再发 `/new <question>`。"
 				}
 			}
 			room.mu.Unlock()
@@ -990,9 +997,9 @@ func (b *Bot) executeTurn(
 		if waited >= 3*time.Second {
 			timing = fmt.Sprintf("%.1fs（排队 %.1fs）", sec, waited.Seconds())
 		}
-		hint := "追问直接回复，换话题发「新问题」"
+		hint := "追问直接回复，换话题发 `/new <question>`"
 		if msg.ChatType == "group" {
-			hint = "追问直接 @我，换话题发「新问题」"
+			hint = "追问直接 @我，换话题发 `/new <question>`"
 		}
 		if elevatedMode == "exec" {
 			hint = "单次执行已结束"

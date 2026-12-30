@@ -46,7 +46,7 @@ func (b *Bot) handleFeedbackCommand(msg *wecom.IncomingMessage, arg string, admi
 	case "取消", "clear", "cancel":
 		rating = 3
 	default:
-		return "评价自己最近一次收到的群回复，可发 `/反馈 有用`、`/反馈 有误` 或 `/反馈 取消`。"
+		return "评价自己最近一次收到的群回复，可发 `/feedback good`、`/feedback bad` 或 `/feedback clear`。"
 	}
 	id, err := b.store.LastPublicStream(msg.ChatID, msg.UserID, time.Now().Add(-30*time.Minute))
 	if err != nil {
@@ -85,7 +85,7 @@ func (b *Bot) handleReview(msg *wecom.IncomingMessage, arg string) string {
 	case 1:
 		n, err := strconv.Atoi(fields[0])
 		if err != nil || n < 1 || n > 30 {
-			return "用法 `/review [天数]`，天数可填 1 到 30。"
+			return "用法 `/review [days]`，天数可填 1 到 30。"
 		}
 		days = n
 	case 2:
@@ -94,7 +94,7 @@ func (b *Bot) handleReview(msg *wecom.IncomingMessage, arg string) string {
 		}
 		fallthrough
 	default:
-		return "用 `/review show <编号>` 核对内容，确认后发 `/review pin <编号>`。"
+		return "用 `/review show <id>` 核对内容，确认后发 `/review pin <id>`。"
 	}
 	since := time.Now().AddDate(0, 0, -days)
 	c, err := b.store.ReviewCounts(msg.ChatID, since)
@@ -114,7 +114,7 @@ func (b *Bot) handleReview(msg *wecom.IncomingMessage, arg string) string {
 		out.WriteString("请核对连接和消息配额。30 分钟内可用 `/last` 取回缓存答案。\n")
 	}
 	if len(items) == 0 {
-		return out.String() + "\n暂无有效评价。收到答案后可以发 `/反馈 有用` 或 `/反馈 有误`。"
+		return out.String() + "\n暂无有效评价。收到答案后可以发 `/feedback good` 或 `/feedback bad`。"
 	}
 	title := ""
 	for _, item := range items {
@@ -132,24 +132,24 @@ func (b *Bot) handleReview(msg *wecom.IncomingMessage, arg string) string {
 		}
 		fmt.Fprintf(&out, "- `%s` · 👍 %d / 👎 %d · %s\n", item.Code, item.Likes, item.Dislikes, truncateForLog(q, 52))
 	}
-	out.WriteString("\n每类最多显示 3 条。`/review show <编号>` 可在本群查看脱敏问答，核对后用 `/review pin <编号>` 收录。")
+	out.WriteString("\n每类最多显示 3 条。`/review show <id>` 可在本群查看脱敏问答，核对后用 `/review pin <id>` 收录。")
 	return b.replyText(out.String(), false)
 }
 
 func (b *Bot) reviewEntry(msg *wecom.IncomingMessage, code string, pin bool) string {
 	items, err := b.store.ReviewEntries(msg.ChatID, time.Now().AddDate(0, 0, -30), code)
 	if err != nil || len(items) != 1 {
-		return "未找到本群唯一有效的复盘记录，请重新发送 `/复盘`。"
+		return "未找到本群唯一有效的复盘记录，请重新发送 `/review`。"
 	}
 	item := items[0]
 	if !pin {
 		return b.replyText(fmt.Sprintf("📋 `%s` · 👍 %d / 👎 %d\n\n**提问**\n%s\n\n**回答**\n%s", code, item.Likes, item.Dislikes, item.Question, item.Answer), false)
 	}
 	if item.Dislikes != 0 || item.Likes == 0 {
-		return "这条回答仍待核实。请核实后用 `/pin <正确结论>` 保存。"
+		return "这条回答仍待核实。请核实后用 `/pin <summary>` 保存。"
 	}
 	if strings.HasSuffix(item.Answer, "…") {
-		return "回答可能已截断，请核对原文后用 `/pin <结论>` 保存。"
+		return "回答可能已截断，请核对原文后用 `/pin <summary>` 保存。"
 	}
 	g, err := b.store.GetGroup(msg.ChatID)
 	if err != nil || g == nil {

@@ -25,7 +25,7 @@ func (e *Engine) ParseSelection(text string) (Selection, error) {
 		return Selection{}, nil
 	}
 	if len(fields) < 1 || len(fields) > 3 || reset(fields[0]) {
-		return Selection{}, errors.New("用法 /agent <引擎> [模型] [推理强度]，恢复默认请用 /agent default")
+		return Selection{}, errors.New("用法 /agent <agent> [model] [effort]，恢复默认请用 /agent default")
 	}
 	adapter, err := e.Get(strings.ToLower(fields[0]))
 	if err != nil {

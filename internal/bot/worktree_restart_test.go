@@ -128,7 +128,11 @@ func TestBoundBranchSurvivesRestart(t *testing.T) {
 			case "rewrite-init":
 				send("B", "/init demo main", "初始化完成")
 			case "rewrite-add":
-				send("B", "/project add demo main", "已绑定 demo @ main")
+				send("B", "/project add demo main", "重复")
+				if snapshotGit(t, g.WorktreePath, "rev-parse", "HEAD") != old {
+					t.Fatal("a duplicate add changed the live checkout")
+				}
+				send("B", "/sync", "同步完成")
 			default:
 				send("B", "/sync", "同步完成")
 			}

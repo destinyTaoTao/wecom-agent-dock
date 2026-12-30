@@ -201,7 +201,7 @@ func (b *Bot) validateExecCommand(msg *wecom.IncomingMessage, arg string, isAdmi
 	}
 	instruction := strings.TrimSpace(arg)
 	if instruction == "" {
-		return "", "用法：`/exec <指令>`（别名 `/执行`，仅本次使用管理员权限，保留审计记录，结果全群可见）。", false
+		return "", "用法：`/exec <command>`（仅本次使用管理员权限，保留审计记录，结果全群可见）。", false
 	}
 	return instruction, "", true
 }
@@ -227,7 +227,7 @@ func (b *Bot) handleTakeoverCommand(msg *wecom.IncomingMessage, arg string, isAd
 				formatRemainingDuration(rem), exp.Format("15:04:05"))
 		}
 		maxMins := effectiveTakeoverMaxMinutes(cfg)
-		return fmt.Sprintf("🛡️ **管理员接管状态**：当前未激活（已允许开启，单次最长 %d 分钟）。\n- 一次性高权：`/exec <指令>`\n- 限时接管：`/takeover [1..%d]`", maxMins, maxMins)
+		return fmt.Sprintf("🛡️ **管理员接管状态**：当前未激活（已允许开启，单次最长 %d 分钟）。\n- 一次性高权：`/exec <command>`\n- 限时接管：`/takeover [1..%d]`", maxMins, maxMins)
 	}
 
 	if msg.FromVoice || msg.HasQuote || msg.HasMedia() {

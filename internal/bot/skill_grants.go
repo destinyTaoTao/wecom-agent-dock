@@ -398,7 +398,7 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 	}
 	fields := strings.Fields(strings.TrimSpace(arg))
 	if len(fields) == 0 || len(fields) > 3 {
-		return "用法：`/grant <技能名> [30m|2h|1d|on] [@userid]`（别名 `/授权技能`）\n- 未填时长默认 `30m`（范围 `1m`~`7d`，`on` 为持续有效）\n- 未填 `@userid` 对本群生效，填写 `@userid` 仅对该成员生效"
+		return "用法：`/grant <skill> [30m|2h|1d|on] [@userid]`\n- 未填时长默认 `30m`（范围 `1m`~`7d`，`on` 为持续有效）\n- 未填 `@userid` 对本群生效，填写 `@userid` 仅对该成员生效"
 	}
 
 	rawSkill := strings.TrimSpace(fields[0])
@@ -422,7 +422,7 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 		}
 		if d, perm, ok, errMsg := parseGrantDurationSpec(tok); ok {
 			if hasDuration {
-				return "❌ 重复指定了委派时长，用法：`/grant <技能名> [30m|2h|1d|on] [@userid]`。"
+				return "❌ 重复指定了委派时长，用法：`/grant <skill> [30m|2h|1d|on] [@userid]`。"
 			}
 			dur, permanent, hasDuration = d, perm, true
 			continue
@@ -437,7 +437,7 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 			targetUser = tok
 			continue
 		}
-		return "❌ 参数无效，用法：`/grant <技能名> [30m|2h|1d|on] [@userid]`（指定成员请带 `@`）。"
+		return "❌ 参数无效，用法：`/grant <skill> [30m|2h|1d|on] [@userid]`（指定成员请带 `@`）。"
 	}
 
 	cfg := b.config()
@@ -525,7 +525,7 @@ func (b *Bot) handleRevokeCommand(msg *wecom.IncomingMessage, arg string) string
 	}
 	fields := strings.Fields(strings.TrimSpace(arg))
 	if len(fields) == 0 || len(fields) > 2 {
-		return "用法：`/revoke <技能名|all> [@userid]`（别名 `/撤销技能`）"
+		return "用法：`/revoke <skill|all> [@userid]`"
 	}
 	targetSkill := strings.TrimSpace(fields[0])
 	revokeAll := strings.EqualFold(targetSkill, "all") || targetSkill == "全部"
@@ -625,7 +625,7 @@ func (b *Bot) handleGrantsCommand(msg *wecom.IncomingMessage) string {
 		if len(cfg.DelegableSkills) == 0 {
 			return "📋 **当前群技能委派**：无（`config.yaml` 尚未配置 `delegable_skills` 白名单）。"
 		}
-		return fmt.Sprintf("📋 **当前群技能委派**：暂无有效委派。\n- 可委派模式：`%s`\n- 授权用法：`/grant <技能名> [30m|2h|1d|on] [@userid]`",
+		return fmt.Sprintf("📋 **当前群技能委派**：暂无有效委派。\n- 可委派模式：`%s`\n- 授权用法：`/grant <skill> [30m|2h|1d|on] [@userid]`",
 			strings.Join(cfg.DelegableSkills, "`, `"))
 	}
 	now := b.now()
@@ -643,7 +643,7 @@ func (b *Bot) handleGrantsCommand(msg *wecom.IncomingMessage) string {
 		}
 		fmt.Fprintf(&out, "- `%s` · %s · %s\n", g.Skill, scope, ttl)
 	}
-	out.WriteString("\n撤销发 `/revoke <技能名|all> [@userid]`。")
+	out.WriteString("\n撤销发 `/revoke <skill|all> [@userid]`。")
 	return strings.TrimSpace(out.String())
 }
 

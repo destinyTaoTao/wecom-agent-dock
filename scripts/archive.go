@@ -59,7 +59,7 @@ func archive(path, src string, files []string) (err error) {
 			return e
 		}
 		mode := fs.FileMode(0644)
-		if rel == "wecom-agent-dock" || strings.HasSuffix(rel, ".sh") {
+		if rel == "wecom-agent-dock" || rel == "setup.command" || strings.HasSuffix(rel, ".sh") {
 			mode = 0755
 		}
 		if err = put(project+"/"+rel, mode, raw); err != nil {
