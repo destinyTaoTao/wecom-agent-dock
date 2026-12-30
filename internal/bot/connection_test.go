@@ -2,6 +2,7 @@ package bot
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,6 +63,34 @@ func TestFirstSubscriptionStartsOneSharedPairingWindow(t *testing.T) {
 	}
 	if announced.Load() != 1 || b.PairCode() != "" {
 		t.Fatal("expired pairing was reopened")
+	}
+}
+
+func TestRedirectedPairAnnouncementGivesRecoveryStepsWithoutCode(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	writePairAnnouncement(w, "123456", time.Now(), false)
+	writePairAnnouncement(w, "654321", time.Now(), true)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(raw)
+	for _, secret := range []string{"123456", "654321", "/pair"} {
+		if strings.Contains(got, secret) {
+			t.Fatal("pairing command leaked to redirected output")
+		}
+	}
+	for _, hint := range []string{"隐藏", "PowerShell", "start.cmd", "start.command", "bots"} {
+		if strings.Count(got, hint) != 2 {
+			t.Errorf("missing recovery hint %q for initial or rotated code", hint)
+		}
 	}
 }
 

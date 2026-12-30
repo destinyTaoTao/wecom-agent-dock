@@ -96,6 +96,58 @@ func TestBotSettingsLifecycle(t *testing.T) {
 	}
 }
 
+func TestBotSettingsNullAdmins(t *testing.T) {
+	t.Setenv("DOCK_TEST_SECRET", "private-fixture-secret")
+	const prefix = "\ufeffbots:\r\n  - bot_id: example\r\n    bot_secret: '${DOCK_TEST_SECRET}'\r\n# static admins\r\n"
+	const suffix = "\r\n  # keep this note\r\ndefault_role: qa\r\n"
+	for _, tc := range []struct{ line, header string }{
+		{"admins:", "admins:"},
+		{"admins: # optional", "admins: # optional"},
+		{"admins: null # optional", "admins: # optional"},
+		{"admins: ~ # optional", "admins: # optional"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			before := []byte(prefix + tc.line + suffix)
+			if err := os.WriteFile(path, before, 0600); err != nil {
+				t.Fatal(err)
+			}
+			w, out := newTestWizard(t, wizardLines("4", "operator", "n"))
+			if err := w.manageBots(path); err == nil || !strings.Contains(out.String(), "确认保存") || !bytes.Equal(before, botRead(t, path)) {
+				t.Fatal("cancel should leave the original null value untouched")
+			}
+			w, out = newTestWizard(t, wizardLines("4", "operator", "y"))
+			if err := w.manageBots(path); err != nil {
+				t.Fatal(err)
+			}
+			if string(botRead(t, path)) != prefix+tc.header+"\r\n  - operator"+suffix || strings.Contains(out.String(), "private-fixture-secret") {
+				t.Fatal("admin edit changed comments, indentation, credentials or unrelated settings")
+			}
+			cfg, err := config.Load(path)
+			if err != nil || !slices.Equal(cfg.Admins, []string{"operator"}) || cfg.Bots[0].BotSecret != "private-fixture-secret" {
+				t.Fatal("saved admins or referenced credential did not reload")
+			}
+			w, _ = newTestWizard(t, wizardLines("5", "operator", "y"))
+			if err := w.manageBots(path); err != nil {
+				t.Fatal(err)
+			}
+			empty := strings.Replace(tc.header, "admins:", "admins: []", 1)
+			if string(botRead(t, path)) != prefix+empty+suffix {
+				t.Fatal("removing the last admin changed comments or unrelated settings")
+			}
+		})
+	}
+}
+
+func TestBotSettingsNullHandlingIsSpecificToAdmins(t *testing.T) {
+	for _, line := range []string{"admins: 'null'", "admins: \"~\"", "admins: ''", "admins: false", "admins: {}", "admins: &empty null", "bots:", "bots: null", "bots: ~"} {
+		key, _, _ := strings.Cut(line, ":")
+		if _, err := readBotSection([]byte(line+"\n"), key); !errors.Is(err, errEditYAML) {
+			t.Errorf("accepted unsupported list %s", line)
+		}
+	}
+}
+
 func TestBotSettingsNoWritesOnFailure(t *testing.T) {
 	for _, input := range [][]string{
 		{"6", "y"}, {"1", "name", "n"}, {"2", "fake-new-id", "fake-new-secret", "n"},

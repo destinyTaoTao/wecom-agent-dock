@@ -60,6 +60,7 @@ func (b *Bot) findMembers(parent context.Context, actor, keyword string) string 
 	filter := b.credentialFilter.snapshot()
 	var result strings.Builder
 	seen := make(map[string]bool)
+	hidden := 0
 	result.WriteString("通讯录候选（姓名 · UserID）\n")
 	for _, user := range users {
 		name, id := strings.TrimSpace(user.Name), user.UserID
@@ -68,10 +69,23 @@ func (b *Bot) findMembers(parent context.Context, actor, keyword string) string 
 			return "无法可靠识别候选成员，未展示结果。" + memberIDHint
 		}
 		seen[key] = true
-		if filter.text(name, original) != name || filter.text(id, original) != id {
+		// Credentials invalidate the entire response even for admins with raw
+		// access. Only business redaction may hide an individual candidate.
+		if filter.text(name, true) != name || filter.text(id, true) != id {
 			return "候选信息需脱敏，无法展示完整身份。" + memberIDHint
 		}
+		if !original && (wecom.MaskBusiness(name) != name || wecom.MaskBusiness(id) != id) {
+			hidden++
+			continue
+		}
 		fmt.Fprintf(&result, "- `%s` · `%s`\n", name, id)
+	}
+	if hidden == len(users) {
+		return fmt.Sprintf("当前权限下已隐藏全部 %d 位候选，无法展示完整身份。", hidden) + memberIDHint
+	}
+	if hidden > 0 {
+		fmt.Fprintf(&result, "另有 %d 位候选因脱敏已隐藏，可见结果不能视为唯一匹配。\n仅查询，未授权。%s", hidden, memberIDHint)
+		return result.String()
 	}
 	result.WriteString("仅查询，未授权。请先与本人核对 UserID，再单独发送管理命令。")
 	return result.String()

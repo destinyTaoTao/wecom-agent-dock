@@ -64,16 +64,21 @@ func (b *Bot) announcePairCode(code string, rotated bool) {
 		notify(code)
 		return
 	}
+	writePairAnnouncement(os.Stdout, code, deadline, rotated)
+}
+
+func writePairAnnouncement(out *os.File, code string, deadline time.Time, rotated bool) {
 	// A LaunchAgent or shell may redirect stdout to a persistent log.
-	if info, err := os.Stdout.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
-		fmt.Println("尚未配置管理员。请停止后台实例并在前台完成首次配对，或运行 bots 配置静态管理员后重启。")
+	if info, err := out.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		fmt.Fprintln(out, "无法确认输出直达终端，配对码已隐藏。请先停止当前实例，再在前台启动，不要重定向输出。")
+		fmt.Fprintln(out, "Windows 请用 PowerShell 或双击 start.cmd，macOS 请用终端或双击 start.command。也可运行 bots 添加静态管理员后重启。")
 		return
 	}
 	message := "首次订阅成功，管理员配对码有效期为 15 分钟。"
 	if rotated {
 		message = "配对码已自动轮换，原有效期不变。"
 	}
-	fmt.Printf("\n%s请在 %s 前私聊机器人发送以下命令，请勿发到群里。\n    /pair %s\n配对成功后，私聊 /whoami 核实身份，再设置登录自启。\n\n", message, deadline.Format("15:04:05"), code)
+	fmt.Fprintf(out, "\n%s请在 %s 前私聊机器人发送以下命令，请勿发到群里。\n    /pair %s\n配对成功后，私聊 /whoami 核实身份，再设置登录自启。\n\n", message, deadline.Format("15:04:05"), code)
 }
 
 func (b *Bot) IsAdmin(userID string) bool {

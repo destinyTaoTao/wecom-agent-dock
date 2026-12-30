@@ -16,6 +16,7 @@ import (
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 var groupModes = []string{"restricted", "trusted", "native", "native-full"}
@@ -47,13 +48,52 @@ func (w *setupWizard) availableAgents(cfg *config.Config) []string {
 }
 
 func (w *setupWizard) chooseAgent(available []string, current string) (string, error) {
-	if current != "" {
-		return w.chooseDefault("默认 Agent", available, current)
-	}
 	if len(available) == 0 {
 		return "", errors.New("未发现兼容引擎。请安装并登录 Codex、Claude Code 或 OpenCode v2，把命令加入 PATH 后重试。")
 	}
-	return w.choose("默认 Agent", available)
+	if current == "" {
+		return w.choose("默认 Agent", available)
+	}
+	if slices.Contains(available, current) {
+		return w.chooseDefault("默认 Agent", available, current)
+	}
+	fmt.Fprintf(w.out, "当前默认 Agent %s 不可用。请选择可用引擎，或回车返回菜单，不切换引擎。\n", current)
+	const back = "返回菜单"
+	choice, err := w.chooseDefault("默认 Agent", append(available, back), back)
+	if choice == back {
+		return "", nil
+	}
+	return choice, err
+}
+
+func (w *setupWizard) checkAgentSettings(prior, next *config.Config, raw []byte) error {
+	// Unrelated edits must not require an installed CLI.
+	if prior.GroupMode == next.GroupMode && prior.DMPolicy == next.DMPolicy && prior.DefaultAgent == next.DefaultAgent && groupDefaultsValid(next) {
+		return nil
+	}
+	// Parse fills inherited defaults. A bot explicitly pinned to the same
+	// agent as the global setting won't follow a subsequent switch.
+	var literal struct{ Bots []config.BotConfig }
+	if yaml.Unmarshal(raw, &literal) != nil || len(literal.Bots) != len(next.Bots) {
+		return errors.New("无法核对机器人的 default_agent，请检查配置。")
+	}
+	available := w.availableAgents(next)
+	var issues []string
+	if len(available) == 0 {
+		issues = append(issues, "未发现兼容引擎。请检查所需 CLI 是否已安装。")
+	} else if !slices.Contains(available, next.DefaultAgent) {
+		issues = append(issues, fmt.Sprintf("默认 Agent %s 不可用，请在 configure 选 1 更换默认 Agent。", next.DefaultAgent))
+	}
+	for i, b := range next.Bots {
+		override := string(config.ExpandEnvVars([]byte(literal.Bots[i].DefaultAgent)))
+		if strings.TrimSpace(override) != "" && !slices.Contains(available, b.DefaultAgent) {
+			issues = append(issues, fmt.Sprintf("机器人 #%d 单独指定的 default_agent %s 不可用，更换全局默认 Agent 对它无效。", i+1, b.DefaultAgent))
+		}
+	}
+	if len(issues) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(issues, "\n") + "\n可在 configure 选 3 调整群权限或选 6 调整私聊策略。")
 }
 
 func (w *setupWizard) chooseMode(current string) (string, error) {
@@ -270,6 +310,13 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 				return errors.New("已取消，未保存配置。")
 			}
 			if key == "" {
+				if len(changes) > 0 {
+					if err := w.checkAgentSettings(prior, next, before); err != nil {
+						fmt.Fprintln(w.out, err)
+						fmt.Fprintln(w.out, "尚未保存，已保留本轮修改。请继续调整或输入 q 取消。")
+						continue
+					}
+				}
 				break
 			}
 			if n, e := strconv.Atoi(key); e == nil && n > 0 && n <= 8 {
@@ -321,29 +368,27 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		if err != nil {
 			return err
 		}
+		previous := next
 		next, err = config.Parse(data)
 		if err != nil {
 			return errors.New("新设置未通过检查，请核对配置。")
 		}
 		w.noteModelReferences(data)
 		if action == "set" {
+			if err := w.checkAgentSettings(prior, next, before); err != nil {
+				return fmt.Errorf("%w 未保存。", err)
+			}
 			break
+		}
+		if previous.GroupMode != next.GroupMode || previous.DMPolicy != next.DMPolicy {
+			if err := w.checkAgentSettings(prior, next, before); err != nil {
+				fmt.Fprintln(w.out, err)
+			}
 		}
 	}
 	if len(changes) == 0 {
 		fmt.Fprintln(w.out, "未修改配置。")
 		return nil
-	}
-	if !groupDefaultsValid(next) {
-		return errors.New("当前默认引擎不支持该群模式。请同时核对各机器人的 default_agent，未保存。")
-	}
-	if next.DefaultAgent != prior.DefaultAgent || next.GroupMode != prior.GroupMode || next.DMPolicy != prior.DMPolicy {
-		available := w.availableAgents(next)
-		for _, b := range next.Bots {
-			if !slices.Contains(available, b.DefaultAgent) {
-				return errors.New("该机器人选择的 CLI 不可用或不支持所选模式，未保存。")
-			}
-		}
 	}
 	fmt.Fprintln(w.out, "\n请核对修改后的设置")
 	w.summary(path, next)
@@ -418,7 +463,16 @@ func (w *setupWizard) promptSetting(cfg *config.Config, key string) (any, error)
 	case "default_role":
 		return w.chooseRole(cfg.DefaultRole)
 	case "default_agent":
-		return w.chooseAgent(w.availableAgents(cfg), cfg.DefaultAgent)
+		available := w.availableAgents(cfg)
+		if len(available) == 0 {
+			fmt.Fprintln(w.out, "未发现兼容引擎。请选 3 调整群权限或选 6 调整私聊策略，也可安装所需 CLI 后选 1 重新检测。")
+			return cfg.DefaultAgent, nil
+		}
+		name, err := w.chooseAgent(available, cfg.DefaultAgent)
+		if name == "" && err == nil {
+			return cfg.DefaultAgent, nil
+		}
+		return name, err
 	case "group_mode":
 		return w.chooseMode(cfg.GroupMode)
 	case "dm_policy":

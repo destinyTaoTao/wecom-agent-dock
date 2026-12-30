@@ -129,3 +129,100 @@ func TestConfigurePermissionAndAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigureIncompatibleAgentKeepsChanges(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	for _, tc := range []struct {
+		name, input, mode, agent string
+		claudeAvailable          bool
+	}{
+		{"no compatible CLI", wizardLines("1", "", "3", "restricted", "", "y"), "restricted", "opencode", false},
+		{"explicit replacement", wizardLines("1", "", "", "1", "claude", "", "native-full"), "native-full", "claude", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			raw := []byte("bots:\n  - name: main\n    bot_id: fake-id\n    bot_secret: fake-secret\ndefault_agent: opencode\n")
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			w, out := newTestWizard(t, wizardLines("2", "qa", "3", "native-full")+tc.input)
+			w.detect = func(_ context.Context, _ *config.Config) []agent.CheckStatus {
+				return []agent.CheckStatus{{Name: "claude", Available: tc.claudeAvailable}, {Name: "opencode", Available: true}}
+			}
+			if err := w.settings(path, "configure", nil); err != nil {
+				t.Fatalf("failed to correct settings: %v\n%s", err, out)
+			}
+			cfg, err := config.Load(path)
+			if err != nil || cfg.DefaultRole != "qa" || cfg.DefaultAgent != tc.agent || cfg.GroupMode != tc.mode || cfg.DMPolicy != "admin_only" {
+				t.Fatalf("wrong settings after correction: %v\n%s", err, out)
+			}
+			_, afterChange, _ := strings.Cut(out.String(), "待保存  group_mode = native-full")
+			guidance, _, _ := strings.Cut(afterChange, "常用设置")
+			if !strings.Contains(guidance, "群权限") || !strings.Contains(out.String(), "已保留") || strings.Contains(out.String(), "[回车选 opencode]") {
+				t.Fatalf("missing early guidance, lost draft or offered an incompatible default:\n%s", out)
+			}
+			if !tc.claudeAvailable && !strings.Contains(guidance, "未发现兼容引擎") {
+				t.Fatalf("missing no-compatible-CLI warning:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestConfigureBotAgentConflict(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	// Explicit overrides must also be identified when they match the default.
+	for _, name := range []string{"claude", "opencode"} {
+		raw := []byte("default_agent: " + name + "\nbots:\n  - name: main\n    bot_id: fake-id\n    bot_secret: fake-secret\n  - name: second\n    bot_id: private-id\n    bot_secret: private-secret\n    default_agent: opencode\n")
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		w, out := newTestWizard(t, wizardLines("2", "pm", "3", "native", "", "3", "trusted", "", "y"))
+		if err := w.settings(path, "configure", nil); err != nil {
+			t.Fatalf("failed to recover from bot override conflict: %v\n%s", err, out)
+		}
+		_, afterChange, _ := strings.Cut(out.String(), "待保存  group_mode = native")
+		guidance, _, _ := strings.Cut(afterChange, "常用设置")
+		if !strings.Contains(guidance, "机器人 #2") || strings.Contains(guidance, "机器人 #1") || !strings.Contains(guidance, "default_agent") || strings.Contains(out.String(), "private-") {
+			t.Fatalf("missing safe bot-specific warning:\n%s", out)
+		}
+		cfg, err := config.Load(path)
+		if err != nil || cfg.DefaultRole != "pm" || cfg.GroupMode != "trusted" || cfg.DefaultAgent != name || cfg.Bots[1].DefaultAgent != "opencode" {
+			t.Fatal("bot-specific or pending settings changed unexpectedly")
+		}
+	}
+}
+
+func TestSettingsSetIncompatibleAgentFailsImmediately(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	path, raw := editFixture(t)
+	w, out := newTestWizard(t, "native-full\n")
+	if err := w.settings(path, "set", []string{"group_mode", "native-full"}); err == nil || strings.Contains(out.String(), "常用设置") || !w.in.Scan() {
+		t.Fatal("config set prompted or accepted an unavailable CLI")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, raw) {
+		t.Fatal("invalid settings changed the file")
+	}
+}
+
+func TestConfigureDMRechecksAgentBeforeSaving(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	path, _ := editFixture(t)
+	w, out := newTestWizard(t, wizardLines("2", "qa", "6", "open", "", "1", "claude", "", "open"))
+	checks := 0
+	w.detect = func(_ context.Context, c *config.Config) []agent.CheckStatus {
+		checks++
+		if c.DMPolicy != "open" {
+			t.Fatal("checked wrong DM policy")
+		}
+		// Codex becomes unavailable after the first policy check.
+		return []agent.CheckStatus{{Name: "codex", Available: checks == 1}, {Name: "claude", Available: true}}
+	}
+	if err := w.settings(path, "configure", nil); err != nil {
+		t.Fatalf("failed to correct unavailable CLI: %v\n%s", err, out)
+	}
+	cfg, err := config.Load(path)
+	if err != nil || cfg.DefaultAgent != "claude" || cfg.DMPolicy != "open" || cfg.DefaultRole != "qa" || !strings.Contains(out.String(), "输入 open 确认") {
+		t.Fatalf("DM change was lost or unconfirmed: %v\n%s", err, out)
+	}
+}

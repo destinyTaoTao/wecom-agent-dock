@@ -88,7 +88,20 @@ func readBotSection(raw []byte, key string) (*botSection, error) {
 		return nil, errEditYAML
 	}
 	s.list = botField(s.doc.Content[0], key)
-	if s.list == nil || s.list.Kind != yaml.SequenceNode {
+	if s.list == nil {
+		return nil, errEditYAML
+	}
+	// An omitted admin list and a plain YAML null both mean no static
+	// administrators. A scalar's column is not a list indentation level.
+	if key == "admins" && s.list.Kind == yaml.ScalarNode && s.list.ShortTag() == "!!null" {
+		// A block sequence cannot carry the scalar's end-of-line comment.
+		field := s.doc.Content[0].Content[0]
+		if field.LineComment == "" {
+			field.LineComment, s.list.LineComment = s.list.LineComment, ""
+		}
+		s.list.Kind, s.list.Tag, s.list.Value, s.list.Column = yaml.SequenceNode, "!!seq", "", 0
+	}
+	if s.list.Kind != yaml.SequenceNode {
 		return nil, errEditYAML
 	}
 	if s.list.Style == 0 && s.list.Column > 1 {
@@ -115,6 +128,12 @@ func plainBotYAML(n *yaml.Node) bool {
 }
 
 func (s *botSection) save(path string, before []byte) error {
+	// An empty list is emitted inline as []. Its comment must follow the
+	// brackets, otherwise the encoder puts [] after the key's comment.
+	if len(s.list.Content) == 0 && s.list.LineComment == "" {
+		field := s.doc.Content[0].Content[0]
+		s.list.LineComment, field.LineComment = field.LineComment, ""
+	}
 	var part bytes.Buffer
 	enc := yaml.NewEncoder(&part)
 	enc.SetIndent(s.indent)

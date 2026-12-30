@@ -61,21 +61,111 @@ func TestMemberFindOnlyReturnsVerifiedFieldsInAdminDM(t *testing.T) {
 			t.Fatal("search changed a role")
 		}
 	}
+	assertMemberFindAudit(t, b, "find-ok")
+	sendMsg(b, tr, "admin1", "single", "admin1", "literal-id", "/member id:find qa", "")
+	if v, err := b.store.GetKV(memberKey("find")); err != nil || v != "qa" || calls != 1 {
+		t.Fatal("explicit ID should bypass search")
+	}
+}
+
+func assertMemberFindAudit(t *testing.T, b *Bot, msgID string) {
+	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(b.cfg.DataDir, "bot.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 	var prompt, preview string
-	if err := db.QueryRow("SELECT prompt,reply_preview FROM audit_logs WHERE msgid='find-ok'").Scan(&prompt, &preview); err != nil {
+	if err := db.QueryRow("SELECT prompt,reply_preview FROM audit_logs WHERE msgid=?", msgID).Scan(&prompt, &preview); err != nil {
 		t.Fatal(err)
 	}
-	if prompt != "/member" || strings.Contains(preview, "林") || strings.Contains(preview, "u01") {
+	if prompt != "/member" || preview != "" {
 		t.Fatal("stored directory text in audit")
 	}
-	sendMsg(b, tr, "admin1", "single", "admin1", "literal-id", "/member id:find qa", "")
-	if v, err := b.store.GetKV(memberKey("find")); err != nil || v != "qa" || calls != 1 {
-		t.Fatal("explicit ID should bypass search")
+}
+
+func TestMemberFindCandidateVisibility(t *testing.T) {
+	const (
+		ordinary = `{"name":"示例甲","userid":"user-a"}`
+		phone    = `{"name":"示例乙","userid":"13800000001"}`
+		email    = `{"name":"示例丙","userid":"hidden@example.org"}`
+		mixed    = phone + "," + ordinary + "," + email
+	)
+	for _, tc := range []struct {
+		name     string
+		original bool
+		users    string
+		want     []string
+		avoid    []string
+	}{
+		{
+			name: "mixed", users: mixed,
+			want:  []string{"示例甲", "user-a", "2 位候选", "隐藏", "不能视为唯一匹配", "未授权", "/whoami"},
+			avoid: []string{"示例乙", "示例丙", "138", "example.org", "***"},
+		},
+		{
+			name: "all hidden", users: phone + "," + email,
+			want:  []string{"全部 2 位候选", "隐藏", "/whoami"},
+			avoid: []string{"通讯录候选", "示例乙", "示例丙", "138", "example.org", "***"},
+		},
+		{
+			name: "sensitive name", users: ordinary + `,{"name":"13800000001","userid":"user-b"}`,
+			want:  []string{"user-a", "1 位候选", "隐藏", "/whoami"},
+			avoid: []string{"138", "user-b", "***"},
+		},
+		{
+			name: "admin with raw access", original: true, users: mixed,
+			want:  []string{"示例甲", "user-a", "示例乙", "13800000001", "示例丙", "hidden@example.org", "未授权"},
+			avoid: []string{"隐藏", "/whoami"},
+		},
+		{
+			name: "hidden duplicate", users: mixed + `,{"name":"同事","userid":"Hidden@example.org"}`,
+			want:  []string{"无法可靠", "/whoami"},
+			avoid: []string{"通讯录候选", "user-a", "example.org", "位候选"},
+		},
+		{
+			name: "credential after hidden", users: mixed + `,{"name":"同事","userid":"sample-secret"}`,
+			want:  []string{"/whoami"},
+			avoid: []string{"通讯录候选", "user-a", "sample-secret", "位候选"},
+		},
+		{
+			name: "credential in a masked email", users: ordinary + `,{"name":"同事","userid":"sample-secret@example.org"}`,
+			want:  []string{"/whoami"},
+			avoid: []string{"通讯录候选", "user-a", "sample-secret", "example.org", "位候选"},
+		},
+		{
+			name: "suspected secret with raw access", original: true,
+			users: mixed + `,{"name":"sk-` + strings.Repeat("x", 20) + `","userid":"user-b"}`,
+			want:  []string{"/whoami"},
+			avoid: []string{"通讯录候选", "user-a", "138", "example.org", "sk-", "user-b"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testcli.Isolate(t, t.TempDir())
+			b, _, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+				c.Access.WeComCLI = "wecom-cli"
+				c.Bots[0].BotSecret = "sample-secret"
+				if tc.original {
+					c.Access.RawRoles = []string{"admin"}
+				}
+			})
+			b.positions.search = func(context.Context, string, string) ([]byte, error) {
+				return []byte(`{"users":[` + tc.users + `]}`), nil
+			}
+			sendMsg(b, tr, "admin1", "single", "admin1", "find", "/member find 示例", "")
+			got := tr.latest()
+			for _, part := range tc.want {
+				if !strings.Contains(got, part) {
+					t.Errorf("missing %q", part)
+				}
+			}
+			for _, part := range tc.avoid {
+				if strings.Contains(got, part) {
+					t.Errorf("unexpected %q", part)
+				}
+			}
+			assertMemberFindAudit(t, b, "find")
+		})
 	}
 }
 
