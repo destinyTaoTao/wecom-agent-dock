@@ -30,7 +30,7 @@ try {
         Write-Host '在程序目录打开 PowerShell，选择要执行的命令。'
         Write-Host "查看设置  .\wecom-agent-dock.exe config show -config $file"
         Write-Host "重新设置  .\wecom-agent-dock.exe configure -config $file"
-        Write-Host '双击 scripts\start.cmd 检查配置并启动。'
+        Write-Host '双击程序目录的 start.cmd 检查配置并启动。'
         exit 0
     }
     if (-not $hasConfig -and -not $canPrompt) {
@@ -56,6 +56,9 @@ try {
         & (Join-Path $PSScriptRoot 'build.ps1') -Action build
     }
     if (-not $hasConfig) {
+        if ($InteractiveStart) {
+            Write-Host '首次启动。向导保存后将自动检查配置并启动，请保持窗口打开。'
+        }
         & $exe setup -config $resolvedConfig
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         if (-not (Test-Path -LiteralPath $resolvedConfig -PathType Leaf)) {
@@ -63,14 +66,14 @@ try {
             exit 1
         }
         if ($SetupOnly) {
-            Write-Host '双击 scripts\start.cmd 检查配置并启动。'
+            Write-Host '双击程序目录的 start.cmd 检查配置并启动。'
             exit 0
         }
     }
     if ($InteractiveStart) {
         & $exe check -config $resolvedConfig
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Write-Host '正在启动 wecom-agent-dock，按 Ctrl+C 停止。'
+        Write-Host '正在启动 wecom-agent-dock，请保持窗口打开，按 Ctrl+C 停止。'
     }
     & $exe run -config $resolvedConfig
     if ($LASTEXITCODE -eq 0) { $pauseOnExit = $false }

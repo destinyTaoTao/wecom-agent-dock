@@ -24,17 +24,13 @@
 
 在 [Releases](https://github.com/destinyTaoTao/wecom-agent-dock/releases/latest) 的 **Assets** 中按文件后缀选包，[核对 SHA-256](docs/GETTING_STARTED.md#选择程序包) 后完整解压。预编译包无需安装 Go。
 
-| 系统 | 选择文件 | 首次启动 |
+| 系统 | 下载文件后缀 | 解压后双击根目录里的 |
 | --- | --- | --- |
-| Windows x64 | `windows-amd64.zip` | 双击 `scripts\start.cmd`。向导完成后自动自检并启动。根目录的 `setup.cmd` 只做配置 |
-| Mac，Apple 芯片 | `darwin-arm64.tar.gz` | 双击 `setup.command`，完成后执行下方命令 |
-| Mac，Intel 芯片 | `darwin-amd64.tar.gz` | 同上 |
+| Windows x64 | `windows-amd64.zip` | **`start.cmd`** |
+| Mac，Apple 芯片 | `darwin-arm64.tar.gz` | **`start.command`** |
+| Mac，Intel 芯片 | `darwin-amd64.tar.gz` | **`start.command`** |
 
-macOS 在解压后的程序目录打开终端，执行下面的启动命令。
-
-```sh
-./wecom-agent-dock check -config ./config.yaml && sh scripts/run.sh --config ./config.yaml
-```
+**首次启动**会自动打开向导，保存后自检并连接企微。下次双击同一个文件，程序沿用已有配置。只生成配置可用 `setup.cmd` 或 `setup.command`。
 
 **向导怎么选？** 第一次建议在群权限处输入 `restricted`。选择已登录的 Agent，默认视角可选 `dev`，代码目录选刚才的空文件夹。填写 Bot ID 和 Secret，管理员 UserID 不清楚可以留空。沿用仅管理员私聊时，核对试用设置，输入 `y` 保存。启动后保持窗口打开。[查看五步向导](docs/GETTING_STARTED.md#安装向导)
 
@@ -63,10 +59,10 @@ macOS 在解压后的程序目录打开终端，执行下面的启动命令。
 
 如果仓库在试用目录之外，先[调整扫描目录](docs/GETTING_STARTED.md#安装后修改设置)，自检通过后由管理员发 `/reload`。未绑定项目的群也可能查到扫描范围内的项目，请只选择允许共享的目录。
 
-在新测试群里，管理员先发 `/project scan` 刷新索引，用 `/project search orders` 查项目。再发下面这条消息，让当前 Agent 整理背景并绑定项目。
+在新测试群里，管理员先用 `/project search orders` 查项目。若刚添加仓库，发 `/project scan` 刷新索引。再发下面这条消息，让当前 Agent 整理背景并绑定项目。
 
 ```text
-/init ai 本群负责退款联调，绑定 orders 的 main 和 release/1.0 两个分支，还有 payments 的 dev 分支。旧版退款时限是 24 小时，重点关注重复退款。
+/init ai 本群负责退款联调，绑定 orders 的 main 和 release/1.0 两个分支，还有 payments 的 dev 分支。迭代 R42，验收重点是重复退款。
 ```
 
 发 `/project list` 核对三条绑定。成员随后可以这样提问和追问。
@@ -82,11 +78,12 @@ macOS 在解压后的程序目录打开终端，执行下面的启动命令。
 
 ```text
 /context 补充验收要求，同一笔订单重复申请只能退款一次。
-/context 补充新版退款时限为 48 小时，保留旧版说明。
+/context 新版退款时限改为 48 小时，保留其他验收要求。
+/context 把默认环境改成 SIT3。
 /context
 ```
 
-`/context` 展示项目、默认环境和背景摘要。`/context show` 看全文，`/context history` 看最近 5 版，`/context rollback` 恢复上一版。**只改背景会保留问答会话，重新绑定项目或分支会清空本群旧会话。** [更多示例与回滚范围](docs/GETTING_STARTED.md#群背景编辑与回滚)
+还可以发送 `/context 补充本期需求文档` 并在同一条消息贴上实际飞书链接。用 `/context` 核对项目、分支、环境、迭代号、需求和文档。`/context show` 看全文，`/context history` 看最近 5 版，`/context rollback` 恢复上一版。**只改说明会保留会话。默认环境变更后下次提问开启新会话，重新绑定项目或分支会清空本群旧会话。** [更多示例与回滚范围](docs/GETTING_STARTED.md#群背景编辑与回滚)
 
 ### 引用消息继续排查
 
@@ -107,36 +104,23 @@ macOS 在解压后的程序目录打开终端，执行下面的启动命令。
 
 ## 整体架构
 
-下图展示普通群聊中，一条提问如何到达 Agent 并返回答案。
+![普通群聊架构。网关通过 WebSocket 收发群消息，管理群工作区和会话，Agent CLI 按权限使用工具并请求模型。](docs/assets/architecture.svg)
 
-```mermaid
-flowchart TB
-    W["企业微信 · 群内提问"]
-    G["本机 Go 网关<br/>鉴权、去重、排队、回复"]
-    D[("SQLite<br/>群设置、会话索引、审计")]
-    A["本机 Agent 适配层<br/>Codex / Claude Code<br/>OpenCode v2"]
-    P["群工作区<br/>背景、文档、分支快照"]
-    C["受控工具<br/>按范围读取和查询"]
-    M["模型服务<br/>按 CLI 配置连接"]
-    N["原生工具<br/>运行账号的技能和 MCP"]
-    W <-->|WebSocket 长连接| G
-    G <--> D
-    G <-->|问题、上下文、进度与答案| A
-    G <--> P
-    A -->|受控模式| C
-    A <--> M
-    A -->|原生模式| N
-    classDef core fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
-    classDef service fill:#e6f8f1,stroke:#0f907b,color:#114e43
-    class G,A core
-    class W,M service
-```
+网关和 CLI 运行在同一台电脑。模型服务由 CLI 配置决定。图中红色分支表示两种工具权限，适用范围见[权限边界](#权限边界)。
 
 - **网关管理消息和状态。** 同一成员在同一群里按顺序执行，线程按群、成员和引擎分别保存。群背景、FAQ 和文档由本群共享。
 - **Agent 负责分析。** 普通提问会带上允许使用的上下文。自然语言修改群背景走独立的临时调用，网关校验结果后再保存。查看历史和回滚不调用模型。
 - **项目按需读取。** 扫描建立本地索引。绑定分支后，网关用独立 Git 工作树准备代码，默认距上次同步满 5 分钟后在下次提问前尝试刷新。刚推送代码时管理员可发 `/sync`。
 
-[一条消息的执行过程](docs/GETTING_STARTED.md#从消息到回复) · [本地存储与会话隔离](docs/GETTING_STARTED.md#哪些数据会保留) · [多分支与同步](docs/GETTING_STARTED.md#多项目与迭代)
+### Agent 每次都会收到哪些信息
+
+![同一成员继续提问时，网关先判定能否复用会话，再决定是否补发群资料，最后加上本轮问题。](docs/assets/context.svg)
+
+首次提问会带上群背景、项目与分支信息。资料未变时，追问省略重复内容。只改需求、文档，或同一分支出现新提交，网关会在**每位成员下次提问时**带上更新。换绑分支和更改默认环境会让旧会话失效。
+
+**Agent 已经记得项目位置？** 可以跳过 `/project describe`。需要按业务名查仓库时，管理员发 `/project describe orders 负责下单和退款` 即可保存检索摘要。摘要供本机所有未绑定项目的群检索，不能授予文件权限。
+
+[会话变化速查表](docs/GETTING_STARTED.md#哪些操作会换会话) · [一条消息的执行过程](docs/GETTING_STARTED.md#从消息到回复) · [本地存储与会话隔离](docs/GETTING_STARTED.md#哪些数据会保留) · [多分支与同步](docs/GETTING_STARTED.md#多项目与迭代)
 
 ## 权限边界
 

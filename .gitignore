@@ -19,6 +19,7 @@
 
 # Private instructions, review notes and personal configuration
 /AGENTS.md
+/.archify/
 /wecom-agent-dock-*.md
 /config*.yaml
 /config*.yml

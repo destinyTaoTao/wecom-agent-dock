@@ -568,7 +568,7 @@ func (b *Bot) executeTurn(
 
 	// Single-pass disk read for CONTEXT.md, FAQ.md, docs/ filenames, and unified hash.
 	ctxBundle := b.ws.ReadContextBundle(msg.ChatID)
-	contextMD := ctxBundle.PromptContext()
+	contextMD := liveContext(cfg, g, ctxBundle.PromptContext(), "")
 	faqMD := ctxBundle.FAQMD
 
 	// Discovery is only for unbound rooms. An explicit binding keeps its

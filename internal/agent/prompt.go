@@ -258,7 +258,7 @@ func BuildUserPrompt(in PromptInput) string {
 			if len(ctxText) <= maxInlineContextBytes {
 				b.WriteString("\n[CONTEXT.md]\n" + ctxText + "\n")
 			} else {
-				b.WriteString("\n[CONTEXT.md 较长，请按需读取：" + filepath.Join(in.GroupDir, "CONTEXT.md") + "。模板里的视角仅为初始化记录，按本轮视角回答。]\n")
+				b.WriteString("\n[CONTEXT.md 较长，请按需读取：" + filepath.Join(in.GroupDir, "CONTEXT.md") + "。文件中的项目、分支、环境和视角可能为旧记录，以本轮工作区、环境和视角为准。]\n")
 			}
 		}
 		if faqText := strings.TrimSpace(in.FAQMD); faqText != "" && !isDefaultFAQOnly(faqText) {

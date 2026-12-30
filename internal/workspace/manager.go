@@ -102,11 +102,13 @@ type ProjectSummary struct {
 
 // ContextTemplateSpec defines structured inputs for rendering a group's CONTEXT.md.
 type ContextTemplateSpec struct {
-	Projects   []ProjectSummary
-	Iteration  string
-	EnvNote    string
-	Background string
-	Role       string
+	Projects     []ProjectSummary
+	Iteration    string
+	Requirements string
+	Documents    []string
+	EnvNote      string
+	Background   string
+	Role         string
 }
 
 func NewManager(dataDir, adminDisplayName string) *Manager {
@@ -292,7 +294,8 @@ func (c ContextBundle) PromptContext() string {
 	for line := range strings.SplitSeq(fields, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if line != "" && !strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "- 绑定项目：") &&
-			!strings.HasPrefix(line, "- 当前迭代：") && !strings.HasPrefix(line, "- 环境说明：") {
+			!strings.HasPrefix(line, "- 当前迭代：") && !strings.HasPrefix(line, "- 环境说明：") &&
+			!strings.HasPrefix(line, "- 迭代需求：") && !strings.HasPrefix(line, "- 飞书文档：") {
 			return c.ContextMD
 		}
 	}
@@ -320,6 +323,12 @@ func (m *Manager) RenderContextTemplate(spec ContextTemplateSpec) string {
 	if env := formatInlineText(spec.EnvNote); env != "" {
 		b.WriteString("- 环境说明：" + env + "\n")
 	}
+	if req := formatInlineText(spec.Requirements); req != "" {
+		b.WriteString("- 迭代需求：" + req + "\n")
+	}
+	if len(spec.Documents) != 0 {
+		b.WriteString("- 飞书文档：\n  - " + strings.Join(spec.Documents, "\n  - ") + "\n")
+	}
 	if role := formatRoleLabel(spec.Role); role != "" {
 		b.WriteString("- 默认视角：" + role + "\n")
 	}
@@ -330,41 +339,132 @@ func (m *Manager) RenderContextTemplate(spec ContextTemplateSpec) string {
 		b.WriteString(bg + "\n")
 	}
 
-	b.WriteString("\n" + m.contextRules())
+	b.WriteString("\n" + rulesIntro + m.AdminDisplayName() + rulesEnd)
 	return b.String()
 }
 
-func (m *Manager) contextRules() string {
-	var b strings.Builder
-	b.WriteString("# 排查规则\n")
-	b.WriteString("1. 优先参考本文件、`FAQ.md` 与 `docs/`，结合接口定义和只读日志/数据库/配置工具按类或接口精准定位，避免无目的全仓扫描。\n")
-	b.WriteString("2. 结论优先，明确区分【已验证事实】、【代码推理】与【待确认项】，给出关键 `文件:行号`、表名、配置键或 `TraceId` 作为证据。\n")
-	b.WriteString(fmt.Sprintf("3. 若排查确认属于【代码缺陷需修复】、【需求逻辑歧义】或【缺少环境权限】，不要猜测，按以下格式输出升级单并提醒 @%s 介入：\n", m.AdminDisplayName()))
-	b.WriteString("   - 现象与触发条件：\n")
-	b.WriteString("   - 已查证证据（文件:行号 / TraceId / SQL）：\n")
-	b.WriteString("   - 根因判断：\n")
-	b.WriteString("   - 建议修改点或待确认事项：\n")
-	return b.String()
-}
+const rulesIntro = "# 排查规则\n" +
+	"1. 优先参考本文件、`FAQ.md` 与 `docs/`，结合接口定义和只读日志/数据库/配置工具按类或接口精准定位，避免无目的全仓扫描。\n" +
+	"2. 结论优先，明确区分【已验证事实】、【代码推理】与【待确认项】，给出关键 `文件:行号`、表名、配置键或 `TraceId` 作为证据。\n" +
+	"3. 若排查确认属于【代码缺陷需修复】、【需求逻辑歧义】或【缺少环境权限】，不要猜测，按以下格式输出升级单并提醒 @"
 
-// ContextNotes is for chat previews only. Keep literal notes, including
-// anything appended after the generated rules, out of the template parsing.
-func (m *Manager) ContextNotes(text string) string {
+const rulesEnd = " 介入：\n" +
+	"   - 现象与触发条件：\n" +
+	"   - 已查证证据（文件:行号 / TraceId / SQL）：\n" +
+	"   - 根因判断：\n" +
+	"   - 建议修改点或待确认事项：\n"
+
+// Only the generated header is structured. Never treat a project, link or
+// environment mentioned in a user's own body as a replacement header.
+func contextHeader(text string) (string, string, bool) {
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	header, body, ok := strings.Cut(text, "\n"+templateDocsLine+"\n")
-	if !ok || !strings.HasPrefix(header+"\n", "# 群背景\n") {
-		return text
+	return header, body, ok && (header == "# 群背景" || strings.HasPrefix(header, "# 群背景\n- "))
+}
+
+// Legacy short forms stored free text after the environment on the same
+// line. Preserve that text when replacing only the environment label.
+func splitEnvNote(value string) (string, string) {
+	value = strings.TrimSpace(value)
+	if i := strings.IndexAny(value, " \n\t"); i >= 0 {
+		return value[:i], strings.TrimSpace(value[i:])
 	}
-	notes, tail, ok := strings.Cut(body, "\n"+strings.TrimSpace(m.contextRules()))
+	return value, ""
+}
+
+// CurrentContext overlays live bindings for display and prompts. The original
+// environment note remains available as the fallback after /env clear.
+func CurrentContext(text string, projects []ProjectSummary, env, role string) string {
+	header, body, ok := contextHeader(text)
 	if !ok {
 		return text
 	}
-	notes = strings.TrimPrefix(notes, "\n# 业务与联调说明\n")
-	if _, iter, ok := strings.Cut(header, "\n- 当前迭代："); ok {
-		line, _, _ := strings.Cut(iter, "\n")
-		notes = "当前迭代：" + line + "\n" + notes
+	lines := []string{"# 群背景"}
+	if p := formatProjectSummaries(projects); p != "" {
+		lines = append(lines, "- 绑定项目："+p)
 	}
-	return strings.TrimSpace(strings.TrimSpace(notes) + "\n" + strings.TrimSpace(tail))
+	if env != "" {
+		lines = append(lines, "- 环境说明："+strings.ToUpper(env))
+	}
+	fields := strings.Split(header, "\n- ")
+	for _, field := range fields[1:] {
+		if strings.HasPrefix(field, "绑定项目：") || strings.HasPrefix(field, "默认视角：") {
+			continue
+		}
+		if value, ok := strings.CutPrefix(field, "环境说明："); ok && env != "" {
+			if _, extra := splitEnvNote(value); extra != "" {
+				lines = append(lines, "- 补充说明："+extra)
+			}
+			continue
+		}
+		lines = append(lines, "- "+field)
+	}
+	if label := formatRoleLabel(role); label != "" {
+		lines = append(lines, "- 默认视角："+label)
+	}
+	return strings.Join(lines, "\n") + "\n" + templateDocsLine + "\n" + body
+}
+
+// ContextDetails separates editable notes from the template instructions.
+// Literal content appended after the instructions remains part of the notes.
+func (m *Manager) ContextDetails(text string) ContextTemplateSpec {
+	header, body, ok := contextHeader(text)
+	if !ok {
+		return ContextTemplateSpec{Background: text}
+	}
+	// A renamed escalation contact must not turn generated rules into notes.
+	notes, rules, ok := strings.Cut(body, "\n"+rulesIntro)
+	contact, tail, found := strings.Cut(rules, strings.TrimSuffix(rulesEnd, "\n"))
+	if !ok || !found || strings.Contains(contact, "\n") {
+		return ContextTemplateSpec{Background: text}
+	}
+	notes = strings.TrimPrefix(notes, "\n# 业务与联调说明\n")
+	spec := ContextTemplateSpec{Background: strings.TrimSpace(strings.TrimSpace(notes) + "\n" + strings.TrimSpace(tail))}
+	for _, field := range strings.Split(header, "\n- ")[1:] {
+		key, value, _ := strings.Cut(field, "：")
+		value = strings.TrimSpace(strings.ReplaceAll(value, "\n  ", "\n"))
+		switch key {
+		case "当前迭代":
+			spec.Iteration = value
+		case "环境说明":
+			key, extra := splitEnvNote(value)
+			spec.EnvNote = key
+			if extra != "" {
+				spec.Background = strings.TrimSpace(extra + "\n" + spec.Background)
+			}
+		case "迭代需求":
+			spec.Requirements = value
+		case "飞书文档":
+			for line := range strings.SplitSeq(value, "\n") {
+				if doc := strings.TrimSpace(strings.TrimPrefix(line, "- ")); doc != "" {
+					spec.Documents = append(spec.Documents, doc)
+				}
+			}
+		}
+	}
+	return spec
+}
+
+func (m *Manager) ContextNotes(text string) string {
+	s := m.ContextDetails(text)
+	var lines []string
+	if s.Iteration != "" {
+		lines = append(lines, "当前迭代："+s.Iteration)
+	}
+	if s.Requirements != "" {
+		lines = append(lines, "迭代需求："+s.Requirements)
+	}
+	if len(s.Documents) > 0 {
+		lines = append(lines, "飞书文档：\n"+strings.Join(s.Documents, "\n"))
+	}
+	if s.Background != "" {
+		if len(lines) > 0 {
+			lines = append(lines, "业务背景："+s.Background)
+		} else {
+			lines = append(lines, s.Background)
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func formatProjectSummaries(projects []ProjectSummary) string {

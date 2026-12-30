@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/manageddir"
@@ -18,7 +17,7 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
 )
 
-// Keep administrator-approved hints separate from discovery. Scanning can
+// Keep project hints separate from discovery. Scanning can
 // replace the entire catalog. Neither resolveProject nor readPaths uses hints.
 const descriptionKey = "local-project-descriptions-v1"
 
@@ -120,6 +119,45 @@ func (b *Bot) matchingDescriptions(snap projectSnapshot, matches func(string, pr
 	return notes
 }
 
+// Only a unique business name may identify a checkout. Reserve the same
+// names as resolveProject, including directory spellings before normalization.
+// Colliding names remain searchable, but cannot authorize an AI binding.
+func (b *Bot) bindingHints(cfg *config.Config, snap projectSnapshot, query string) map[string][]string {
+	notes := b.matchingDescriptions(snap, func(_ string, note projectDescription) bool { return note.matches(query) })
+	if len(notes) == 0 {
+		return nil
+	}
+	owner := make(map[string]string)
+	for _, p := range snap.Projects {
+		owner[strings.ToLower(p.Alias)] = ""
+		owner[strings.ToLower(filepath.Base(p.Path))] = ""
+	}
+	for path, note := range notes {
+		for _, name := range note.Aliases {
+			key := strings.ToLower(strings.TrimSpace(name))
+			if prev, ok := owner[key]; ok && prev != path {
+				owner[key] = ""
+			} else if mentionsBinding(query, key) {
+				// Include explicit repos and unindexed local directories
+				// resolved by project_root or repo_patterns.
+				if _, real := cfg.ResolveRepoAlias(name); !real {
+					owner[key] = path
+				}
+			}
+		}
+	}
+	hints := make(map[string][]string)
+	for path, note := range notes {
+		for _, name := range note.Aliases {
+			name = strings.TrimSpace(name)
+			if owner[strings.ToLower(name)] == path {
+				hints[path] = append(hints[path], name)
+			}
+		}
+	}
+	return hints
+}
+
 // Read only short, plain headings from a regular README.md within a
 // revalidated checkout. Never send file contents, paths or Git metadata.
 func projectHeadings(roots []string, repo string) []string {
@@ -167,15 +205,6 @@ func projectHeadings(roots []string, repo string) []string {
 	return out
 }
 
-type descriptionOwner struct{ bot, chat, user string }
-type descriptionDraft struct {
-	cfg          *config.Config
-	repo         ProjectInfo
-	alias        string
-	before, next projectDescription
-	expires      time.Time
-}
-
 func (b *Bot) descriptionTarget(cfg *config.Config, alias string) (ProjectInfo, []string, error) {
 	path, err := b.resolveProject(cfg, alias)
 	if err != nil {
@@ -199,53 +228,10 @@ func (b *Bot) handleProjectDescription(ctx context.Context, msg *wecom.IncomingM
 	}
 	alias, correction := splitFirstToken(strings.TrimSpace(arg))
 	if alias == "" {
-		return "用法：/project describe <repo> [更正说明]"
+		return "用法：/project describe <repo> [补充说明]。校验通过后直接保存，供本机所有未绑定项目的群检索。请勿填写敏感信息。"
 	}
-	key := descriptionOwner{msg.BotName, msg.ChatID, msg.UserID}
-	c := &b.projectIndex
-	c.mu.Lock()
-	if c.drafts == nil {
-		c.drafts = make(map[descriptionOwner]*descriptionDraft)
-	}
-	for k, d := range c.drafts {
-		if time.Now().After(d.expires) {
-			delete(c.drafts, k)
-		}
-	}
-	d := c.drafts[key]
-	if alias == "cancel" {
-		delete(c.drafts, key)
-		c.mu.Unlock()
-		return "已取消项目摘要草稿。"
-	}
-	if alias == "confirm" {
-		available := d != nil && d.next.Summary != ""
-		c.mu.Unlock()
-		if correction != "" || !available {
-			return "没有可确认的项目摘要，请先生成草稿。"
-		}
-		return b.confirmDescription(ctx, key, d)
-	}
-	if d != nil && d.next.Summary == "" {
-		c.mu.Unlock()
-		return "已有项目摘要正在生成。请先 /project describe cancel 再重新生成。"
-	}
-	// Starting a replacement retires the previous preview immediately, even
-	// if validation or generation fails. Only this draft can become ready.
-	d = &descriptionDraft{cfg: b.config(), alias: alias, expires: time.Now().Add(10 * time.Minute)}
-	c.drafts[key] = d
-	c.mu.Unlock()
-	ready := false
-	defer func() {
-		if !ready {
-			c.mu.Lock()
-			if c.drafts[key] == d {
-				delete(c.drafts, key)
-			}
-			c.mu.Unlock()
-		}
-	}()
-	p, roots, err := b.descriptionTarget(d.cfg, alias)
+	cfg := b.config()
+	p, roots, err := b.descriptionTarget(cfg, alias)
 	if err != nil {
 		return err.Error()
 	}
@@ -259,7 +245,7 @@ func (b *Bot) handleProjectDescription(ctx context.Context, msg *wecom.IncomingM
 	}
 	before := notes[p.descriptionKey()]
 	input, _ := json.Marshal(map[string]any{"name": p.Alias, "titles": projectHeadings(roots, p.Path), "previous": before, "correction": correction})
-	out, err := b.draftText(ctx, msg, d.cfg, describeInstructions, b.replyText(string(input), false))
+	out, err := b.draftText(ctx, msg, cfg, describeInstructions, b.replyText(string(input), false))
 	if err != nil || ctx.Err() != nil {
 		return "项目摘要生成失败或已停止，未修改索引。"
 	}
@@ -267,37 +253,23 @@ func (b *Bot) handleProjectDescription(ctx context.Context, msg *wecom.IncomingM
 	if len(out) > 4096 || json.Unmarshal([]byte(out), &next) != nil || !next.valid() || b.replyText(next.display(), false) != next.display() {
 		return "生成的摘要格式无效或包含敏感信息，请补充简短业务说明后重试。"
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.drafts[key] != d || d.cfg != b.config() || !b.IsAdmin(msg.UserID) || ctx.Err() != nil {
-		return "操作已取消或配置已变化，未保存。"
-	}
-	d.repo, d.before, d.next = p, before, next
-	d.expires = time.Now().Add(10 * time.Minute)
-	ready = true
-	return fmt.Sprintf("项目摘要草稿 · %s\n%s\n确认后供本机所有未绑定项目的群检索，不改变绑定或授权。10 分钟内发送 /project describe confirm 保存，或 /project describe cancel 取消。", p.Alias, next.display())
-}
 
-func (b *Bot) confirmDescription(ctx context.Context, key descriptionOwner, d *descriptionDraft) string {
-	p, _, err := b.descriptionTarget(d.cfg, d.alias)
-	c := &b.projectIndex
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.drafts[key] != d {
-		return "项目摘要草稿已失效。"
-	}
-	delete(c.drafts, key)
-	if err != nil || p != d.repo || ctx.Err() != nil || time.Now().After(d.expires) || b.config() != d.cfg || !b.IsAdmin(key.user) {
+	// Re-resolve after generation. Serialize only the final read/modify/write
+	// so a concurrent edit to this project wins and unrelated edits survive.
+	current, _, err := b.descriptionTarget(cfg, alias)
+	b.projectIndex.mu.Lock()
+	defer b.projectIndex.mu.Unlock()
+	if err != nil || current != p || ctx.Err() != nil || b.config() != cfg || !b.IsAdmin(msg.UserID) {
 		return "项目、配置或权限已变化，请重新生成摘要。"
 	}
-	notes, err := b.projectDescriptions()
-	if err != nil || notes[p.descriptionKey()].display() != d.before.display() {
+	notes, err = b.projectDescriptions()
+	if err != nil || notes[p.descriptionKey()].display() != before.display() {
 		return "摘要已变化或暂不可用，请重新生成。"
 	}
-	notes[p.descriptionKey()] = d.next
+	notes[p.descriptionKey()] = next
 	raw, err := json.Marshal(notes)
 	if err != nil || b.store.SetKV(descriptionKey, string(raw)) != nil {
 		return "项目摘要保存失败。"
 	}
-	return "已保存本机项目摘要。可用 /project search 查找别名，绑定仍使用真实仓库名或配置别名。"
+	return fmt.Sprintf("已保存本机项目摘要 · %s\n%s\n供本机所有未绑定项目的群检索，不改变绑定或授权。可用 /project search 查找别名。", p.Alias, next.display())
 }

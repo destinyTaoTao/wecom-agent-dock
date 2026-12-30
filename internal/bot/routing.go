@@ -201,7 +201,16 @@ func numberedEnvironment(raw string) string {
 // then the free-form background. Never infer two data sources from metadata.
 func groupEnvironmentHint(cfg *config.Config, contextMD, branch string) string {
 	var notes, background []string
+	skipField := false
 	for _, line := range strings.Split(contextMD, "\n") {
+		// A document hostname or acceptance example is not a routing hint.
+		// Include continuation lines in the same generated metadata field.
+		if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, "  ") {
+			skipField = strings.HasPrefix(line, "- 飞书文档：") || strings.HasPrefix(line, "- 迭代需求：")
+		}
+		if skipField {
+			continue
+		}
 		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
 		if line == "# 排查规则" {
 			break

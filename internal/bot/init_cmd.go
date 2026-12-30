@@ -22,16 +22,18 @@ type initProjectEntry struct {
 }
 
 type structuredInitSpec struct {
-	projects   []initProjectEntry
-	envRaw     string
-	iteration  string
-	roleRaw    string
-	agentRaw   string
-	background string
-	invalid    string
-	legacy     bool
-	bare       bool
-	groupLabel bool
+	projects     []initProjectEntry
+	envRaw       string
+	iteration    string
+	requirements string
+	documents    []string
+	roleRaw      string
+	agentRaw     string
+	background   string
+	invalid      string
+	legacy       bool
+	bare         bool
+	groupLabel   bool
 }
 
 func formatInitTemplateCard(defaultRole string) string {
@@ -39,12 +41,14 @@ func formatInitTemplateCard(defaultRole string) string {
 		"```\n/init\n" +
 		"projects: orders@release/1.0, payments@main\n" +
 		"env: SIT3\n" +
-		"iteration: 订单重试和支付回调联调\n" +
+		"iteration: R42\n" +
+		"requirements: 提交超时后允许重试，同一订单只扣款一次。\n" +
+		"docs: https://demo.feishu.cn/docx/ExampleDoc01\n" +
 		"role: " + defaultRole + "\n" +
 		"agent: default\n" +
 		"background: 重点核对重复下单、支付超时和退款规则。\n```\n\n" +
 		"项目写 `repo@branch` 或 `repo`，同仓多分支可写 `orders@main, orders@release/1.0`。环境填已配置的名称或 SIT 编号。\n" +
-		"引擎格式为 `agent [model] [effort]`，视角可选 `dev`、`pm`、`qa`。\n" +
+		"`docs` 填自己的飞书链接，多个链接分行写。视角可选 `dev`、`pm`、`qa`。\n" +
 		"只开群发 `/init`。重新填模板会替换原有项目、环境和背景。只追加分支发 `/project add orders main`，查看绑定发 `/project list`。"
 }
 
@@ -54,8 +58,12 @@ func canonicalInitFieldKey(raw string) string {
 		return "projects"
 	case "环境", "env", "environment":
 		return "env"
-	case "迭代", "版本", "iteration", "sprint":
+	case "迭代", "迭代号", "版本", "iteration", "sprint":
 		return "iteration"
+	case "需求", "迭代需求", "requirements":
+		return "requirements"
+	case "飞书文档", "飞书链接", "docs":
+		return "docs"
 	case "视角", "角色", "role":
 		return "role"
 	case "引擎", "模型", "agent":
@@ -133,6 +141,10 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 			}
 		case "env":
 			spec.envRaw = v
+		case "requirements":
+			spec.requirements = strings.TrimSpace(spec.requirements + "\n" + v)
+		case "docs":
+			spec.documents = append(spec.documents, strings.Fields(v)...)
 		case "iteration":
 			if v != "" {
 				if spec.iteration != "" {
@@ -171,6 +183,8 @@ func parseStructuredInit(arg string) (*structuredInitSpec, bool) {
 		}
 		if curKey == "background" {
 			bgLines = append(bgLines, trimmed)
+		} else if curKey == "requirements" || curKey == "docs" {
+			appendField(curKey, trimmed)
 		} else if strings.ContainsAny(trimmed, ":：") ||
 			curKey == "role" && spec.roleRaw != "" || curKey == "agent" && spec.agentRaw != "" ||
 			curKey == "env" && spec.envRaw != "" {
@@ -245,6 +259,9 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 
 	if spec.invalid != "" {
 		return "❌ " + spec.invalid + "未修改群配置。"
+	}
+	if !spec.normalizeDocuments() {
+		return "飞书链接无效，未保存。请提供完整的飞书文档、知识库或表格 HTTPS 链接。"
 	}
 	// Validate the complete request before changing files or database state.
 	var targetRole string
@@ -485,11 +502,13 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		})
 	}
 	ctxMD := b.ws.RenderContextTemplate(workspace.ContextTemplateSpec{
-		Projects:   projSummaries,
-		Iteration:  spec.iteration,
-		EnvNote:    spec.envRaw,
-		Background: spec.background,
-		Role:       g.Role,
+		Projects:     projSummaries,
+		Iteration:    spec.iteration,
+		Requirements: spec.requirements,
+		Documents:    spec.documents,
+		EnvNote:      spec.envRaw,
+		Background:   spec.background,
+		Role:         g.Role,
 	})
 	if update != nil && update.rollback {
 		ctxMD = spec.background
@@ -517,7 +536,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 
 	var summary strings.Builder
 	if update != nil && !update.open {
-		return b.contextChangeReply(g, ctxMD, update.rollback, true)
+		return b.contextChangeReply(g, ctxMD, update, true)
 	}
 	summary.WriteString("✅ **本群初始化完成，已开启成员提问**\n")
 	if mode != "" {
@@ -537,16 +556,13 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	} else {
 		summary.WriteString("- 绑定项目：" + strings.Join(bindingNames(contextRevision(cfg, g, "").Projects), "、") + "\n")
 	}
-	if spec.iteration != "" {
-		fmt.Fprintf(&summary, "- 当前迭代：%s\n", spec.iteration)
-	}
 	if defaultEnv != "" {
 		fmt.Fprintf(&summary, "- 默认环境：`%s`\n", strings.ToUpper(defaultEnv))
 	} else if spec.envRaw != "" {
 		fmt.Fprintf(&summary, "- 环境说明：%s\n", spec.envRaw)
 	}
-	if spec.background != "" {
-		fmt.Fprintf(&summary, "\n%s\n", truncateForLog(spec.background, 200))
+	if notes := b.ws.ContextNotes(ctxMD); notes != "" {
+		fmt.Fprintf(&summary, "\n%s\n", truncateForLog(b.replyText(notes, true), 400))
 	}
 	if len(prior.Projects) > 0 {
 		summary.WriteString("重新绑定已清空旧会话。\n")

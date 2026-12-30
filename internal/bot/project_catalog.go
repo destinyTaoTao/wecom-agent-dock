@@ -41,7 +41,6 @@ type projectCatalog struct {
 	mu       sync.Mutex
 	cfg      *config.Config
 	snapshot projectSnapshot
-	drafts   map[descriptionOwner]*descriptionDraft
 }
 
 func (c projectSnapshot) fresh() bool {

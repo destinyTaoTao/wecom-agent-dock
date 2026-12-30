@@ -455,12 +455,13 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("- 多分支可发 `/init 绑定 orders 的 main 和 dev 分支`。重新绑定会清空本群旧会话\n")
 		out.WriteString("- 让 AI 整理并开群可发 `/init ai 本群负责退款联调，绑定 orders 的 main 分支`\n")
 		out.WriteString("- `/context 补充验收要求，重复申请只能退款一次` 校验通过后直接保存。只改背景保留会话\n")
-		out.WriteString("- `/context` 看项目、环境和背景摘要，`/context show` 看全文\n")
+		out.WriteString("- `/context` 看项目、环境、迭代需求和飞书链接，`/context show` 看全文\n")
+		out.WriteString("- `/context 默认环境改为 SIT3` 改环境。环境变化后，下轮使用新会话\n")
 		out.WriteString("- 先用 `/context history` 查最新编号，`/context rollback 1` 直接恢复上一版\n")
 	}
 	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
 	out.WriteString("- `/project list` 查看绑定，`/project add <repo> <branch>` 追加分支，`/env <name|clear>` 设环境\n")
-	out.WriteString("- `/project describe <repo> [notes]` 整理项目说明，`/project describe confirm` 确认共享\n")
+	out.WriteString("- `/project describe <repo> [notes]` 整理并直接保存摘要，供本机所有未绑定项目的群检索。请勿填写敏感信息\n")
 	if cfg := b.config(); cfg == nil || cfg.Sync.TTLMinutes > 0 {
 		out.WriteString("- 指定分支到期后随提问自动同步，需立即刷新时发 `/sync`\n")
 	} else {
@@ -595,7 +596,7 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 		if cur == "" {
 			return "尚未填写群背景。试试 `/context 本群负责订单退款联调`。"
 		}
-		return "**群背景全文**\n\n" + cur
+		return "**群背景全文**\n\n" + liveContext(b.config(), g, cur, g.Role)
 	}
 
 	sub, rest := splitFirstToken(arg)
@@ -771,7 +772,7 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 		if err := b.store.UpsertGroup(g); err != nil {
 			return "清空默认环境失败：" + err.Error()
 		}
-		return "✅ 已清空本群默认环境，恢复按提问关键词自动匹配。"
+		return "✅ 已清空本群默认环境。后续按问题、群背景或分支匹配环境。环境变化后将开启新会话。"
 	}
 	norm := environmentKey(cfg, arg)
 	if native && norm == "" {
@@ -788,9 +789,9 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 		return "保存默认环境失败：" + err.Error()
 	}
 	if native {
-		return fmt.Sprintf("✅ 本群默认环境已设为 %s。下轮起作为排查提示，实际连接由 CLI 决定。", strings.ToUpper(norm))
+		return fmt.Sprintf("✅ 本群默认环境已设为 %s。环境变化后将开启新会话，实际连接由 CLI 决定。", strings.ToUpper(norm))
 	}
-	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`（未指定环境时按配置挂载对应的只读 MCP，下轮提问生效）。", strings.ToUpper(norm))
+	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`。环境变化后将开启新会话，按配置挂载对应的只读 MCP。", strings.ToUpper(norm))
 }
 
 func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, []store.Project) {
@@ -1064,7 +1065,7 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 	}
 
 	if ctxText := b.ws.ReadContext(msg.ChatID); ctxText != "" {
-		preview := ctxText
+		preview := b.contextPreview(contextRevision(cfg, g, ctxText), 600)
 		if r := []rune(preview); len(r) > 600 {
 			preview = string(r[:600]) + "\n…（已截断，完整内容请发 `/context show`）"
 		}

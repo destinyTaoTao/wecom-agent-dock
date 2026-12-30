@@ -63,6 +63,31 @@ func canonicalDoc(raw string) string {
 	return u.String()
 }
 
+// CanonicalLarkLink uses the same link grammar as the read-only tools. It
+// never turns a selected section or range into a broader link.
+func CanonicalLarkLink(raw string) string {
+	if doc := canonicalDoc(raw); doc != "" {
+		return doc
+	}
+	if table, _, ok := parseTableURL(raw); ok {
+		return table
+	}
+	return ""
+}
+
+// LarkLinks returns only references that can identify an actual tool target.
+func LarkLinks(text string) []string {
+	var links []string
+	// This checks a bounded draft before its fields are rearranged for
+	// storage. Scan all links here, regardless of the per-turn tool limit.
+	for _, raw := range larkLink.FindAllString(text, -1) {
+		if key := CanonicalLarkLink(strings.TrimRight(raw, ".,!")); key != "" {
+			links = append(links, key)
+		}
+	}
+	return links
+}
+
 func turnLinks(in PromptInput, visit func(string)) {
 	for _, text := range []string{in.Question, in.QuoteText, in.ContextMD, in.FAQMD} {
 		for _, raw := range larkLink.FindAllString(text, 100) {

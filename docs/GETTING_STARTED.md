@@ -41,12 +41,15 @@
 
 先准备一个**已有的空目录**作为本次试用的代码目录。以后可以在这里放演示仓库，也可以[更改扫描位置](#安装后修改设置)。凭据仅在本机输入，请勿发进聊天。
 
-| 平台 | 首次使用 | 什么时候开始接收消息 |
-| --- | --- | --- |
-| Windows | 双击 `scripts\start.cmd` | 没有配置时先进入向导，配置完成后自动自检、启动。已有配置时直接自检、启动 |
-| macOS | 双击 `setup.command`，或在程序目录执行 `./wecom-agent-dock setup -config ./config.yaml` | 向导只负责设置。保存后按下一节命令启动 |
+**只需双击一个文件。** 从 `v0.12.0` 起，Windows 双击解压根目录下的 `start.cmd`，macOS 双击 `start.command`。首次设置完成后自动自检并在前台启动。再次双击会沿用已有配置，若自检失败则先按提示修复。保持窗口打开，按 Ctrl+C 停止。后台自启已在运行时，请勿重复启动。
 
-Windows 也可以双击 `setup.cmd` 或运行 `.\wecom-agent-dock.exe setup -config .\config.yaml` 只做设置。需要手写 YAML 时可改用[手动配置](#凭据和首次配对)。
+| 用途 | Windows | macOS |
+| --- | --- | --- |
+| 完成设置并启动 | `start.cmd`，原有的 `scripts\start.cmd` 也可以使用 | `start.command` |
+| 只设置，稍后启动 | `setup.cmd` | `setup.command` |
+| 终端中只做设置 | `.\wecom-agent-dock.exe setup -config .\config.yaml` | `./wecom-agent-dock setup -config ./config.yaml` |
+
+使用原有配置时可直接跳到[启动验收](#启动并验收第一条消息)。需要手写 YAML 时可改用[手动配置](#凭据和首次配对)。
 
 | 向导步骤 | 初次试用怎么选 | 后续可调整的内容 |
 | --- | --- | --- |
@@ -63,7 +66,7 @@ Windows 也可以双击 `setup.cmd` 或运行 `.\wecom-agent-dock.exe setup -con
 
 ### 启动并验收第一条消息
 
-**先确认只启动一次。** 已通过 Windows 的 `scripts\start.cmd` 启动时，保持该窗口打开，直接做下方第 1 步的连接检查。只做了设置的用户在程序目录执行对应平台命令，先通过 `check` 自检。
+**先确认只启动一次。** 已双击 `start.cmd` 或 `start.command` 启动时，保持该窗口打开，直接做下方第 1 步的连接检查。只做了设置的用户在程序目录执行对应平台命令，先通过 `check` 自检。
 
 ```powershell
 # Windows PowerShell
@@ -300,7 +303,7 @@ Claude Code 单次调用返回最终事件后，若进程或输出管道在 8 �
 向导确认后立即将项目别名、本地目录和可识别的 Git `origin` 地址写入本机 SQLite。别名取自目录名。普通仓库从 `.git/config` 读取地址，剔除 URL 里的凭据、查询参数和片段。没有远端、使用工作树链接或无法可靠解析时地址留空。扫描期间不会执行仓库脚本或拉取代码。
 
 - 在本机运行 `.\wecom-agent-dock.exe projects -config .\config.yaml` 或 `./wecom-agent-dock projects -config ./config.yaml` 重新扫描并显示完整清单。输出含私有路径和仓库地址，请勿直接转发。
-- 机器人运行期间，管理员发 `/project scan` 可立即刷新内存中的清单。用 `/project search orders` 搜索项目名或已确认的摘要，`/project list` 只看当前会话已绑定的项目。搜索结果发到当前会话，项目名敏感时请在管理员私聊中操作。
+- 机器人运行期间，管理员发 `/project scan` 可立即刷新内存中的清单。用 `/project search orders` 搜索项目名或已保存的摘要，`/project list` 只看当前会话已绑定的项目。搜索结果发到当前会话，项目名敏感时请在管理员私聊中操作。
 
 指定 `project_root` 后只从这个目录扫描。留空时，程序从主目录下的 `projects`、`project`、`code`、`workspace`、`repos`、`src`、`source/repos` 和 `go/src` 查找 Git 仓库。Windows 也会查看本地固定磁盘根下常用的开发目录。不会遍历整块磁盘或整个用户主目录。单次扫描最多 4 层、3,000 个目录、40,000 个条目、512 个项目。索引通常复用 10 分钟。
 
@@ -318,9 +321,16 @@ repo_patterns: ["services/{name}"]
 
 ### 按业务名称找项目
 
-管理员可为索引中的 Git 项目整理摘要，例如 `/project describe orders 订单服务负责下单和退款`。补充说明可省略。当前 Agent 根据项目名、已有摘要、补充说明和仓库根目录 `README.md` 开头的少量标题生成预览。自动扫描本身不调用模型。
+**如果平常直接说仓库名，跳过这一步即可。** 有些团队习惯说“退款服务”，实际仓库却叫 `orders`。管理员可以给扫描到的仓库加一条检索摘要。
 
-核对职责、别名和关联项目后，由原管理员在同一会话 10 分钟内发 `/project describe confirm` 保存，或发 `/project describe cancel` 放弃。发起新请求会使旧预览失效。**确认后的摘要供本机所有未绑定项目的群检索**，请勿写入敏感信息。可用 `/project search 退款` 搜索，绑定仍用仓库名或 `repos` 别名。摘要不会修改绑定或授权。
+```text
+/project describe orders 退款服务负责创建订单和处理退款申请
+/project search 退款
+```
+
+第一条会让当前 Agent 参考仓库名、已有摘要、补充说明和仓库根目录 `README.md` 开头的少量标题，提炼职责、别名和关联项目。**通过校验立即保存，摘要供本机所有未绑定项目的群检索。** 只填写适合在这些群之间共享的内容。生成中可发 `/stop`，更正时再发一次 `/project describe orders` 加上新说明。第二条查看检索结果。
+
+扫描本身不调用模型。普通问答只在未绑定项目时按需提供线索，最多 60 个项目路径及 3 条相关摘要。扫描到的 Git 远端地址用于本机识别仓库。摘要和 Agent 自身的记忆都不会扩大受控工具可读取的范围。业务别名与实际仓库名冲突时，请用真实仓库名或 `repos` 中的明确别名绑定。
 
 ### 多项目与迭代
 
@@ -346,14 +356,21 @@ repo_patterns: ["services/{name}"]
 /init
 projects: orders@main, orders@release/1.0, payments@dev
 env: SIT8
-iteration: 订单重试和支付回调联调
+iteration: R42
+requirements: 同一订单重复提交只扣款一次。
+超时重试沿用原请求号。
+docs: https://demo.feishu.cn/docx/ExampleDoc01
 role: qa
 agent: default
 background: 下单超时后先用原请求号回查。
 本轮重点验证重复提交、支付超时和退款。
 ```
 
+`iteration` 写迭代号或版本，`requirements` 写需求和验收条件，`docs` 每行填一个飞书或 Lark HTTPS 链接。上例地址是虚构占位符，请换成自己的链接或删去整行。`background` 可补充业务约定。链接仅作为资料保存，不会在初始化时拉取正文。读取要有[飞书工具和相应文档权限](#飞书文档)。
+
 **日常提问不用先发 `/sync`**。网关只自动刷新本群已绑定的分支。距上次同步满 5 分钟后，默认在下次提问前尝试同步，没有提问时不会定时拉取。受控模式下，其他问答正在读取工作树时可能沿用已核验的快照。刚推送、需要立刻核对时，管理员可发 `/sync`。把 `sync.ttl_minutes` 设为 `0` 可改为仅手动刷新。
+
+**为什么由网关同步？** 多人可能同时读取同一分支，Agent 在共享目录自行切分支或拉取会影响他人的分析。网关负责锁定和核验快照，Agent 负责分析。若希望直接读取自己手上的代码，可只绑定目录，例如 `/init orders`。目录内容由你或自己的开发流程维护，`/sync` 不会更新它。
 
 仅扫描到的仓库和未指定分支的项目直接使用本地目录，可能读到未提交的改动。指定分支时，网关创建独立的 detached Git 工作树。存在 `origin` 时会拉取对应分支并更新远程跟踪引用，没有 `origin` 时使用本地分支。后台 Git 命令会禁用钩子并保留开发者的分支和 `FETCH_HEAD`。只绑定可信仓库，Git 仍需使用本机的凭据助手和已配置的文件过滤器。同步失败请先排查分支、网络、只读凭据和工作树状态。
 
@@ -385,13 +402,28 @@ background: 下单超时后先用原请求号回查。
 
 ```text
 /init ai 本群负责退款联调，绑定 orders 的 main 和 dev 分支，默认环境 SIT7。
-/context 补充验收要求，重复申请只能退款一次。
+/context 本轮迭代号 R42。补充验收要求，重复申请只能退款一次。
+/context 增加本期需求文档 https://demo.feishu.cn/docx/ExampleDoc01
 /context 把 orders 的 dev 分支换成 release/1.0，保留 main。
+/context 把默认环境改成 SIT3，保留其他设置。
+/context
 ```
 
-每次修改校验通过后直接保存。再次发 `/context <request>` 会在已保存的背景上继续修改。**只改背景保留问答会话，重新绑定项目或分支会清空本群旧会话。**
+每次校验通过后直接保存。Agent 按字段整理修改，网关核对项目、分支、环境和飞书链接。建议用 `/context` 核对结果。上例的关键内容应类似下面这样，具体措辞取决于 Agent。
 
-用 `/context <request>` 切换分支或追加项目时，默认沿用原环境，上例仍是 SIT7。移除或替换仓库时请写明环境，例如 `/context 把 orders 换成 payments 的 main 分支，默认环境 SIT8`。
+```text
+项目：orders@main、orders@release/1.0
+默认环境：SIT3
+当前迭代：R42
+迭代需求：重复申请只能退款一次。
+飞书文档：
+https://demo.feishu.cn/docx/ExampleDoc01
+业务背景：退款联调。
+```
+
+`/context` 是本群共享资料的编辑入口。普通问答中的“改成 SIT3”只影响本次讨论。需要改变群默认值时，请使用上面的 `/context` 写法或直接发 `/env SIT3`。原生模式把环境作为提示，具体访问的服务取决于 CLI 工具。
+
+用 `/context <request>` 切换分支或追加项目时，默认沿用原环境，上例切换分支后仍是 SIT7，直到下一条命令改为 SIT3。移除或替换仓库时请写明环境，例如 `/context 把 orders 换成 payments 的 main 分支，默认环境 SIT8`。
 
 整理期间可发 `/stop` 取消。遇到歧义提示或校验失败时不保存，请补全说明后重发，也可用 `/init template` 或 `/context append <text>` 手动填写。
 
@@ -401,11 +433,30 @@ background: 下单超时后先用原请求号回查。
 
 **每次回滚都会更新编号。** 原来使用的版本会排到第 1 位。再次回滚前，请用 `/context history` 核对最新编号。
 
+### 哪些操作会换会话
+
+![按会话范围、有效期和资料版本决定是否重发群资料。](assets/context.svg)
+
+判断依据是**实际改变了什么**。同样的项目或环境变更，通过自然语言和手动命令完成，对会话有相同的隔离要求。
+
+| 操作 | 下次提问会怎样 |
+| --- | --- |
+| 普通追问，群资料未变 | 续用本人在当前群、当前引擎的线程。省略上次已提供的群资料，仍按需携带本轮环境、引用、附件、相关问答和技能 |
+| 修改迭代、需求、文档或一般背景，绑定和默认环境不变 | 原线程可用时保留。每位成员下一次提问时各自收到更新后的资料，之后不重复附上 |
+| `/project list`、`/project search`、查看背景或查历史 | 只查看信息，保留会话 |
+| `/project scan`、`/project describe` | 保留绑定。检索提示变化会更新上下文，未绑定群的受控可读目录发生变化时会换线程 |
+| `/env SIT3`，或用 `/context` 修改默认环境 | 默认值实际变化后，下次提问使用新线程，避免沿用原环境的数据。`/env clear` 取消默认值，受控模式可能重新从群背景或分支识别环境 |
+| `/project add`、`/dir`、重新初始化项目，或通过 `/context` 换绑项目和分支 | 清空本群旧会话。查看原绑定请用 `/project list`，不要重复初始化 |
+| 自动同步或手动 `/sync` | 同一分支核验到新提交时，原线程可用则继续并带上新版本信息 |
+| `/context rollback` | 按恢复前后的绑定和默认环境判断。历史问答线程不会随背景一起恢复 |
+
+网关每轮复核权限和会话状态。新会话会提供最新群资料，续聊时比较背景、FAQ、文档清单、项目提示和分支提交等内容。较长的背景或 FAQ 会改为提示 Agent 按需读取。模型、权限或目录变化，以及超时轮换等条件也会使原线程失效。
+
 ## 架构与工作原理
 
-[首页架构图](../README.md#整体架构)展示了企业微信、Go 网关、Agent CLI 和模型服务的关系。下图以 Codex 和 Claude Code 的**受控群聊**为例，展示查询时哪些数据会经过工具。原生群工具由本机 CLI 加载，访问范围取决于运行账号和 CLI 权限。
+[首页架构图](../README.md#整体架构)展示了企业微信、Go 网关、Agent CLI 和模型服务的关系。下图以普通群聊为例。网关在本机管理状态和分支快照，Agent CLI 根据所选权限使用受控或原生工具。管理员私聊使用单独的权限设置。
 
-![受控群聊中，网关连接企微、Agent 和本地资料，工具按授权范围查询数据源](assets/architecture.svg)
+![企微通过长连接与本机网关通信，Agent 在受控工具或原生工具范围内工作](assets/architecture.svg)
 
 ### 从消息到回复
 

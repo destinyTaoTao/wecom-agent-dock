@@ -17,17 +17,30 @@ elif [ ! -x "$root/wecom-agent-dock" ]; then
     printf '%s\n' '找不到可执行的 wecom-agent-dock。请完整解压对应芯片的 macOS 发行包。' >&2
     status=1
 else
+    if [ "${1:-}" = "--start" ]; then
+        printf '%s\n' '首次启动。向导保存后将自动检查配置并启动，请保持窗口打开。'
+    fi
     "$root/wecom-agent-dock" setup -config "$config" || status=$?
     if [ "$status" -eq 0 ] && [ ! -f "$config" ]; then
         printf '%s\n' '未生成配置，已停止。' >&2
         status=1
     fi
 fi
-if [ "$status" -eq 0 ]; then
-    printf '%s\n' '在发行目录打开终端，选择要执行的命令。' \
+if [ "$status" -eq 0 ] && [ "${1:-}" = "--start" ]; then
+    if [ ! -x "$root/wecom-agent-dock" ] || [ ! -f "$root/scripts/run.sh" ]; then
+        printf '%s\n' '启动文件缺失或不可执行，请完整解压对应芯片的 macOS 发行包。' >&2
+        status=1
+    elif "$root/wecom-agent-dock" check -config "$config"; then
+        printf '%s\n' '正在启动 wecom-agent-dock，请保持窗口打开，按 Ctrl+C 停止。'
+        exec /bin/sh ./scripts/run.sh --config "$config"
+    else
+        status=$?
+    fi
+elif [ "$status" -eq 0 ]; then
+    printf '%s\n' '双击同目录的 start.command 检查配置并启动。' \
+        '如需查看或修改配置，请在程序目录打开终端。' \
         '查看设置  ./wecom-agent-dock config show -config ./config.yaml' \
-        '重新设置  ./wecom-agent-dock configure -config ./config.yaml' \
-        '检查启动  ./wecom-agent-dock check -config ./config.yaml && sh scripts/run.sh --config ./config.yaml'
+        '重新设置  ./wecom-agent-dock configure -config ./config.yaml'
 fi
 if [ -t 0 ] && [ -t 1 ]; then
     printf '按回车键退出。'

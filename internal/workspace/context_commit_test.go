@@ -53,6 +53,21 @@ func TestPromptContextHistoricalTemplateAndManualNotes(t *testing.T) {
 	}
 }
 
+func TestContextDetailsSurviveChangedContactAndLegacyEnvNote(t *testing.T) {
+	m := NewManager(t.TempDir(), "old")
+	const doc = "https://demo.feishu.cn/docx/ExampleDoc01"
+	text := m.RenderContextTemplate(ContextTemplateSpec{Iteration: "R7", EnvNote: "SIT3 退款联调说明", Requirements: "检查到账\n核对金额", Documents: []string{doc}, Background: "检查重复提交", Role: "qa"}) + "\n补充"
+	n := NewManager(t.TempDir(), "new")
+	got := n.ContextDetails(text)
+	if got.Iteration != "R7" || got.EnvNote != "SIT3" || got.Requirements != "检查到账\n核对金额" || len(got.Documents) != 1 || got.Documents[0] != doc || got.Background != "退款联调说明\n检查重复提交\n补充" {
+		t.Fatalf("lost structured notes: %+v", got)
+	}
+	display := CurrentContext(text, []ProjectSummary{{Alias: "order", Branch: "main"}}, "sit8", "pm")
+	if strings.Contains(display, "SIT3") || strings.Contains(display, "测试（qa）") || !strings.Contains(display, "退款联调说明") || !strings.Contains(display, "SIT8") || !strings.Contains(display, "main") {
+		t.Fatal(display)
+	}
+}
+
 func TestCommitContextRestoresFileOnSaveFailure(t *testing.T) {
 	m := NewManager(t.TempDir(), "owner")
 	fail := errors.New("database failed")

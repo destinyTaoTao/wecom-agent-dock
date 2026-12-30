@@ -15,9 +15,11 @@ import (
 
 func TestPublicSourcesAndArchiveModes(t *testing.T) {
 	t.Chdir("..")
-	if !slices.Contains(windowsFiles, "setup.cmd") || slices.Contains(windowsFiles, "setup.command") ||
-		!slices.Contains(unixFiles, "setup.command") || slices.Contains(unixFiles, "setup.cmd") {
-		t.Fatal("binary archives must include only the matching setup launcher at the top level")
+	for _, entry := range []string{"setup", "start"} {
+		if !slices.Contains(windowsFiles, entry+".cmd") || slices.Contains(windowsFiles, entry+".command") ||
+			!slices.Contains(unixFiles, entry+".command") || slices.Contains(unixFiles, entry+".cmd") {
+			t.Fatalf("missing or wrong platform for top-level %s launcher", entry)
+		}
 	}
 	tmp := t.TempDir()
 	files, err := copySources(tmp)
@@ -29,7 +31,7 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 			t.Fatal("private files selected")
 		}
 	}
-	for _, f := range []string{"README.md", "docs/GETTING_STARTED.md", "docs/assets/cover.webp", "docs/assets/wecom-setup.svg", "docs/assets/architecture.svg", "docs/assets/conversation.svg", "LICENSE", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh", "config.example.yaml", "internal/bot/authorization_darwin.go", "scripts/package.go"} {
+	for _, f := range []string{"README.md", "docs/GETTING_STARTED.md", "docs/assets/cover.webp", "docs/assets/wecom-setup.svg", "docs/assets/architecture.svg", "docs/assets/context.svg", "docs/assets/conversation.svg", "LICENSE", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh", "config.example.yaml", "internal/bot/authorization_darwin.go", "scripts/package.go"} {
 		if !slices.Contains(files, f) {
 			t.Fatal("missing", f)
 		}
@@ -61,7 +63,7 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tmp, project), []byte("synthetic"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := archive(tgz, tmp, []string{project, "setup.command", "scripts/run.sh", "config.example.yaml"}); err != nil {
+	if err := archive(tgz, tmp, []string{project, "setup.command", "start.command", "scripts/run.sh", "config.example.yaml"}); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.Open(tgz)
@@ -77,7 +79,7 @@ func TestPublicSourcesAndArchiveModes(t *testing.T) {
 	tr := tar.NewReader(gz)
 	for i := 0; ; i++ {
 		h, e := tr.Next()
-		if e == io.EOF && i == 4 {
+		if e == io.EOF && i == 5 {
 			break
 		}
 		if e != nil {
@@ -133,7 +135,7 @@ func TestPackagingRejectsPrivateTemplate(t *testing.T) {
 
 func TestUnixOpsScriptsPackagingLineEndingsAndHygiene(t *testing.T) {
 	t.Chdir("..")
-	wantUnix := []string{"setup.command", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
+	wantUnix := []string{"setup.command", "start.command", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
 	for _, script := range wantUnix {
 		if !slices.Contains(unixFiles, script) {
 			t.Fatalf("unixFiles missing %s: %v", script, unixFiles)

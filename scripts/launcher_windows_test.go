@@ -19,7 +19,7 @@ func TestWindowsEntryPoints(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "scripts"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"setup.cmd", "scripts/start.cmd", "scripts/run.ps1", "scripts/instance-lib.ps1"} {
+	for _, name := range []string{"setup.cmd", "start.cmd", "scripts/start.cmd", "scripts/run.ps1", "scripts/instance-lib.ps1"} {
 		if err := copyPublicFile(name, root); err != nil {
 			t.Fatal(err)
 		}
@@ -65,11 +65,16 @@ func main() {
 		calls         string
 	}{
 		{"setup.cmd", "", false, 1, ""},
+		{"start.cmd", "", false, 1, ""},
 		{"scripts\\start.cmd", "", false, 1, ""},
 		{"setup.cmd", "existing", false, 0, ""},
+		{"start.cmd", "invalid", false, 8, "check"},
 		{"scripts\\start.cmd", "invalid", false, 8, "check"},
 		{"scripts\\run.ps1", "existing", false, 0, "run"},
 		{"setup.cmd", "", true, 0, "setup"},
+		{"start.cmd", "", true, 0, "setup check run"},
+		{"start.cmd", "existing", true, 0, "check run"},
+		{"start.cmd", "", true, 7, "setup"},
 		{"scripts\\start.cmd", "", true, 0, "setup check run"},
 		{"scripts\\start.cmd", "existing", true, 0, "check run"},
 		{"scripts\\start.cmd", "", true, 7, "setup"},
