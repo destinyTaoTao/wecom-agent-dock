@@ -1,59 +1,169 @@
-# WeCom Agent Dock 接入指南
+# WeCom Agent Dock 使用与部署指南
 
-先用虚构数据跑通一次提问和追问，再按需接入仓库、飞书和只读数据源。建议让专用系统账号运行网关，只给这个账号必要的仓库、模型和数据访问权限。
+[返回首页](../README.md) · [下载最新版](https://github.com/destinyTaoTao/wecom-agent-dock/releases/latest) · [配置模板](../config.example.yaml) · [常见问题](#常见问题)
 
-[首次启动](#首次启动) · [群和会话](#群和会话) · [项目和环境](#项目和环境) · [权限与数据边界](#权限与数据边界) · [本机技能和 MCP](#直接使用本机技能和-mcp) · [受控工具](#受控工具) · [通讯录和扫码](#通讯录和扫码) · [日常运维](#日常运维) · [验收清单](#验收清单) · [开发验证](#开发验证)
+| 你要做什么 | 从哪里开始 |
+| --- | --- |
+| 在新电脑上运行 | [选包](#选择程序包) → [准备账号](#企业微信与-cli) → [五步设置](#安装向导) → [验证第一条回复](#启动并验收第一条消息) |
+| 在已经开通的群里提问 | [提问、追问和取消](#群和会话) · [长任务](#排队和长任务) · [反馈](#反馈和复盘) |
+| 给群接入代码和业务背景 | [双仓库实操](#用两个演示仓库验证分支对比) · [项目索引](#项目和环境) · [修改和回滚](#群背景编辑与回滚) |
+| 给团队开放工具 | [权限与数据边界](#权限与数据边界) · [本机技能和 MCP](#直接使用本机技能和-mcp) · [受控工具](#受控工具) · [通讯录和扫码](#通讯录和扫码) |
+| 维护或开发 | [调整设置](#安装后修改设置) · [架构与原理](#架构与工作原理) · [自启和更新](#运行目录和更新) · [验收清单](#验收清单) · [开发验证](#开发验证) |
 
 ## 首次启动
 
+先在测试群用虚构数据跑通问答。机器需要保持在线，网关会主动连接企业微信。Agent CLI 按自己的配置访问模型服务，问题和相关资料可能发往远端并消耗账号额度。建议用专用系统账号运行，只授予必要权限。
+
 ### 选择程序包
 
-在 [GitHub Releases](https://github.com/destinyTaoTao/wecom-agent-dock/releases) 中选择包含安装向导的版本。找不到对应平台包时，可用带 `setup` 的源码构建。
+打开 [GitHub Releases 最新版](https://github.com/destinyTaoTao/wecom-agent-dock/releases/latest)，展开 **Assets**，下载下表对应的压缩包和同版本的 `SHA256SUMS.txt`。预编译包已经包含程序和启动脚本，无需安装 Go 或单独部署数据库。更新已有实例先看[升级说明](#运行目录和更新)。
 
 | 运行平台 | 文件后缀 | 需要准备 |
 | --- | --- | --- |
 | Windows x64 | `windows-amd64.zip` | PowerShell、可用的 Agent CLI |
 | Apple Silicon Mac | `darwin-arm64.tar.gz` | 终端、可用的 Agent CLI |
 | Intel Mac | `darwin-amd64.tar.gz` | 终端、可用的 Agent CLI |
-| 源码构建 | `source.zip` 或 Git 克隆 | Git、Go 1.26.3 或兼容工具链，见[构建步骤](../README.md#快速开始) |
+| 源码构建 | `source.zip` 或 Git 克隆 | Git、Go 1.26.3 或兼容工具链，见[构建步骤](../README.md#从源码构建) |
 
 用 `Get-FileHash -Algorithm SHA256 .\文件名.zip` 或 `shasum -a 256 文件名.tar.gz` 对比同一套包的 `SHA256SUMS.txt`。核实来源后解压，进入含可执行文件和 `config.example.yaml` 的目录。Mac 建议用 `tar -xzf 文件名.tar.gz` 保留执行权限。系统拦截未签名程序时可从源码构建。
 
-**从 0.5 或更早开发版切换时**，请解压到新目录，基于新模板创建配置，指定一个全新的 `data_dir`。本版调整了会话标识、群目录名、权限策略和统计字段，未提供旧数据迁移。保留旧安装和备份供回退，切换前先停旧实例。切勿直接用新程序对旧库执行 `check`、`stats` 或 `run`。
-
 ### 企业微信与 CLI
 
-![创建智能机器人及配置长连接的四步示意](assets/wecom-setup.svg)
-
-在企业微信客户端的 **工作台 → 智能机器人** 里选择 **创建机器人 → 手动创建 → API模式创建**。连接方式选 **使用长连接**，妥善保管生成的 Bot ID 和 Secret。设置机器人可见范围，保存配置。API 模式无需在创建页面预览调试。[官方分步截图](https://open.work.weixin.qq.com/help2/pc/cat?doc_id=21677)
+在企业微信客户端的 **工作台 → 智能机器人** 里选择 **创建机器人 → 手动创建 → API 模式创建**。连接方式选 **使用长连接**，妥善保管生成的 Bot ID 和 Secret。设置机器人可见范围，保存配置。API 模式无需在创建页面预览调试。[官方分步截图](https://open.work.weixin.qq.com/help2/pc/cat?doc_id=21677)
 
 网关主动连接 `wss://openws.work.weixin.qq.com`。请使用智能机器人的凭据，普通群机器人 Webhook 地址不能填在这里。确认网络能访问企业微信和所用模型服务。[企微长连接协议](https://developer.work.weixin.qq.com/document/path/101463)
 
-使用将来运行网关的账号登录 Codex、Claude Code 或 OpenCode v2，先在终端发一个简单问题。读取指定分支、查看本地历史还需要 Git。Windows 上，受控工具使用的隔离登录和技能镜像需要创建符号链接的权限。仅用原生群和管理员私聊时，网关无需创建这些链接。
+选择一个引擎，按官方指南安装并登录。可选 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)、[Claude Code](https://code.claude.com/docs/zh-CN/quickstart) 或 [OpenCode v2](https://opencode.ai/docs/)。用将来运行网关的系统账号在终端发一个简单问题，确认能正常回答。
 
-| 常用设置 | 说明 |
-| --- | --- |
-| `default_agent: codex` | 模板使用 `gpt-6.2-sol` 和 `high`。模型可用性取决于 CLI 登录账号和服务端 |
-| `agents.codex.model`、`agents.codex.effort` | 两个字段都显式填 `""` 时跟随本机模型选择和 CLI 默认推理强度。省略字段会使用项目默认值 |
-| `default_agent: claude` | 使用 Claude Code。受限会话中，如果认证保存在 `~/.claude/settings.json` 的 `env` 下，可开启 `agents.claude.use_model_settings`，只读取适配器允许的模型和认证项 |
-| `agents.<引擎>.binary` | 后台启动找不到命令时，填可执行文件的绝对路径 |
+读取指定分支、查看本地历史还需要 Git。Windows 上，受控工具使用的隔离登录和技能镜像需要创建符号链接的权限。仅用原生群和管理员私聊时，网关无需创建这些链接。
 
 ### 安装向导
 
-首次使用选下面任一入口。向导只在本机终端询问凭据，不要在企微聊天里发密钥。
+先准备一个**已有的空目录**作为本次试用的代码目录。以后可以在这里放演示仓库，也可以[更改扫描位置](#安装后修改设置)。凭据仅在本机输入，请勿发进聊天。
 
-| 平台 | 入口 |
-| --- | --- |
-| Windows | 双击 `scripts\start.cmd`。首次配置成功后会自检并启动，以后直接自检启动。只生成配置用 `setup.cmd` 或 `.\wecom-agent-dock.exe setup -config .\config.yaml` |
-| macOS | 双击 `setup.command`，或在解压目录执行 `./wecom-agent-dock setup -config ./config.yaml`。随后执行 `./wecom-agent-dock check -config ./config.yaml && sh scripts/run.sh --config ./config.yaml` |
+| 平台 | 首次使用 | 什么时候开始接收消息 |
+| --- | --- | --- |
+| Windows | 双击 `scripts\start.cmd` | 没有配置时先进入向导，配置完成后自动自检、启动。已有配置时直接自检、启动 |
+| macOS | 双击 `setup.command`，或在程序目录执行 `./wecom-agent-dock setup -config ./config.yaml` | 向导只负责设置。保存后按下一节命令启动 |
 
-1. **群权限和 Agent**。向导预选 `native-full`，只适合完全信任的团队。它会请求跳过 CLI 审批和 Codex 沙箱。所有已启用的群都会使用这项设置，未限制名单时所有群成员都能触发本机或远端写入。普通试用请选择 `restricted`。向导根据当前模式检测 CLI 版本与必要参数，回车选择第一个可用项，顺序为 Codex、Claude Code、OpenCode v2。也可输入名称或序号。原生群只支持前两种，只有 OpenCode 时按提示改选受控模式。检测不验证账号、额度和模型登录。
-2. **新群偏好**。视角默认为 `dev` 开发者，也可选 `qa` 测试或 `pm` 产品。默认仅管理员私聊，普通问答最多执行 30 分钟、排队 10 分钟，绑定的分支每隔 5 分钟按需刷新。回车沿用，输入 `edit` 进入高级设置，按提示调整私聊策略、执行和排队时限（秒）、分支刷新间隔（分钟）。Codex 沿用本机的模型和推理强度。
-3. **代码目录**。输入包含多个仓库的父目录，例如 `C:\projects` 或 `~/projects`。回车会扫描常用开发目录。未绑定项目的群可查询发现的仓库。试用建议只选演示项目。原生模式下这个目录无法限制工具的读写范围。
-4. **机器人信息**。名称默认 `main`。管理员填企微 UserID，留空则启动后私聊配对。Bot ID 和 Secret 均隐藏输入，凭据保存在新数据目录的 `secrets/primary.yaml`，主配置只记录文件路径。
-5. **确认保存**。核对权限、模型、私聊、扫描目录、刷新间隔和并发等设置。按提示输入确认词，启用原生全权限必须输入 `native-full`，回车取消。完成后会显示扫描结果和最终设置。向导不会注册开机自启，不会覆盖已有配置或继承其他安装的授权。**升级原实例请使用原配置和数据目录**。手动模板与未指定模式的旧配置沿用 `restricted`。
+Windows 也可以双击 `setup.cmd` 或运行 `.\wecom-agent-dock.exe setup -config .\config.yaml` 只做设置。需要手写 YAML 时可改用[手动配置](#凭据和首次配对)。
 
-已经启动时，跳到[配对和第一条消息](#启动并验收第一条消息)第 2 步，无需重复启动。
+| 向导步骤 | 初次试用怎么选 | 后续可调整的内容 |
+| --- | --- | --- |
+| 1. 群权限和 Agent | **输入 `restricted`**，再选已登录的 CLI | 检测顺序为 Codex、Claude Code、OpenCode v2。可输入名称或序号，选择引擎时回车用第一个可用项。原生群只支持前两种 |
+| 2. 新群偏好 | 沿用 `dev` 和仅管理员私聊 | `qa` 偏测试，`pm` 偏产品。视角不改变授权。输入 `edit` 可改私聊策略、执行和排队超时（秒）、分支刷新间隔（分钟） |
+| 3. 扫描范围 | 填刚准备的空目录 | 正式使用可填多个仓库的父目录。回车会自动扫描常用开发目录。未绑定项目的群可能查到这些仓库 |
+| 4. 机器人信息 | 填机器人显示名、Bot ID 和 Secret。管理员 UserID 不清楚可留空 | 显示名默认 `main`。两项凭据隐藏输入，保存到新数据目录下的 `secrets/primary.yaml`，主配置只记录文件路径 |
+| 5. 核对并保存 | 上述试用配置输入 `y` 保存，回车取消 | 核对权限、引擎、视角、目录、同步、并发和超时。完成后查看扫描结果和最终设置 |
+
+> [!WARNING]
+> 群权限这一步直接回车会预选 `native-full`，最终保存还需手输 `native-full`。它会请求跳过 CLI 审批和 Codex 沙箱。**同一实例的所有群共用此设置。** 未限制提问名单时，所有已开启群的成员都可能触发本机或远端写入。扫描目录不能限制原生工具。手动配置模板默认 `restricted`。
+
+向导不会覆盖已有配置、继承旧安装的授权或注册登录自启。检测 CLI 时只核对版本和必要参数，不能代替真实问答。
+
+### 启动并验收第一条消息
+
+**先确认只启动一次。** 已通过 Windows 的 `scripts\start.cmd` 启动时，保持该窗口打开，直接做下方第 1 步的连接检查。只做了设置的用户在程序目录执行对应平台命令，先通过 `check` 自检。
+
+```powershell
+# Windows PowerShell
+.\wecom-agent-dock.exe check -config .\config.yaml
+if ($LASTEXITCODE -eq 0) { .\wecom-agent-dock.exe run -config .\config.yaml }
+```
+
+```sh
+# macOS
+./wecom-agent-dock check -config ./config.yaml && sh scripts/run.sh --config ./config.yaml
+```
+
+`check` 会打开 SQLite，检查配置、默认引擎和 CLI 参数，提示凭据、符号链接和工具配置问题。未使用的引擎可以缺失。它不会验证企微远端登录，也不会调用模型。省略 `-config` 时依次使用 `WECOM_AGENT_DOCK_CONFIG` 和当前目录的 `config.yaml`。
+
+1. **检查连接。** 保持前台窗口打开。默认配置下打开 [本机健康检查](http://127.0.0.1:18900/healthz)，确认 `ok` 为 `true`，或查看日志中的 `wecom ws subscribed`。
+2. **确认管理员身份。** 没有预设管理员时，启动后 15 分钟内**私聊**发送控制台给出的整条 `/pair` 命令，包含六位配对码。不要在群里发送。已填管理员 UserID 时跳过配对。私聊发 `/whoami` 核实身份。
+3. **启用测试群。** 把机器人加入群聊。管理员通过企微的 @ 菜单选中机器人，单独发送 `/init`。收到初始化完成的回复后，再 @ 发送 `/context` 核对群设置。`/status` 可以核对引擎和权限，但管理员在群内使用时可能展示运行机器的工作目录。
+4. **验证模型和续聊。** 同一成员在群内发下面两条消息。每次都 @ 机器人，等上一条回答完成再发下一条。
+
+```text
+订单提交超时后，用户又点了一次提交。请列出三条防止重复扣款的测试用例。
+把第二条展开成操作步骤和预期结果。
+```
+
+能收到三条用例，追问又能接上其中第二条，就完成了首次验证。若群命令正常但普通问题失败，优先检查 Agent 登录、模型和额度。[按现象排查](#常见问题)
+
+## 用两个演示仓库验证分支对比
+
+**目标**是在同一群里比较 `orders` 的两个分支，再从 `payments` 读取退款次数上限。两个仓库只包含虚构配置，不依赖远端 Git、数据库或额外技能。模型问答仍需正常登录和可用额度。
+
+### 创建演示仓库
+
+使用 Git 2.28 或更高版本。在向导选定的**空代码目录**打开 PowerShell 或 macOS 终端，该目录应位于其他 Git 仓库之外。请勿在已有 `orders` 或 `payments` 的位置重复执行。`git config --file` 只写两个演示文件，提交身份仅供当前命令使用。
+
+```sh
+git init -b main orders
+git config --file orders/refund.ini refund.windowHours 24
+git -C orders add refund.ini
+git -C orders -c user.name=Demo -c user.email=demo@example.invalid commit -m "24 hours"
+git -C orders switch -c release/1.0
+git config --file orders/refund.ini refund.windowHours 48
+git -C orders -c user.name=Demo -c user.email=demo@example.invalid commit -am "48 hours"
+git -C orders switch main
+git init -b dev payments
+git config --file payments/policy.ini refund.maxCount 1
+git -C payments add policy.ini
+git -C payments -c user.name=Demo -c user.email=demo@example.invalid commit -m "One refund"
+```
+
+### 扫描和绑定
+
+如果仓库放在其他目录，先用 [`configure`](#安装后修改设置) 更改扫描位置，完成自检和 `/reload`。**重新绑定会替换原项目并清空本群旧会话**，请使用专门的测试群。
+
+管理员在群里逐条 @ 机器人。先确认能搜到 `orders` 和 `payments`，然后再发 `/init`。代码块中的每一行都是单独一条消息。
+
+```text
+/project scan
+/project search orders
+/project search payments
+/init orders@main, orders@release/1.0, payments@dev
+/project list
+```
+
+看到 `orders @ main`、`orders @ release/1.0`、`payments @ dev` 三条绑定，说明代码已就绪。这里用固定语法，绑定过程不依赖模型。也可以用首页的[自然语言写法](../README.md#比较两个分支)一次说明项目和背景，两种方式选一种。
+
+### 提问并核对结果
+
+同一成员分别发送下面两条消息。
+
+```text
+读取 orders 两个分支的 refund.ini 和 payments 的 policy.ini。用表格比较退款时限和每单退款次数上限，列出分支、文件和字段。
+假设只看时限，订单提交后第 30 小时申请退款，两个版本的判断有什么区别？
+```
+
+回答措辞可以不同。用下面三项核对机器人是否读对了文件。
+
+| 项目和分支 | 证据 | 应读到的值 |
+| --- | --- | --- |
+| `orders@main` | `refund.ini` 的 `refund.windowHours` | 24 小时，第 30 小时已超时 |
+| `orders@release/1.0` | 同一文件和字段 | 48 小时，第 30 小时仍在时限内 |
+| `payments@dev` | `policy.ini` 的 `refund.maxCount` | 每单最多 1 次 |
+
+如果两个值相同，先用 `/project list` 确认确实绑定了两个分支。在演示目录运行 `git -C orders show main:refund.ini` 和 `git -C orders show release/1.0:refund.ini` 核对提交内容。即使本地 `orders` 仍停在 `main`，网关也能通过独立工作树读取另一分支。
+
+### 追加背景再回滚
+
+管理员逐条发送，先保存一条验收约定，再让 Agent 修改。每一步都等到成功回复后再继续。
+
+```text
+/context 追加验收约定，所有时间统一按 UTC 记录，保留当前项目和分支。
+/context 把验收记录的时区改为北京时间，其他内容不变。
+/context show
+/context history
+/context rollback
+/context show
+```
+
+第一次查看应是北京时间。确认历史中编号 1 的记录为 UTC 再回滚，最后查看应恢复 UTC。三条项目绑定和仓库里的文件值应保持不变。想逐字保存可以用 `/context append 所有时间统一按 UTC 记录。`。[回滚的范围与编号](#群背景编辑与回滚)
+
+## 手动配置与调整
 
 ### 安装后修改设置
 
@@ -64,7 +174,7 @@
 .\wecom-agent-dock.exe configure
 ```
 
-`config show` 只显示文件里的关键设置，不显示凭据和成员标识。`configure` 可以按序号连改几项，分支刷新间隔和两项超时在高级设置中。回车结束选择后核对并确认，输入 `q` 放弃全部修改。只改一项可以直接选择以下命令，按提示确认。
+`config show` 只显示文件里的关键设置，不显示凭据和成员标识。`configure` 可以按序号连改几项，分支刷新间隔和两项超时在高级设置中。回车结束选择后核对并确认，输入 `q` 放弃全部修改。只改一项时，在程序名后接下表命令，例如 `./wecom-agent-dock config set default_role qa`。
 
 | 示例 | 影响 |
 | --- | --- |
@@ -81,11 +191,24 @@
 
 若保存时程序意外退出，先确认没有其他配置编辑进程在运行，并检查原配置是否完整。确认对应的 `config.yaml.edit-lock` 已失效后再移除它。残留的 `.dock-config-*.tmp` 可能包含凭据，按私有配置处理，不要上传。不要清理正在运行的机器人实例锁。
 
+**引擎选择顺序**依次为当前会话、机器人单独指定的 `default_agent`、全局 `default_agent`。向导生成的 Codex 配置沿用本机模型和默认推理强度。手动配置时留意以下区别。
+
+| 常用设置 | 说明 |
+| --- | --- |
+| `default_agent: codex` | 手动模板指定模型和推理强度。模型可用性取决于 CLI 登录账号和服务端 |
+| `agents.codex.model`、`agents.codex.effort` | 两个字段都显式填 `""` 时跟随本机模型选择和 CLI 默认推理强度。省略字段会使用项目默认值 |
+| `default_agent: claude` | 使用 Claude Code。受限会话中，如果认证保存在 `~/.claude/settings.json` 的 `env` 下，可开启 `agents.claude.use_model_settings`，只读取适配器允许的模型和认证项 |
+| `agents.<引擎>.binary` | 后台启动找不到命令时，填可执行文件的绝对路径 |
+
 ### 凭据和首次配对
 
 **手动配置时使用**。执行 `.\wecom-agent-dock.exe init-config`（Windows）或 `./wecom-agent-dock init-config`（macOS），从[模板](../config.example.yaml)生成 `config.yaml`，已有文件不会被覆盖。配置使用 UTF-8，Windows 路径可写成 `C:/projects`。只编辑私有配置。
 
 **方式一**。沿用模板，把 `WECOM_BOT_ID` 和 `WECOM_BOT_SECRET` 放进实际运行进程的环境。不要把密钥写到命令参数或群消息。
+
+下图第 4 步只针对环境变量方式。使用安装向导时，凭据文件已由程序生成，可以跳过这一节。
+
+![创建智能机器人及配置长连接的四步示意](assets/wecom-setup.svg)
 
 **方式二**。使用单独的凭据文件。下面是完整的最小 `config.yaml`，适合首次前台验证。想限制自动发现时，把 `project_root` 指向已存在、仅含演示项目的目录。
 
@@ -110,24 +233,7 @@ bot_secret: "替换为 Secret"
 
 仅允许运行账号访问这个文件。macOS 可将目录权限设为 `700`，文件设为 `600`。Windows 可在文件属性的“安全”页限制读取权限。两种凭据方式互斥，`credentials_file` 的相对路径以主配置所在目录为基准，`~/` 指运行账号主目录。未知配置键、重复键和多份 YAML 文档会被拒绝。
 
-### 启动并验收第一条消息
-
-```powershell
-# Windows
-.\wecom-agent-dock.exe check -config .\config.yaml
-.\wecom-agent-dock.exe run -config .\config.yaml
-```
-
-```sh
-# macOS
-./wecom-agent-dock check -config ./config.yaml
-./wecom-agent-dock run -config ./config.yaml
-```
-
-1. `check` 会打开 SQLite，检查默认引擎、CLI 版本与必要参数，提示凭据、符号链接和工具配置问题。未使用的引擎可以缺失。它不调用模型，也不验证企微远端登录。省略 `-config` 时依次使用 `WECOM_AGENT_DOCK_CONFIG` 和当前目录的 `config.yaml`。
-2. 已知企业微信 userid 时可以提前设置 `admins: ["owner_userid"]`。没有管理员时，前台启动后在 15 分钟内**私聊**发送控制台显示的 `/pair <code>`（替换为六位码）。用 `/whoami` 确认身份。配对记录存在本地数据库，修改 `admins` 只影响静态名单。
-3. 把机器人加入内部测试群。管理员 @ 机器人发 `/init orders main`，将 `orders` 和 `main` 换成现有的仓库和分支。只试用文档问答时，可先用空目录作为 `project_root`，再发 `/init`。
-4. 用 `/status` 确认当前引擎和项目。发送“这次联调关注订单超时，请列两项核查步骤”，再问“第一项需要哪些信息？”检查回答是否沿用本人的问题。
+配置完成后按[启动与配对步骤](#启动并验收第一条消息)验证。可以预先填写 `admins: ["owner_userid"]`。配对记录保存在本机数据库中，修改 `admins` 只影响静态名单。
 
 在 `bots` 列表中可以配置多个机器人，名称和 ID 分别唯一。每个机器人可指定 `default_agent` 和 `allow_from`。后者也会限制配对，记得包含管理员。同进程共享群配置、管理员和会话存储，不同组织请使用独立账号和实例。
 
@@ -142,8 +248,10 @@ bot_secret: "替换为 Secret"
 | 取消 | `/stop` 停止本人的任务，管理员可用 `/stop all` |
 | 未收到完整答案 | 30 分钟内发 `/last` 取回本人最近保存的答案，不重跑模型。管理员身份、技能授权、项目或工具权限变更后，旧权限下的答案不再补发 |
 | 超时后续查 | 收到可续接提示时，在提示的时限内发 `继续` 或 `/continue`，最长 30 分钟。已到轮次上限或线程失效时，先核对上次操作结果，再重新提问 |
-| 群内切换引擎 | 管理员发 `/agent claude`、`/agent codex gpt-6.2-sol high` 或 `/agent claude default high`。`/agent default` 取消群覆盖，恢复机器人默认值 |
+| 群内切换引擎 | 管理员发 `/agent claude`、`/agent codex` 或 `/agent claude default high`。`/agent default` 取消群覆盖，恢复机器人默认值 |
 | 看配置 | `/status` 查看项目、环境、引擎和权限状态，`/whoami` 查看本人角色与展示策略 |
+
+群消息对全群可见。`/whoami` 会显示成员和会话标识，管理员的 `/status` 会显示工作目录。仅核实管理员身份时请私聊，核对本群绑定可用 `/project list`。
 
 会话按群、成员和引擎分别保存。切引擎后使用目标引擎自己的线程，不把前一个引擎的私人对话交给它。切回原引擎时，权限、路径、模型等边界仍匹配才会复用。默认空闲 120 分钟或累计 20 轮后轮换。群背景、FAQ 与文档清单在首次提问或内容变化时重新提供。
 
@@ -221,7 +329,7 @@ repo_patterns: ["services/{name}"]
 **用一句话绑定**。下面的固定句式由网关直接解析，不调用模型。可以合写多个仓库、同仓多个分支、环境、视角和引擎。省略引擎时沿用当前选项。
 
 ```text
-/init 绑定 orders 的 main 和 release/1.0 分支，还有 payments 的 dev 分支，环境 SIT6，角色测试，用 codex
+/init 绑定 orders 的 main 和 release/1.0 分支，还有 payments 的 dev 分支，环境 SIT8，角色测试，用 codex
 ```
 
 **用短命令绑定**。分支用 `@` 指定。一个仓库可绑定不同分支，同一分支不要重复，也不要在同一次初始化里把该仓库的本地目录和指定分支混用。
@@ -229,7 +337,7 @@ repo_patterns: ["services/{name}"]
 同时绑定多个分支时，会先检查所有目标分支。存在 `origin` 时以远端为准，分支名错误会在同步前停止。若校验通过后网络中断或远端发生变化，本次群绑定不会生效，前面成功同步的快照可能已经更新。恢复后用 `/project list` 核对绑定，再按需重新初始化。
 
 ```text
-/init orders@main, orders@release/1.0, payments@dev env SIT6 role qa
+/init orders@main, orders@release/1.0, payments@dev env SIT8 role qa
 ```
 
 **需要写迭代和背景时**，可用 `/init template` 获取模板，按需删行。英文命令和字段名为推荐写法，旧中文指令仍可用。示例中的环境仅作说明，实际数据查询还要接入对应工具。
@@ -237,7 +345,7 @@ repo_patterns: ["services/{name}"]
 ```text
 /init
 projects: orders@main, orders@release/1.0, payments@dev
-env: SIT6
+env: SIT8
 iteration: 订单重试和支付回调联调
 role: qa
 agent: default
@@ -276,14 +384,14 @@ background: 下单超时后先用原请求号回查。
 管理员在群里发 `/init ai <description>`，让当前 Agent 整理背景并开群。`/init 本群负责退款联调` 这样的描述也会触发整理。已有群可先发 `/context` 看当前项目、默认环境和业务背景摘要，发 `/context show` 看全文。下面每行单独发送，收到成功回复再发下一条。
 
 ```text
-/init ai 本群负责退款联调，绑定 orders 的 main 和 dev 分支，默认环境 SIT3。
+/init ai 本群负责退款联调，绑定 orders 的 main 和 dev 分支，默认环境 SIT7。
 /context 补充验收要求，重复申请只能退款一次。
 /context 把 orders 的 dev 分支换成 release/1.0，保留 main。
 ```
 
 每次修改校验通过后直接保存。再次发 `/context <request>` 会在已保存的背景上继续修改。**只改背景保留问答会话，重新绑定项目或分支会清空本群旧会话。**
 
-用 `/context <request>` 切换分支或追加项目时，默认沿用原环境，上例仍是 SIT3。移除或替换仓库时请写明环境，例如 `/context 把 orders 换成 payments 的 main 分支，默认环境 SIT6`。
+用 `/context <request>` 切换分支或追加项目时，默认沿用原环境，上例仍是 SIT7。移除或替换仓库时请写明环境，例如 `/context 把 orders 换成 payments 的 main 分支，默认环境 SIT8`。
 
 整理期间可发 `/stop` 取消。遇到歧义提示或校验失败时不保存，请补全说明后重发，也可用 `/init template` 或 `/context append <text>` 手动填写。
 
@@ -292,6 +400,83 @@ background: 下单超时后先用原请求号回查。
 `/context history` 显示最近 5 版的摘要。`/context rollback [n]` 校验通过后直接恢复第 `n` 版，省略编号恢复上一版。只恢复群背景、默认环境和项目绑定，不回退代码提交、权限、视角、引擎或问答会话。
 
 **每次回滚都会更新编号。** 原来使用的版本会排到第 1 位。再次回滚前，请用 `/context history` 核对最新编号。
+
+## 架构与工作原理
+
+[首页架构图](../README.md#整体架构)展示了企业微信、Go 网关、Agent CLI 和模型服务的关系。下图以 Codex 和 Claude Code 的**受控群聊**为例，展示查询时哪些数据会经过工具。原生群工具由本机 CLI 加载，访问范围取决于运行账号和 CLI 权限。
+
+![受控群聊中，网关连接企微、Agent 和本地资料，工具按授权范围查询数据源](assets/architecture.svg)
+
+### 从消息到回复
+
+以“对比两个分支”和“把时区改成北京时间”为例。前者需要读代码，后者只需要整理已有文字。网关会先判断发送者能否执行该操作，再决定是否调用 Agent。
+
+```mermaid
+sequenceDiagram
+    participant U as 群成员
+    participant G as Go 网关
+    participant S as 本地存储与工作区
+    participant A as Agent CLI
+    U->>G: 通过企微 @ 机器人
+    G->>G: 消息去重、身份和权限检查
+    alt 普通问题
+        G->>G: 排队并检查当前权限
+        G->>S: 加载群资料、个人会话索引和分支快照
+        G->>A: 提供问题、上下文和允许的工具
+        A-->>G: 进度和回答
+        G->>S: 更新会话索引和任务记录
+        G-->>U: 过滤敏感字段后回复
+    else 管理员用自然语言修改群背景
+        G->>S: 读取当前背景、绑定和候选项目
+        G->>A: 在临时会话中整理文本
+        A-->>G: 返回结构化建议或需要澄清的内容
+        G->>G: 核对项目、分支、环境和版本
+        opt 校验通过
+            G->>S: 保存新版本和历史
+        end
+        G-->>U: 返回更新摘要或未保存的原因
+    else 查看群背景或历史
+        G->>S: 读取已保存的版本
+        G-->>U: 返回内容或版本列表
+    end
+```
+
+| 操作 | 是否调用模型 | 网关负责什么 |
+| --- | --- | --- |
+| 普通提问、追问、`/long` | 是 | 选择引擎，控制并发和超时，准备工作区，转发进度和最终回答 |
+| `/init ai …`、`/context 修改…` | 是，每次独立调用 | 只给文本材料，禁止调用工具。若发现工具调用、结果含糊或群配置已变化，则放弃本次保存 |
+| `/init orders@main`、`/project scan`、`/sync` | 否 | 解析固定语法、建索引或准备分支。同步带 `origin` 的仓库时会访问远端 Git |
+| `/context append …`、`/context history`、`/context rollback` | 否 | 按原文追加、查历史或恢复指定版本。恢复分支绑定仍需校验仓库 |
+
+**为什么两种会话要分开？** 普通追问需要沿用个人讨论，修改群背景会影响所有成员。单独整理可以避免把个人对话混进共享资料，也无需为每个群常驻一个编辑进程。只有校验通过的结果才会成为后续问答的背景。常规问答本身不会自动改写 `CONTEXT.md`。
+
+**为什么扫描后还要绑定？** 扫描只建项目索引，不会把整个仓库发送给模型。绑定明确指定本群要看的项目和版本。指定分支时，Git 为每个分支准备一份独立目录，Agent 可以同时比较同一仓库的多个版本，开发者原目录无需切换分支。[刷新时机与工作树清理](#多项目与迭代)
+
+### 哪些数据会保留
+
+| 保存位置 | 内容和作用 |
+| --- | --- |
+| 私有 `config.yaml` 与凭据文件 | 运行参数、机器人、管理员静态名单和凭据引用。向导把密钥放在独立文件中 |
+| `data_dir/bot.db`（SQLite） | 管理员配对、群配置、项目索引、会话关联、背景历史和任务审计等 |
+| `data_dir/groups/id-…/` | 本群的 `CONTEXT.md`、`FAQ.md`、归档文档 `docs/`、临时附件 `tmp/` 和分支快照 `worktrees/` |
+| `data_dir/private/worktrees/` | 已核验的工作树提交记录，用于重启后的快照检查 |
+| 运行账号下的 CLI 与模型服务 | 登录状态、可用工具和模型侧会话由对应引擎管理。接入团队代码前确认服务的数据处理规则 |
+
+**同群共享资料，个人分别续聊。** 群、成员、引擎共同决定续聊的线程，工具权限和工作目录等条件变化可能开启新线程。群内发送的答案对全群可见。网关不能补拉整群历史。需要长期保留的结论可由管理员引用后发 `/pin`，资料可用 `/doc save acceptance` 归档。备份方式见[运行目录和更新](#运行目录和更新)。
+
+### 源码导航
+
+从 [GitHub 源码](https://github.com/destinyTaoTao/wecom-agent-dock) 根目录查找下表中的文件。阅读一次普通问答时，可从 `HandleMessage` 跟到 `executeTurn`，再看 `RunTurn` 如何选择适配器。
+
+| 要看哪部分 | 从哪里读 |
+| --- | --- |
+| 命令行、首次安装、修改设置 | `cmd/wecom-agent-dock/main.go`、`setup.go`、`settings.go`，配置定义在 `internal/config` |
+| 长连接、断线重连、进度和最终回复 | `internal/wecom/client.go`、`stream.go` |
+| 消息分发、排队与问答 | `internal/bot/bot.go`、`turn.go`、`internal/scheduler/scheduler.go` |
+| 初始化、背景整理与回滚 | `internal/bot/init_cmd.go`、`context_draft.go` 和 `internal/agent/draft.go` |
+| CLI 能力声明、运行和工具授权 | `internal/agent/types.go`、`engine.go`、`mcp_guard.go` |
+| 项目发现、Git 快照和状态保存 | `internal/workspace`、`internal/store/sqlite.go` |
+| 健康检查与运行状态 | `internal/observability` |
 
 ## 权限与数据边界
 
@@ -303,7 +488,7 @@ background: 下单超时后先用原请求号回查。
 | `dm_policy` | 默认 `admin_only`。`allowlist` 配合 `allowed_dm_users`。`open` 开放普通成员私聊 |
 | `/on`、`/off` | 开启或关闭当前群 |
 | `/allow userid`、`/deny userid` | 管理本群名单。首次 `/allow` 开启白名单，`/allow all` 清空白名单和黑名单 |
-| `group_mode` | 同一实例的所有群共用。默认为 `restricted`。切换到 `trusted`、`native` 或 `native-full` 前，核对已开群和准入名单 |
+| `group_mode` | 同一实例的所有群共用。手动模板默认 `restricted`，向导预选 `native-full`，需输入确认词才能启用。切换到 `trusted`、`native` 或 `native-full` 前，核对已开群和准入名单 |
 | `/role dev`、`/role qa`、`/role pm`、`/role default` | 只改当前群或私聊的回答视角，不授予权限。`/role` 查看当前和默认视角 |
 | `work_only` | 默认开启。明确的非工作闲聊可在调用模型前拒绝，其余由模型判断。这个选项不能阻止工具写入 |
 
@@ -530,7 +715,7 @@ trusted_queries:
 - `read_skill_notes` 只读本群、本成员、本引擎和对应查询的笔记。跨环境对比时不开放需要唯一环境的笔记。每次调用只取最近的内容，笔记只作为线索。
 - 只用 MCP 的技能也能绑定笔记来源。在技能包的 `actions` 下写 `metadata: {mcp_source: test-db}`，其中 `test-db` 必须是已授权的 `read_only_mcp` 名称。这个动作不新增工具权限，也不执行 Python 查询。仅当前轮允许的服务实际返回匹配请求编号的成功结果，才可用 `action=mcp_test-db` 记笔记。工具报错、连接中断及超过 1 MiB 的响应不作为依据。MCP 内容原样转发，笔记中只有摘要和模型提炼的线索。
 - `record_skill_note` 明确标为本地写入操作。仅在本轮成功查询后，可记录触发条件、观察和下一步核验。每次查询最多一条，每轮最多三条。不得写入业务原文、链接、个人标识或凭据。工具会拦截常见的敏感格式，无法判断所有业务秘密。
-- 网关在 `data_dir/private/skill-journals` 下分开存储，按技能原有目录结构运行经校验的脚本副本，追加前核对旧摘要，写完读回验证。笔记上限 128 KiB，达到上限后保留原内容并停止追加。升级技能、修改动作或权限后可能切换到新笔记。群共享结论仍须管理员通过 `/review pin` 确认。
+- 网关在 `data_dir/private/skill-journals` 下分开存储，按技能原有目录结构运行经校验的脚本副本，追加前核对旧摘要，写完读回验证。笔记上限 128 KiB，达到上限后保留原内容并停止追加。升级技能、修改动作或权限后可能切换到新笔记。管理员可用 `/pin` 或 `/review pin <id>` 把核实过的结论写入群 FAQ。
 
 ## 通讯录和扫码
 
@@ -558,6 +743,8 @@ wecom-cli auth init
 
 建议将源码、程序、数据分开存放。运行目录放解压后的可执行文件、脚本和私有 `config.yaml`。数据目录放数据库、日志、群工作区和会话目录。凭据文件可单独备份，限制访问权限。
 
+**从 0.5 或更早开发版切换时**，请解压到新目录，基于新模板创建配置，指定一个全新的 `data_dir`。本版调整了会话标识、群目录名、权限策略和统计字段，未提供旧数据迁移。保留旧安装和备份供回退，切换前先停旧实例。切勿直接用新程序对旧库执行 `check`、`stats` 或 `run`。
+
 | 操作 | Windows PowerShell | macOS 终端 |
 | --- | --- | --- |
 | 前台运行 | `.\scripts\run.ps1` | `sh scripts/run.sh` |
@@ -583,13 +770,17 @@ wecom-cli auth init
 
 日志轮转失败后，程序会尝试恢复备份并继续追加，日志可能暂时超过大小限制。遇到轮转告警时检查文件占用和可用空间。若出现 `bot.log.rotating*` 遗留文件，保留并核对它们与现有备份的内容，再决定如何归档。
 
+### 常见问题
+
 | 现象 | 优先检查 |
 | --- | --- |
 | `check` 提示 CLI 缺参数 | 用运行账号查看本机 CLI 的 `--help`。确认路径和版本，避免 PATH 命中另一份安装 |
 | 自检成功但机器人离线 | 长连接凭据、网络、订阅日志、是否有其他实例使用同一个机器人 |
+| 配对失败 | 确认尚未设置管理员、使用的是私聊、六位码未过 15 分钟有效期。检查机器人 `allow_from` 是否包含自己 |
 | 在线但无回应 | 是否 @ 机器人、群是否开启、提问人名单、登录状态、额度和模型 ID |
 | 能在终端问答，后台失败 | 登录任务的账号、PATH、环境变量、符号链接权限和隔离目录的模型认证 |
 | 项目未发现 | 用 `/project scan` 刷新，核对重名、扫描范围、目录权限和 `repos` |
+| 只看到一个分支或读到旧提交 | `/project list` 核对分支。存在 `origin` 时先确认远端提交，管理员发 `/sync` 后重试。未指定分支时读取本地目录 |
 | 原生工具没有出现 | 先看 `/status`。用同一账号在相同工作目录检查 CLI 登录、技能位置、项目授权和 MCP 范围。若命令行也看不到，检查 CLI 配置 |
 | 受控工具没有出现 | 核对群模式、引擎能力、`/env`、技能可见性和 MCP 工具名。飞书还需检查链接和应用身份 |
 | 业务字段仍然打码 | `/whoami` 检查身份来源，核对 `group_mode`、`raw_roles` 和上游返回值 |
