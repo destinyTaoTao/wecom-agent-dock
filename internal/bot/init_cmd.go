@@ -536,7 +536,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 
 	var summary strings.Builder
 	if update != nil && !update.open {
-		return b.contextChangeReply(g, ctxMD, update, true)
+		return b.contextChangeReply(g, ctxMD, update)
 	}
 	summary.WriteString("✅ **本群初始化完成，已开启成员提问**\n")
 	if mode != "" {
@@ -565,7 +565,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		fmt.Fprintf(&summary, "\n%s\n", truncateForLog(b.replyText(notes, true), 400))
 	}
 	if len(prior.Projects) > 0 {
-		summary.WriteString("重新绑定已清空旧会话。\n")
+		summary.WriteString(workspaceUpdateNotice + "\n")
 	}
 	summary.WriteString("\n成员直接 @我 提问。管理员发 `/context` 查看背景，发 `/context 补充一条，重复提交只处理一次` 继续修改。")
 	return summary.String()

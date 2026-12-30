@@ -35,6 +35,14 @@ func recoveryCommand(msg *wecom.IncomingMessage, forceFresh bool, elevatedMode s
 	return ""
 }
 
+// The second line of Session.ContextHash used to contain just the route.
+// Keep its JSON fields so unchanged workspaces can resume across upgrades.
+type sessionMetadata struct {
+	turnRoute
+	Access    string
+	Discovery string `json:",omitempty"`
+}
+
 func (b *Bot) executeTurn(
 	slotCtx context.Context,
 	log *slog.Logger,
@@ -252,18 +260,21 @@ func (b *Bot) executeTurn(
 	// Use the same validated project set for answer recovery, thread reuse
 	// and this turn's tools. A cached name is not a filesystem permission.
 	unbound := g.RepoAlias == "" && g.RepoOriginPath == "" && g.WorktreePath == ""
+	scopedDiscovery := unbound && scopedTurn && msg.ChatType == "group" && caps.SupportsScopedMCP
 	var discovered []string
-	if unbound && scopedTurn && msg.ChatType == "group" && caps.SupportsScopedMCP {
+	if scopedDiscovery {
 		snapshot, _ := b.catalog(cfg, false)
 		discovered = snapshot.readPaths(cfg)
 	}
 	// A delivery retry may survive a model-only reload but must not cross a
 	// grant, group binding, administrator or tool-policy boundary.
-	scopeBytes, err := json.Marshal([]any{
+	permissions := []any{
 		policy, msg.ChatType, isAdmin, adminElevated, authorizationID, trustedGroup,
 		caps.SupportsScopedMCP, caps.SupportsTrustedGroup, sortedStringsCopy(grantedSkills),
+	}
+	scopeBytes, err := json.Marshal(append(permissions,
 		g.DefaultEnv, g.RepoOriginPath, g.WorktreePath, g.Branch, g.Projects, g.RelatedDirs, discovered,
-	})
+	))
 	if err != nil {
 		finish("error", "无法核验当前会话的权限范围。")
 		return
@@ -593,11 +604,7 @@ func (b *Bot) executeTurn(
 		projectNames, projectSummaries = b.projectHints(discovered, msg.Text+"\n"+contextMD, msg.ChatType == "group")
 	}
 
-	// Step B: Smart session lookup (idle TTL + turn-cap rotation).
-	// Git refs are intentionally excluded from boundary so new commits on a
-	// bound branch trigger contextChanged=true without evicting the warm pool
-	// or dropping ThreadID. Only path, security policy, role/access, or skill
-	// delegation changes invalidate boundary.
+	// Keep the personal thread separate from the workspace last seen on it.
 	sessionKey := store.SessionKey(msg.ChatID, msg.UserID, sessionAgent)
 	if elevatedMode == "exec" {
 		// Release before the FIFO admits the next command, never after it starts.
@@ -621,35 +628,47 @@ func (b *Bot) executeTurn(
 	var previous turnRoute
 	sortedRelated := slices.Clone(extraDirs)
 	sort.Strings(sortedRelated)
-	sessionPolicy, _ := json.Marshal([]any{
-		answerScope, workDir, sortedRelated, g.Model,
-		profile.Model, profile.Effort, profile.Variant, access.role, access.raw,
-	})
-	boundary := fmt.Sprintf("%x", sha256.Sum256(sessionPolicy))
+	// Keep the previous exact-scope fingerprint first so an existing thread
+	// can be upgraded in place without trusting a change of permissions.
+	fingerprint := func(scope ...any) string {
+		data, _ := json.Marshal(append(scope, g.Model, profile.Model, profile.Effort, profile.Variant, access.role, access.raw))
+		return fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	workspaceKey := fingerprint(answerScope, workDir, sortedRelated)
+	meta := sessionMetadata{Access: fingerprint(permissions...)}
+	if scopedDiscovery {
+		meta.Discovery = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(sortedRelated, "\x00"))))
+	}
 	role := g.Role
 	if access.role == "dev" || access.role == "qa" || access.role == "pm" {
 		role = access.role
 	}
-	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(refs+"\x00"+strings.Join(projectNames, "\x00")+"\x00"+strings.Join(projectSummaries, "\x00"))))[:16]
-	curBaseHash := boundary + ":" + role + ":" + ctxBundle.Hash
+	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(g.RepoAlias+refs+"\x00"+strings.Join(projectNames, "\x00")+"\x00"+strings.Join(projectSummaries, "\x00"))))[:16]
+	curBaseHash := workspaceKey + ":" + role + ":" + ctxBundle.Hash
 	curHash := curBaseHash + ":" + refsHash
-	if sess != nil && !strings.HasPrefix(sess.ContextHash, boundary+":") {
-		b.engine.EvictSession(sessionKey)
-		sess = nil
-	}
+	workspaceChanged := false
 	if sess != nil && sess.ThreadID != "" {
+		storedHash, raw, _ := strings.Cut(sess.ContextHash, "\n")
+		var last sessionMetadata
+		if raw != "" && json.Unmarshal([]byte(raw), &last) != nil {
+			last = sessionMetadata{}
+		}
+		// Only ordinary questions can follow a rebind. Recovery, elevated
+		// sessions and changes to automatic read access require an exact match.
+		workspaceChanged = !strings.HasPrefix(storedHash, workspaceKey+":")
+		discoveryChanged := last.Discovery != "" && meta.Discovery != "" && last.Discovery != meta.Discovery
+		canFollow := msg.ChatType == "group" && !adminElevated && !resumeOnly && last.Access == meta.Access && !discoveryChanged
 		idleExpired := cfg.Sync.SessionIdleMinutes > 0 &&
 			!msg.HasQuote &&
 			time.Since(time.Unix(sess.LastActiveAt, 0)) > time.Duration(cfg.Sync.SessionIdleMinutes)*time.Minute
-		if !idleExpired && !turnLimitReached(sess, cfg.Sync) {
+		if workspaceChanged && !canFollow {
+			b.engine.EvictSession(sessionKey)
+			sess = nil
+		} else if !idleExpired && !turnLimitReached(sess, cfg.Sync) {
 			threadID = sess.ThreadID
-			storedHash, routeJSON, _ := strings.Cut(sess.ContextHash, "\n")
 			contextChanged = storedHash != curHash
-			sameBase := storedHash == curBaseHash || strings.HasPrefix(storedHash, curBaseHash+":")
-			if sameBase && routeJSON != "" {
-				if json.Unmarshal([]byte(routeJSON), &previous) != nil {
-					previous = turnRoute{}
-				}
+			if storedHash == curBaseHash || strings.HasPrefix(storedHash, curBaseHash+":") {
+				previous = last.turnRoute
 			}
 		} else {
 			log.Info("auto-rotating session for freshness",
@@ -678,6 +697,11 @@ func (b *Bot) executeTurn(
 		// environment is a hint, not a restriction or evidence of a connection.
 		if g.DefaultEnv != "" {
 			activeEnvNote = fmt.Sprintf("群默认环境为 %s。优先按本轮明确指定的环境查询，续问沿用该问题的目标环境。未明确时再参考群默认值。", strings.ToUpper(g.DefaultEnv))
+			if workspaceChanged {
+				activeEnvNote = fmt.Sprintf("群默认环境为 %s。本轮未指定环境时按此默认值查询，不沿用旧环境。", strings.ToUpper(g.DefaultEnv))
+			}
+		} else if workspaceChanged {
+			activeEnvNote = "当前未设置群默认环境。按本轮问题和最新群资料判断，不沿用已取消的默认值。"
 		}
 	} else if scopedTurn {
 		dropEnvVars = mergeDropEnvVars(historicalDropEnvVars, cfg.TrustedDropEnvVars)
@@ -696,15 +720,11 @@ func (b *Bot) executeTurn(
 		turnMCP = rr.MCP
 		name = rr.Skill
 		activeEnvNote = rr.EnvNote
-		// Keep routing metadata in the same atomic session write, including timed-out turns.
-		// Only store canonical server names, skill names, and normalized env IDs.
-		route := turnRoute{
+		meta.turnRoute = turnRoute{
 			Servers:     rr.ScopedServers,
 			MissingEnvs: rr.MissingEnvs,
 			Skill:       name,
 		}
-		raw, _ := json.Marshal(route)
-		curHash += "\n" + string(raw)
 		if name != "" {
 			if content, err := loadTurnSkill(visible[name]); err == nil {
 				currentSkill = content
@@ -739,6 +759,8 @@ func (b *Bot) executeTurn(
 			}
 		}
 	}
+	raw, _ := json.Marshal(meta)
+	curHash += "\n" + string(raw)
 	req := agent.TurnRequest{
 		NativeMode:           nativeMode,
 		ReadOnlyMCP:          turnMCP,

@@ -44,6 +44,27 @@ func nativeSnapshotHarness(t *testing.T, fn func(context.Context, agent.TurnRequ
 	return b, a, repo, g.WorktreePath
 }
 
+func TestNativeSyncKeepsQuestionEnvironment(t *testing.T) {
+	b, a, repo, _ := nativeSnapshotHarness(t, nil)
+	tr := &mockTransport{}
+	sendMsg(b, tr, "room", "group", "admin1", "default", "/env SIT6", "")
+	sendMsg(b, tr, "room", "group", "alice", "first", "只查 SIT3 的订单", "")
+	runGitCmd(t, repo, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "update")
+	rev := runGitCmd(t, repo, "rev-parse", "--short", "HEAD")
+	sendMsg(b, tr, "room", "group", "admin1", "sync", "/sync", "")
+	sendMsg(b, tr, "room", "group", "alice", "next", "再看一下", "")
+	sendMsg(b, tr, "room", "group", "alice", "later", "还有吗", "")
+	calls := a.snapshotCalls()
+	if len(calls) != 3 || calls[1].ThreadID == "" || calls[2].ThreadID != calls[1].ThreadID ||
+		!strings.Contains(calls[1].UserPrompt, rev) || !strings.Contains(calls[1].UserPrompt, "<updated_group_workspace>") ||
+		strings.Contains(calls[2].UserPrompt, "group_workspace") {
+		t.Fatal("expected a single refresh on the existing thread after sync")
+	}
+	if calls[1].PromptInput.ActiveEnvNote != calls[0].PromptInput.ActiveEnvNote {
+		t.Fatal("new code on the same branch should not redirect an ongoing query to the group default")
+	}
+}
+
 func TestNativeCheckoutIsExclusiveAndWaitCanBeStopped(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})

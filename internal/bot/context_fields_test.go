@@ -46,11 +46,19 @@ func TestStructuredContextLifecycle(t *testing.T) {
 	answer = `{"env":"SIT3","docs":[]}`
 	check(admin("/context 把默认环境改成 sit3"), "SIT3")
 	switched := member()
-	if switched.ThreadID != "" || strings.Contains(switched.UserPrompt, "SIT7") {
-		t.Fatal("stale environment or thread")
+	if switched.ThreadID != "member-thread" || strings.Contains(switched.UserPrompt, "SIT7") {
+		t.Fatal("stale environment or lost thread")
 	}
-	check(switched.UserPrompt, "SIT3", link, "检查回调")
+	check(switched.UserPrompt, "updated_group_workspace", "SIT3", link, "检查回调")
+	if next := member(); next.ThreadID != switched.ThreadID || strings.Contains(next.UserPrompt, "group_workspace") {
+		t.Fatal("environment refresh should occur only once")
+	}
 	check(admin("/context rollback"), "SIT7")
+	restored := member()
+	check(restored.UserPrompt, "updated_group_workspace", "SIT7", link)
+	if restored.ThreadID != switched.ThreadID || strings.Contains(restored.UserPrompt, "SIT3") {
+		t.Fatal("rollback must refresh the existing thread")
+	}
 	check(admin("/env SIT8"), "SIT8")
 	answer = `{"requirements":"再次核对金额"}`
 	check(admin("/context 需求改成再次核对金额"), "已更新")
@@ -64,7 +72,7 @@ func TestStructuredContextLifecycle(t *testing.T) {
 	check(admin("/context 补充金额核对"), "已更新")
 	check(admin("/context show"), "SIT7")
 	answer = `{"background":"仅检查回调"}`
-	check(admin("/context 环境改成 sit3"), "SIT3", "新会话")
+	check(admin("/context 环境改成 sit3"), "SIT3", "保留原会话")
 	check(admin("/context show"), "SIT3", "再次核对金额", link)
 	const second = "https://demo.feishu.cn/wiki/ExampleDoc02"
 	answer = `{"docs":["` + second + `"],"env":"SIT7"}`
@@ -109,10 +117,17 @@ func TestContextProjectAddUsesCurrentBindings(t *testing.T) {
 	if p := admin("/project add orders release"); !strings.Contains(p, "已绑定") {
 		t.Fatal(p)
 	}
-	if s, err := b.store.GetSession("draft", "member", "claude"); err != nil || s != nil {
-		t.Fatal("old session survived an explicit addition")
+	if s, err := b.store.GetSession("draft", "member", "claude"); err != nil || s == nil || s.ThreadID != "member-thread" {
+		t.Fatal("explicit addition lost the previous session")
 	}
 	send("member", "对比退款流程")
+	send("member", "还有呢")
+	calls := a.snapshotCalls()
+	if len(calls) != 3 || calls[1].ThreadID != "member-thread" || len(calls[1].ExtraDirs) != 1 ||
+		!strings.Contains(calls[1].UserPrompt, "<updated_group_workspace>") || !strings.Contains(calls[1].UserPrompt, calls[1].ExtraDirs[0]) ||
+		calls[2].ThreadID != "member-thread" || strings.Contains(calls[2].UserPrompt, "group_workspace") {
+		t.Fatal("expected new branch directory once on the original thread")
+	}
 	for _, s := range []string{admin("/context show"), admin("/status"), a.snapshotCalls()[1].PromptInput.ContextMD} {
 		if !strings.Contains(s, "main") || !strings.Contains(s, "release") || !strings.Contains(s, "退款联调说明") {
 			t.Fatal(s)

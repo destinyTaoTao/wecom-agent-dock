@@ -100,6 +100,7 @@ func (b *Bot) saveContext(g *store.Group, text string, prior *store.ContextRevis
 	expected := ""
 	if prior != nil {
 		expected = prior.Text
+		replace = replace || prior.Env != g.DefaultEnv
 	}
 	return b.ws.CommitContextIfCurrent(g.ChatID, text, &expected, func(hash string) error {
 		g.ContextHash = hash
@@ -438,19 +439,13 @@ func (b *Bot) contextPreview(v store.ContextRevision, limit int) string {
 	return contextSettings(v) + "\n" + truncateForLog(notes, limit)
 }
 
-func (b *Bot) contextChangeReply(g *store.Group, text string, d *contextUpdate, rebind bool) string {
+func (b *Bot) contextChangeReply(g *store.Group, text string, d *contextUpdate) string {
 	title, hint := "✅ 群背景已更新。", "发 `/context history` 查看历史。"
 	if d.rollback {
 		title = "✅ 群设置已恢复。"
 		hint = "回滚前的版本已排到第 1 位。再次恢复前请用 `/context history` 查看最新编号。"
 	}
-	if rebind {
-		title += "重新绑定已清空旧会话。"
-	} else if g.DefaultEnv != d.prior.Env {
-		title += "默认环境已变化，下轮使用新会话。"
-	} else {
-		title += "保留原会话，下次提问使用最新背景。"
-	}
+	title += workspaceUpdateNotice
 	if !g.Enabled {
 		title += "发 /on 开启成员提问。"
 	}
@@ -489,7 +484,7 @@ func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, 
 		return "保存失败，请重新检查群背景。"
 	}
 	if !d.open {
-		return b.contextChangeReply(g, text, d, false)
+		return b.contextChangeReply(g, text, d)
 	}
 	reply := "✅ 本群初始化完成，已开启成员提问。"
 	if mode != "" {
@@ -524,7 +519,7 @@ func (b *Bot) contextHistory(ctx context.Context, msg *wecom.IncomingMessage, ac
 			settings := strings.ReplaceAll(contextSettings(v), "\n", " · ")
 			fmt.Fprintf(&output, "\n\n%d. %s · %s\n%s", i+1, time.Unix(v.At, 0).Format("01-02 15:04:05"), truncateForLog(settings, 140), truncateForLog(strings.Join(strings.Fields(notes), " "), 100))
 		}
-		output.WriteString("\n\n发 `/context rollback` 恢复上一版，或在后面加编号。项目或分支改变时会清空旧会话。")
+		output.WriteString("\n\n发 `/context rollback` 恢复上一版，或在后面加编号。" + workspaceUpdateNotice)
 		return output.String()
 	}
 	if arg == "" {

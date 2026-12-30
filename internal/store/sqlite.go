@@ -473,9 +473,10 @@ func (s *Store) ListGroups() ([]*Group, error) {
 
 func (s *Store) UpsertGroup(g *Group) error { return s.SaveGroup(g, false) }
 
-// SaveGroup makes project changes and session invalidation indivisible.
-func (s *Store) SaveGroup(g *Group, clear bool) error {
-	return s.SaveGroupWithRevision(g, clear, nil)
+// Archive answers from the previous workspace atomically with the new
+// settings. Personal threads keep their last seen context until the next turn.
+func (s *Store) SaveGroup(g *Group, archiveAnswers bool) error {
+	return s.SaveGroupWithRevision(g, archiveAnswers, nil)
 }
 
 // A revision deliberately excludes the access list, privileges, threads and
@@ -496,7 +497,7 @@ func (s *Store) ContextHistory(chat string) ([]ContextRevision, error) {
 	return versions, err
 }
 
-func (s *Store) SaveGroupWithRevision(g *Group, clear bool, prior *ContextRevision) error {
+func (s *Store) SaveGroupWithRevision(g *Group, archiveAnswers bool, prior *ContextRevision) error {
 	now := time.Now().Unix()
 	if g.CreatedAt == 0 {
 		g.CreatedAt = now
@@ -579,8 +580,8 @@ func (s *Store) SaveGroupWithRevision(g *Group, clear bool, prior *ContextRevisi
 			return err
 		}
 	}
-	if clear {
-		for _, q := range []string{"DELETE FROM sessions WHERE chat_id=?", "DELETE FROM turn_recovery WHERE chat_id=?", "INSERT OR IGNORE INTO archived_reply_ids SELECT stream_id FROM recent_replies WHERE chat_id=?"} {
+	if archiveAnswers {
+		for _, q := range []string{"DELETE FROM turn_recovery WHERE chat_id=?", "INSERT OR IGNORE INTO archived_reply_ids SELECT stream_id FROM recent_replies WHERE chat_id=?"} {
 			if _, err = tx.Exec(q, g.ChatID); err != nil {
 				return err
 			}

@@ -146,11 +146,11 @@ concurrency:
   max_warm_sessions: 5        # Claude Code 常驻会话上限，0 关闭
   warm_idle_minutes: 10       # 热会话空闲自动回收时间（分钟）
 
-# Git worktree 自动同步、会话新鲜度与定期清理
+# Git worktree 自动同步、会话轮换与定期清理
 sync:
   ttl_minutes: 5              # 超过 5 分钟未同步时，提问前自动静默拉取群绑定分支最新代码
-  session_idle_minutes: 120   # 超过 120 分钟无追问自动开启干净新会话（引用历史消息除外），避免旧上下文拖慢速度
-  session_max_turns: 20       # 同一会话达到 20 轮自动轮换新会话，防止上下文无限膨胀
+  session_idle_minutes: 0     # 默认不按空闲时间轮换。设为 120 时，空闲超过 120 分钟后开启新会话（引用消息除外）
+  session_max_turns: 0        # 默认不按轮数轮换。设为 20 时，同一会话满 20 轮后下一问开启新会话
   cleanup_tmp_days: 7         # 自动清理超过 7 天的临时截图/附件
   cleanup_session_days: 14    # 自动清理超过 14 天未活跃的冷门会话记录
 

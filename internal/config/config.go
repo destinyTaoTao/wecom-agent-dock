@@ -35,8 +35,8 @@ const (
 	DefaultCleanupSessDays         = 14
 	DefaultProgressInterval        = 12
 	DefaultBackgroundAfter         = 300
-	DefaultSessionIdleMins         = 120
-	DefaultSessionMaxTurns         = 20
+	DefaultSessionIdleMins         = 0
+	DefaultSessionMaxTurns         = 0
 	DefaultMentionMode             = "always"
 	DefaultMaxWarmSessions         = 5
 	DefaultWarmIdleMinutes         = 10

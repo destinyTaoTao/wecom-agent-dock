@@ -107,6 +107,8 @@ func (b *Bot) cancelRoom(chat string) {
 	b.engine.EvictChat(chat)
 }
 
+const workspaceUpdateNotice = "保留原会话，下次提问自动带上最新设置。"
+
 func (b *Bot) replaceWorkspace(g *store.Group) error {
 	g.Epoch++
 	if err := b.store.SaveGroup(g, true); err != nil {
@@ -349,7 +351,7 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		return "保存绑定失败：" + err.Error()
 	}
 	room.mu.Unlock()
-	reply := fmt.Sprintf("已绑定 %s @ %s (%s)，旧会话已清空。\n%s", alias, branch, info.Commit, contextSettings(contextRevision(cfg, g, "")))
+	reply := fmt.Sprintf("已绑定 %s @ %s (%s)。%s\n%s", alias, branch, info.Commit, workspaceUpdateNotice, contextSettings(contextRevision(cfg, g, "")))
 	if !g.Enabled {
 		reply += "\n发 /on 开启成员提问。"
 	}

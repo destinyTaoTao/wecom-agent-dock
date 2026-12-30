@@ -29,6 +29,28 @@ func TestIndependentTurnTimeoutDefaults(t *testing.T) {
 	}
 }
 
+func TestSessionRotationIsOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		raw         string
+		idle, turns int
+	}{
+		{"{}", 0, 0},
+		{"sync: {ttl_minutes: 5}", 0, 0},
+		{"sync: {session_idle_minutes: 0, session_max_turns: 0}", 0, 0},
+		{"sync: {session_idle_minutes: 30}", 30, 0},
+		{"sync: {session_max_turns: 8}", 0, 8},
+		{"sync: {session_idle_minutes: 120, session_max_turns: 20}", 120, 20},
+	} {
+		cfg, err := Parse([]byte(tc.raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Sync.SessionIdleMinutes != tc.idle || cfg.Sync.SessionMaxTurns != tc.turns || cfg.Sync.CleanupSessionDays != 14 {
+			t.Errorf("wrong session settings for %q: %+v", tc.raw, cfg.Sync)
+		}
+	}
+}
+
 func TestNegativeTimeoutRejectedAfterDefaults(t *testing.T) {
 	for _, field := range []string{"queue_timeout_seconds", "turn_timeout_seconds"} {
 		cfg, err := Parse([]byte("concurrency: {" + field + ": -1}"))

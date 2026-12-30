@@ -203,6 +203,7 @@ func BuildUserPrompt(in PromptInput) string {
 		b.WriteString("<" + tag + ">\n")
 		b.WriteString("当前时间：" + time.Now().Format("2006-01-02 15:04:05") + "\n")
 		if in.IsResume && in.ContextChanged {
+			b.WriteString("以下是最新群资料，替换旧设置。沿用对话思路，以本轮项目、分支、目录、环境和实际可用工具为准，已移除的设置不再沿用。涉及旧结论时按当前条件重新核实。\n")
 			b.WriteString("最新回复视角：" + rolePerspectiveLine(in.Role) + "\n")
 		}
 		if in.WorkDir != "" {

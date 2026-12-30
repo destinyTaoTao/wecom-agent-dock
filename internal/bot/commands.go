@@ -452,11 +452,12 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	out.WriteString("\n**项目和引擎**\n")
 	if isGroup {
 		out.WriteString("- `/init` 开群，`/init orders main` 绑定分支，`/init template` 看多项目示例\n")
-		out.WriteString("- 多分支可发 `/init 绑定 orders 的 main 和 dev 分支`。重新绑定会清空本群旧会话\n")
+		out.WriteString("- 多分支可发 `/init 绑定 orders 的 main 和 dev 分支`。换分支可发 `/context 把 orders 的 dev 换成 release`\n")
 		out.WriteString("- 让 AI 整理并开群可发 `/init ai 本群负责退款联调，绑定 orders 的 main 分支`\n")
-		out.WriteString("- `/context 补充验收要求，重复申请只能退款一次` 校验通过后直接保存。只改背景保留会话\n")
+		out.WriteString("- `/context 补充验收要求，重复申请只能退款一次` 校验通过后直接保存\n")
 		out.WriteString("- `/context` 看项目、环境、迭代需求和飞书链接，`/context show` 看全文\n")
-		out.WriteString("- `/context 默认环境改为 SIT3` 改环境。环境变化后，下轮使用新会话\n")
+		out.WriteString("- `/context 默认环境改为 SIT3` 或 `/env SIT3` 改环境\n")
+		out.WriteString("- 修改背景、环境、项目或分支后，" + workspaceUpdateNotice + "\n")
 		out.WriteString("- 先用 `/context history` 查最新编号，`/context rollback 1` 直接恢复上一版\n")
 	}
 	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
@@ -767,31 +768,34 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 		return fmt.Sprintf("🌐 当前群默认测试环境：`%s`（提问未写环境时将按配置挂载对应的只读 MCP）。\n切换发 `/env <env>`，清空发 `/env clear`。", strings.ToUpper(g.DefaultEnv))
 	}
 	low := strings.ToLower(arg)
-	if low == "clear" || low == "reset" || low == "none" || low == "清除" || low == "重置" || low == "取消" {
-		g.DefaultEnv = ""
-		if err := b.store.UpsertGroup(g); err != nil {
-			return "清空默认环境失败：" + err.Error()
+	norm := ""
+	switch low {
+	case "clear", "reset", "none", "清除", "重置", "取消":
+	default:
+		norm = environmentKey(cfg, arg)
+		if native && norm == "" {
+			norm = nativeEnvironmentName(arg)
+			if norm == "" {
+				return "请填写一个环境名，例如 /env staging 或 /env SIT3。"
+			}
 		}
-		return "✅ 已清空本群默认环境。后续按问题、群背景或分支匹配环境。环境变化后将开启新会话。"
-	}
-	norm := environmentKey(cfg, arg)
-	if native && norm == "" {
-		norm = nativeEnvironmentName(arg)
 		if norm == "" {
-			return "请填写一个环境名，例如 /env staging 或 /env SIT3。"
+			return "无效环境。请填写 read_only_mcp.scopes 中的环境名、别名或 SIT 编号。清空发 `/env clear`。"
+		}
+	}
+	if g.DefaultEnv != norm {
+		g.DefaultEnv = norm
+		if err := b.replaceWorkspace(g); err != nil {
+			return "保存默认环境失败：" + err.Error()
 		}
 	}
 	if norm == "" {
-		return "无效环境。请填写 read_only_mcp.scopes 中的环境名、别名或 SIT 编号。清空发 `/env clear`。"
-	}
-	g.DefaultEnv = norm
-	if err := b.store.UpsertGroup(g); err != nil {
-		return "保存默认环境失败：" + err.Error()
+		return "✅ 已清空本群默认环境。后续按问题、群背景或分支匹配环境。" + workspaceUpdateNotice
 	}
 	if native {
-		return fmt.Sprintf("✅ 本群默认环境已设为 %s。环境变化后将开启新会话，实际连接由 CLI 决定。", strings.ToUpper(norm))
+		return fmt.Sprintf("✅ 本群默认环境已设为 %s，实际连接由 CLI 决定。", strings.ToUpper(norm)) + workspaceUpdateNotice
 	}
-	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`。环境变化后将开启新会话，按配置挂载对应的只读 MCP。", strings.ToUpper(norm))
+	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`，按配置挂载对应的只读 MCP。", strings.ToUpper(norm)) + workspaceUpdateNotice
 }
 
 func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, []store.Project) {
@@ -814,7 +818,7 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 		if err := b.replaceWorkspace(g); err != nil {
 			return "保存目录失败：" + err.Error(), nil
 		}
-		return fmt.Sprintf("✅ 已重置工作目录，恢复默认按需查找 `%s`。", b.resolveGroupWorkDir(g)), previous
+		return fmt.Sprintf("✅ 已重置工作目录，恢复默认按需查找 `%s`。", b.resolveGroupWorkDir(g)) + workspaceUpdateNotice, previous
 	}
 
 	tokens := strings.FieldsFunc(arg, func(r rune) bool {
@@ -861,7 +865,7 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 	if err := b.replaceWorkspace(g); err != nil {
 		return "保存目录失败：" + err.Error(), nil
 	}
-	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个），下次提问开启新会话。", dirs[0], len(g.RelatedDirs)), previous
+	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个）。", dirs[0], len(g.RelatedDirs)) + workspaceUpdateNotice, previous
 }
 
 func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, arg string, allow bool) string {

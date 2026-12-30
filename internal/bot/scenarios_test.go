@@ -299,7 +299,7 @@ func TestScenarioCrossGroupAndBranchSwitchIsolation(t *testing.T) {
 		t.Fatalf("CROSS-GROUP LEAK: Group B mounted Group A's SIT3 MCP")
 	}
 
-	// Now Group A switches directory/branch via /dir beta -> old sessions, recovery & recent replies must be archived/isolated!
+	// Switching /dir keeps personal threads, but never shares one with a new member.
 	sendMsg(b, tr, "chat-A", "group", "admin1", "cg6", "/dir beta", "")
 	sendMsg(b, tr, "chat-A", "group", "bob", "cg7", "再看下 ORD20261223888", "群内排查结论：订单 ORD20261223888 命中风控规则 R-901")
 	calls = adp.snapshotCalls()
@@ -310,7 +310,120 @@ func TestScenarioCrossGroupAndBranchSwitchIsolation(t *testing.T) {
 		t.Fatalf("BRANCH-SWITCH LEAK: pre-switch reply leaked after /dir switch: %q", calls[2].PromptInput.RelatedGroupQA)
 	}
 	if calls[2].ThreadID != "" {
-		t.Fatalf("BRANCH-SWITCH LEAK: old thread survived /dir switch: %q", calls[2].ThreadID)
+		t.Fatalf("Bob inherited an unrelated thread: %q", calls[2].ThreadID)
+	}
+}
+
+func TestEnvironmentRefreshAcrossUpgrade(t *testing.T) {
+	b, a, tr := newScenarioHarness(t, nil)
+	sendMsg(b, tr, "room", "group", "admin1", "init", "/init", "")
+	sendMsg(b, tr, "room", "group", "admin1", "default", "/env SIT6", "")
+	sendMsg(b, tr, "room", "group", "alice", "first", "查一下 SIT3 的订单表", "")
+	s, err := b.store.GetSession("room", "alice", "claude")
+	if err != nil || s == nil {
+		t.Fatal("missing session", err)
+	}
+	// Older records contain only the exact workspace fingerprint and route.
+	hash, _, _ := strings.Cut(s.ContextHash, "\n")
+	s.ContextHash = hash + "\n" + `{"Servers":["toolbox-sit3"]}`
+	s.TurnCount = 20
+	if err := b.store.SaveSession(s); err != nil {
+		t.Fatal(err)
+	}
+	sendMsg(b, tr, "room", "group", "alice", "next", "再查一下这个表的状态字段", "")
+	calls := a.snapshotCalls()
+	if len(calls) != 2 || calls[1].ThreadID != s.ThreadID || calls[1].PromptInput.ContextChanged {
+		t.Fatal("unchanged legacy workspace lost the thread or was unnecessarily resent")
+	}
+	if _, ok := calls[1].ReadOnlyMCP["toolbox-sit3"]; !ok {
+		t.Fatal("upgrade lost the explicitly selected environment")
+	}
+	sendMsg(b, tr, "room", "group", "admin1", "change", "/env SIT2", "")
+	sendMsg(b, tr, "room", "group", "alice", "after", "再查一下这个表的状态字段", "")
+	calls = a.snapshotCalls()
+	if len(calls) != 3 || calls[2].ThreadID != s.ThreadID || !calls[2].PromptInput.ContextChanged || !strings.Contains(calls[2].UserPrompt, "SIT2") {
+		t.Fatal("upgraded thread failed to follow the new default")
+	}
+	if _, ok := calls[2].ReadOnlyMCP["toolbox-sit3"]; ok {
+		t.Fatal("previous route survived the change of default environment")
+	}
+}
+
+func TestChangingWorkspaceKeepsEachMembersThread(t *testing.T) {
+	for _, mode := range []string{"trusted", "native-full"} {
+		t.Run(mode, func(t *testing.T) {
+			alpha, beta := t.TempDir(), t.TempDir()
+			b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+				c.GroupMode = mode
+				c.Repos = map[string]string{"alpha": alpha, "beta": beta}
+			})
+			seq := 0
+			send := func(user, text string) string {
+				seq++
+				sendMsg(b, tr, "chat", "group", user, fmt.Sprint(seq), text, "")
+				return tr.latest()
+			}
+			ask := func(user, text string) agent.TurnRequest {
+				t.Helper()
+				n := len(a.snapshotCalls())
+				reply := send(user, text)
+				calls := a.snapshotCalls()
+				if len(calls) != n+1 {
+					t.Fatalf("expected one agent call for %q, got %s", text, reply)
+				}
+				return calls[n]
+			}
+			send("admin1", "/init alpha -- 退款联调")
+			send("admin1", "/env SIT3")
+			threads := make(map[string]string)
+			for _, user := range []string{"alice", "bob"} {
+				first := ask(user, "查一下订单表")
+				if first.WorkDir != alpha || first.ThreadID != "" || !strings.Contains(first.UserPrompt, "<group_workspace>") {
+					t.Fatal("incorrect initial workspace")
+				}
+				threads[user] = "tid-" + first.SessionKey
+			}
+			send("admin1", "/env SIT6")
+			if strings.Contains(send("alice", "/last"), "ok:") {
+				t.Fatal("replayed an answer from a different environment")
+			}
+			send("alice", "/continue")
+			if len(a.snapshotCalls()) != 2 {
+				t.Fatal("automatically resumed an old task in a new environment")
+			}
+			env := ask("alice", "再看看呢")
+			if env.ThreadID != threads["alice"] || !strings.Contains(env.UserPrompt, "<updated_group_workspace>") ||
+				!strings.Contains(env.UserPrompt, "SIT6") || strings.Contains(env.UserPrompt, "SIT3") {
+				t.Fatal("environment was not refreshed on the existing thread")
+			}
+			if mode == "trusted" {
+				_, old := env.ReadOnlyMCP["toolbox-sit3"]
+				if _, current := env.ReadOnlyMCP["toolbox-sit6"]; old || !current {
+					t.Fatal("continued using the previous environment's tools")
+				}
+			}
+			send("admin1", "/dir beta")
+			for _, user := range []string{"alice", "bob"} {
+				refreshed := ask(user, "继续查订单")
+				if refreshed.ThreadID != threads[user] || refreshed.WorkDir != beta ||
+					!strings.Contains(refreshed.UserPrompt, "<updated_group_workspace>") ||
+					!strings.Contains(refreshed.UserPrompt, beta) || strings.Contains(refreshed.UserPrompt, alpha) ||
+					!strings.Contains(refreshed.UserPrompt, "SIT6") {
+					t.Fatalf("incorrect workspace or thread after rebind for %s", user)
+				}
+				next := ask(user, "还有吗")
+				if next.ThreadID != threads[user] || strings.Contains(next.UserPrompt, "group_workspace") {
+					t.Fatal("repeated or dropped the workspace")
+				}
+			}
+			fresh := ask("alice", "/new 检查当前订单")
+			if fresh.ThreadID != "" || !strings.Contains(fresh.UserPrompt, "<group_workspace>") || !strings.Contains(fresh.UserPrompt, beta) {
+				t.Fatal("/new should start fresh with current settings")
+			}
+			if r := ask("bob", "再看下"); r.ThreadID != threads["bob"] || strings.Contains(r.UserPrompt, "group_workspace") {
+				t.Fatal("/new affected another member")
+			}
+		})
 	}
 }
 

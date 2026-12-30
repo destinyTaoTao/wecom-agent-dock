@@ -104,8 +104,16 @@ func TestContextUpdateInitEditAndRollback(t *testing.T) {
 	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.DefaultEnv != "sit6" || len(projects(g)) != 1 || g.Branch != "dev" {
 		t.Fatalf("binding not applied: %+v %v", g, err)
 	}
-	if s, err := b.store.GetSession("draft", "member", "claude"); err != nil || s != nil {
-		t.Fatal("project replacement kept old session")
+	if s, err := b.store.GetSession("draft", "member", "claude"); err != nil || s == nil || s.ThreadID != "member-thread" {
+		t.Fatal("project replacement lost the member session")
+	}
+	send("member", "继续查询")
+	calls = a.snapshotCalls()
+	rebound := calls[len(calls)-1]
+	if rebound.ThreadID != "member-thread" || rebound.WorkDir != bound[1].Dir || len(rebound.ExtraDirs) != 0 ||
+		!strings.Contains(rebound.UserPrompt, "<updated_group_workspace>") || strings.Contains(rebound.UserPrompt, bound[0].Dir) ||
+		!strings.Contains(rebound.UserPrompt, "SIT6") || strings.Contains(rebound.UserPrompt, "SIT3") {
+		t.Fatal("new project scope was not delivered to the correct thread")
 	}
 	admin("/off")
 	admin("/role qa")
@@ -116,7 +124,7 @@ func TestContextUpdateInitEditAndRollback(t *testing.T) {
 	if err != nil || g == nil || g.Enabled || g.Role != "qa" || !slices.Equal(projects(g), bound) || g.DefaultEnv != "sit3" || b.ws.ReadContext("draft") != original {
 		t.Fatalf("bad restored group %+v %v", g, err)
 	}
-	if len(a.snapshotCalls()) != 5 {
+	if len(a.snapshotCalls()) != 6 {
 		t.Fatal("fixed grammar or rollback unexpectedly invoked the model")
 	}
 }
@@ -245,7 +253,7 @@ func TestContextBranchSwitchKeepsEnvironment(t *testing.T) {
 	if err != nil || g == nil || g.DefaultEnv != "sit3" || len(projects(g)) != 3 || projects(g)[2].Branch != "main" {
 		t.Fatalf("branch-only change lost environment: %+v %v", g, err)
 	}
-	if !strings.Contains(reply, "pay@main") || !strings.Contains(reply, "SIT3") || !strings.Contains(reply, "旧会话") {
+	if !strings.Contains(reply, "pay@main") || !strings.Contains(reply, "SIT3") || !strings.Contains(reply, "保留原会话") {
 		t.Fatal(reply)
 	}
 	answer = `{"background":"退款到账","projects":["orders@main","orders@dev","pay@release/2.0"],"env":"clear"}`

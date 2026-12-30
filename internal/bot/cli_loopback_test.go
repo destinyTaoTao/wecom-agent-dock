@@ -72,6 +72,10 @@ func testGatewayInstalledCLIs(t *testing.T, mode string) {
 			if prev != "" && !strings.Contains(body, "answer-"+prev) {
 				t.Errorf("lost previous answer in %s", tag)
 			}
+			if mode == "native-full" && (tag == "A2" || tag == "C3") &&
+				(!strings.Contains(body, "updated_group_workspace") || !strings.Contains(body, "orchid-next") || !strings.Contains(body, "SIT6")) {
+				t.Errorf("missing updated workspace on resumed %s", tag)
+			}
 			if tag == "A1" && strings.Contains(body, "answer-C1") {
 				t.Error("cross-engine thread leak")
 			}
@@ -116,6 +120,13 @@ func testGatewayInstalledCLIs(t *testing.T, mode string) {
 	await("switch", "claude")
 	send("A1", "reader", "排查 fixture-A1")
 	await("A1", "answer-A1")
+	if mode == "native-full" {
+		awaitGatewayDelivery(t, b, 3)
+		send("dir", "owner", "/dir orchid-next")
+		await("dir", "已绑定工作目录")
+		send("env", "owner", "/env SIT6")
+		await("env", "SIT6")
+	}
 	send("A2", "reader", "继续核对 fixture-A2")
 	await("A2", "answer-A2")
 	send("reset", "owner", "/agent default")
@@ -236,6 +247,13 @@ func installedGateway(t *testing.T, endpoint, mode string) (*Bot, func() wecom.F
 	t.Cleanup(gateway.Close)
 	b, _, _ := fixture(t)
 	b.cfg.GroupMode = mode
+	if mode == "native-full" {
+		next := filepath.Join(home, "orchid-next")
+		if err := os.Mkdir(next, 0700); err != nil {
+			t.Fatal(err)
+		}
+		b.cfg.Repos = map[string]string{"orchid-next": next}
+	}
 	b.cfg.Agents.Codex.Binary = bin
 	b.cfg.Agents.Claude.Model = "claude-sonnet-4-5"
 	b.cfg.Bots = []config.BotConfig{{Name: "main", BotID: "fixture-bot", BotSecret: "loopback-only", DefaultAgent: "codex", WSURL: "ws" + strings.TrimPrefix(gateway.URL, "http")}}
