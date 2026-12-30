@@ -545,7 +545,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("- `/context append <text>` 补背景，引用消息发 `/doc save <name>` 归档，`/pin` 收录到 FAQ\n")
 		out.WriteString("- `/review` 看反馈，`/review show <id>` 看问答，`/review pin <id>` 收录核实过的结论\n")
 		out.WriteString("- `/on` 开群，`/off` 关群，`/allow list` 看名单。首次 `/allow <userid>` 开启白名单，名单外的普通成员无法提问\n")
-		out.WriteString("- `/deny <userid>` 禁止提问，`/unblock <userid>` 仅解除黑名单，`/allow all` 清空黑白名单。" + memberIDHint + "\n")
+		out.WriteString("- `/deny <userid>` 禁止提问，`/unblock <userid>` 仅解除黑名单，`/allow all` 按提示确认后清空黑白名单。" + memberIDHint + "\n")
 		out.WriteString("- `/reset <userid>` 重置指定成员，`/reset all` 按提示确认后清空全群会话，`/stop all` 停止本群任务\n")
 		out.WriteString("- `/status` 可能显示工作目录和名单，请注意群内可见范围\n")
 		out.WriteString("\n**授权与接管**（仅限文字直发）\n")
@@ -918,7 +918,7 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个）。", dirs[0], len(g.RelatedDirs)) + workspaceSwitchNotice(msg.ChatType), previous
 }
 
-const accessListHint = "首次 `/allow <userid>` 会开启白名单，名单外的普通成员无法提问。仅解除黑名单用 `/unblock <userid>`。`/allow all` 会清空黑白名单。"
+const accessListHint = "首次 `/allow <userid>` 会开启白名单，名单外的普通成员无法提问。仅解除黑名单用 `/unblock <userid>`。`/allow all` 按提示确认后清空黑白名单。"
 
 func formatAccessList(g *store.Group) string {
 	mode := "开放（黑名单除外）"
@@ -978,11 +978,11 @@ func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, cmd parsedCmd)
 		return formatAccessList(g)
 	}
 	if reset {
-		if len(g.BlockedUsers) > 0 && !confirmed {
-			return fmt.Sprintf("⚠️ 黑名单中有 %d 人。清空黑白名单会同时解除对他们的限制。本次未修改。请先用 `/allow list` 核对，确定全部清空再发 `/allow all confirm`。", len(g.BlockedUsers))
-		}
 		if !g.Allowlist && len(g.AllowedUsers)+len(g.BlockedUsers) == 0 {
 			return "本群未限制成员名单，无需清空。"
+		}
+		if !confirmed {
+			return fmt.Sprintf("⚠️ 白名单 %d 人，黑名单 %d 人。全部清空后，本群开启时所有通过机器人准入的成员均可提问。本次未修改。请先用 `/allow list` 核对，确定全部清空再发 `/allow all confirm`。", len(g.AllowedUsers), len(g.BlockedUsers))
 		}
 		g.Allowlist = false
 		g.AllowedUsers = nil
@@ -1054,8 +1054,7 @@ func (b *Bot) handleResetCommand(msg *wecom.IncomingMessage, arg string, isAdmin
 		return "这会停止本群所有任务并清空所有成员会话。本次未执行，确认后请发 `/reset all confirm`。"
 	}
 	if strings.EqualFold(target, "all confirm") {
-		b.sched.CancelChat(msg.ChatID)
-		b.engine.EvictChat(msg.ChatID)
+		b.cancelRoom(msg.ChatID)
 		n, err := b.store.DeleteChatSessions(msg.ChatID)
 		if err != nil {
 			return "重置失败：" + err.Error()
@@ -1076,7 +1075,7 @@ func (b *Bot) handleResetCommand(msg *wecom.IncomingMessage, arg string, isAdmin
 }
 
 func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin bool) string {
-	target := strings.TrimPrefix(strings.TrimSpace(arg), "@")
+	target := strings.TrimSpace(arg)
 	room := b.room(msg.ChatID)
 	if target == "" {
 		n := b.sched.CancelUser(msg.ChatID, msg.UserID) + room.cancelSync(msg.UserID)
@@ -1089,10 +1088,17 @@ func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin 
 	if !isAdmin {
 		return "🔒 普通成员仅可停止自己的任务，请直接发送 `/stop`。"
 	}
+	if msg.ChatType != "group" {
+		return "私聊中请直接发送 `/stop` 停止自己的任务。管理群任务请在目标群中操作。"
+	}
 	if strings.EqualFold(target, "all") {
 		n := b.sched.CancelChat(msg.ChatID) + room.cancelSync("")
 		b.engine.EvictChat(msg.ChatID)
 		return fmt.Sprintf("⏹️ 已请求停止本群全部 %d 个在途或排队任务。", n)
+	}
+	target, problem := b.groupMemberTarget(msg.ChatID, target)
+	if problem != "" {
+		return problem
 	}
 	n := b.sched.CancelUser(msg.ChatID, target) + room.cancelSync(target)
 	b.engine.EvictUser(msg.ChatID, target)

@@ -65,7 +65,12 @@ func TestGroupAccessTargetsAndConfirmation(t *testing.T) {
 	if !g.Allowlist || !b.allowGroupMember(g, "list") || !b.allowGroupMember(g, "all") {
 		t.Fatal("literal IDs conflicted with commands")
 	}
-	check(admin("/allow all"), "已清空")
+	check(admin("/allow all"), "白名单", "/allow all confirm")
+	if after, _ := b.store.GetGroup("room"); !reflect.DeepEqual(g, after) {
+		t.Fatal("unconfirmed reset cleared a whitelist without a blacklist")
+	}
+	check(admin("/allow all confirm"), "已清空")
+	check(admin("/allow all"), "无需清空")
 	if len(a.snapshotCalls()) != 0 {
 		t.Fatal("membership commands invoked model")
 	}

@@ -876,7 +876,13 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		return
 	}
 
-	g, err := b.store.GetGroup(msg.ChatID)
+	var g *store.Group
+	var releaseMember func()
+	if isGroup && !isAdmin {
+		g, ctx, releaseMember, err = b.admitGroupTurn(ctx, msg.ChatID, msg.UserID)
+	} else {
+		g, err = b.store.GetGroup(msg.ChatID)
+	}
 	if err != nil {
 		log.Error("load group failed", "err", err)
 		b.quickReply(ctx, tr, msg.ReplyCtx, "系统状态读取异常，请稍后重试。")
@@ -892,10 +898,11 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群机器人已关闭，仅管理员可用。")
 			return
 		}
-		if !b.allowGroupMember(g, msg.UserID) {
+		if releaseMember == nil {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "🔒 当前群未向你开放提问权限，请联系管理员。")
 			return
 		}
+		defer releaseMember()
 	}
 
 	if g == nil {
@@ -983,7 +990,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		func(pos int) {
 			admitted = true
 			if !adminElevated && msg.HasMedia() && msg.Text == "" && !msg.HasQuote && cfg.Concurrency.MergeWindowMS > 0 {
-				batch = &pendingMedia{epoch: g.Epoch, ready: make(chan struct{}), until: time.Now().Add(time.Duration(cfg.Concurrency.MergeWindowMS) * time.Millisecond)}
+				batch = &pendingMedia{ctx: ctx, epoch: g.Epoch, ready: make(chan struct{}), until: time.Now().Add(time.Duration(cfg.Concurrency.MergeWindowMS) * time.Millisecond)}
 				b.batches.Store(batchKey, batch)
 			}
 			msg.Admitted()
@@ -1207,6 +1214,7 @@ func truncateForLog(s string, maxRunes int) string {
 }
 
 type pendingMedia struct {
+	ctx    context.Context
 	epoch  int64
 	until  time.Time
 	mu     sync.Mutex
@@ -1218,7 +1226,7 @@ type pendingMedia struct {
 func (p *pendingMedia) offer(text string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || p.text != "" || time.Now().After(p.until) {
+	if p.closed || p.ctx.Err() != nil || p.text != "" || time.Now().After(p.until) {
 		return false
 	}
 	p.text = text

@@ -199,6 +199,7 @@ func (w *setupWizard) readProfile(c *config.Config, name string, initial bool) (
 		}
 	} else {
 		fmt.Fprintln(w.out, "未覆盖时由原生 CLI 按运行账号和当前环境选择。候选不会自动保存。")
+		fmt.Fprintln(w.out, "AI 整理使用隔离会话，不会自动带入原生 CLI 的第三方供应商配置。")
 	}
 	hints := agent.LocalModelHints(c, name)
 	fields := []string{"model"}

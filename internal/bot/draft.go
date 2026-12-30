@@ -40,6 +40,16 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 			failure = slot.Err()
 		}
 	})
+	if errors.Is(err, context.Canceled) || errors.Is(failure, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return "", errors.New("整理已停止")
+	}
+	if err == nil && ctx.Err() == nil && failure != nil && current() {
+		hint := agent.DraftFailureHint(failure)
+		if hint == "" {
+			hint = "请检查运行账号的隔离会话登录、模型和 CLI 版本。"
+		}
+		return "", errors.New("AI 整理使用隔离会话，可能无法沿用本机第三方模型配置。" + strings.TrimSuffix(hint, "。"))
+	}
 	if err != nil || ctx.Err() != nil || failure != nil || !current() || strings.TrimSpace(answer) == "" {
 		return "", errors.New("整理未完成，请检查 Agent 状态、权限或稍后重试")
 	}

@@ -20,8 +20,17 @@ type CLIAuthorization struct {
 
 func (*CLIAuthorization) Error() string      { return "企微 CLI 需要授权" }
 func (a *CLIAuthorization) GoString() string { return a.Error() }
+
+// ExpiresAt is fixed when the CLI denial arrives, not when the turn finishes.
+func (a *CLIAuthorization) ExpiresAt() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	return a.issued.Add(5 * time.Minute)
+}
+
 func (a *CLIAuthorization) Valid() bool {
-	return a != nil && a.link != "" && time.Since(a.issued) < 5*time.Minute
+	return a != nil && a.link != "" && time.Now().Before(a.ExpiresAt())
 }
 
 func (a *CLIAuthorization) ForBot(id string) bool {

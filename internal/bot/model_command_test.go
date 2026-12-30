@@ -56,6 +56,25 @@ func TestModelPreflightRejectsUnavailableBeforeSaving(t *testing.T) {
 	}
 }
 
+func TestModelAdminDMPreflightAndDraftFailureHints(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, a, tr := newScenarioHarness(t, func(context.Context, agent.TurnRequest, agent.EventFunc) (*agent.TurnResult, error) {
+		return nil, errors.New("invalid api key sensitive diagnostic")
+	}, func(c *config.Config) { c.GroupMode = "native-full" })
+	b.engine.Register(missingCLI{&scenarioAdapter{name: "codex"}})
+	sendMsg(b, tr, "dm", "single", "admin1", "dm", "/agent codex", "")
+	if got := tr.latest(); !strings.Contains(got, "私聊") || strings.Contains(got, "群配置") || strings.Contains(got, "sensitive") {
+		t.Errorf("incorrect DM error: %s", got)
+	}
+	b.engine.Register(contextAuthor{a})
+	sendMsg(b, tr, "room", "group", "admin1", "init", "/init", "")
+	sendMsg(b, tr, "room", "group", "admin1", "edit", "/context 新增验收说明", "")
+	got := tr.latest()
+	if !strings.Contains(got, "未保存") || !strings.Contains(got, "隔离") || !strings.Contains(got, "登录") || !strings.Contains(got, "/context append") || strings.Contains(got, "sensitive") {
+		t.Errorf("unsafe or missing draft guidance: %s", got)
+	}
+}
+
 func TestModelIndependentOverridesAndDraft(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	b, a, send := draftHarness(t, nil, func(agent.TurnRequest) string { return `{"background":"排查退款"}` })

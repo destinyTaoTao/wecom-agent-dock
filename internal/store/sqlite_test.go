@@ -1,10 +1,38 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestReadKVDoesNotCreateOrMigrate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db#trial%.db")
+	if _, err := ReadKV(path, "paired_admins"); err == nil {
+		t.Fatal("accepted missing database")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("read created a database")
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT); INSERT INTO kv_state VALUES ('paired_admins', '[]')"); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := ReadKV(path, "paired_admins"); err != nil || raw != "[]" {
+		t.Fatalf("%s: %v", raw, err)
+	}
+	var tables int
+	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table'").Scan(&tables); err != nil || tables != 1 {
+		t.Fatal("read migrated a legacy database", err)
+	}
+}
 
 func TestSQLiteLifecycle(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "bot.db")

@@ -478,10 +478,7 @@ func setupInstanceLogging(cfg *config.Config) (func(), error) {
 		level = slog.LevelError
 	}
 
-	logFile := cfg.Logging.File
-	if logFile == "" {
-		logFile = filepath.Join(cfg.DataDir, "bot.log")
-	}
+	logFile := configuredLogPath(cfg)
 	writers := []io.Writer{os.Stdout}
 
 	var rot *observability.RotatingFileWriter
@@ -501,4 +498,11 @@ func setupInstanceLogging(cfg *config.Config) (func(), error) {
 		}
 		instLock.Release()
 	}, nil
+}
+
+func configuredLogPath(cfg *config.Config) string {
+	if cfg.Logging.File != "" {
+		return cfg.Logging.File
+	}
+	return filepath.Join(cfg.DataDir, "bot.log")
 }

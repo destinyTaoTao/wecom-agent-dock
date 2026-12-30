@@ -198,6 +198,7 @@ func checkAdapter(ctx context.Context, a Adapter, cfg *config.Config) CheckStatu
 
 // CheckSelection probes version and help only. Include the proposed profile's
 // flags without applying any changes to the live adapters or their sessions.
+// A nil config selects the admin DM path, independent of group/DM policy.
 func (e *Engine) CheckSelection(ctx context.Context, cfg *config.Config, s Selection) CheckStatus {
 	a, err := e.Get(s.Agent)
 	if err != nil || cfg.NativeGroupMode() != "" && !a.Capabilities().SupportsNativeGroup {
@@ -216,6 +217,9 @@ func (e *Engine) CheckSelection(ctx context.Context, cfg *config.Config, s Selec
 		c := adapter.getConfig()
 		c.Model = override(s.Model, c.Model)
 		a = NewOpenCodeAdapter(c)
+	}
+	if cfg == nil {
+		return checkAdminDM(ctx, a)
 	}
 	return checkAdapter(ctx, a, cfg)
 }
@@ -321,7 +325,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 			if perr == nil || ctx.Err() != nil || errors.Is(perr, ErrStaleSession) {
 				return res, perr
 			}
-			if !errors.Is(perr, ErrNotSent) || progressed {
+			if !errors.Is(perr, ErrNotSent) || progressed || res.hasGrants() {
 				return res, fmt.Errorf("%w: %w", ErrOutcomeUnknown, perr)
 			}
 			slog.Warn("warm session unavailable before dispatch, falling back to one-shot",
@@ -334,7 +338,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 	renderPrompts(&req, isResume, req.PromptInput.ContextChanged)
 
 	res, err := execOnce(req)
-	if err != nil && errors.Is(err, ErrStaleSession) && isResume && !progressed && ctx.Err() == nil && !req.NoReplay {
+	if err != nil && errors.Is(err, ErrStaleSession) && isResume && !progressed && !res.hasGrants() && ctx.Err() == nil && !req.NoReplay {
 		slog.Warn("stale session detected in engine, retrying fresh",
 			"agent", adapter.Name(), "session_key", req.SessionKey)
 		e.EvictSession(req.SessionKey)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
@@ -18,12 +19,45 @@ import (
 const pairedAdminsKey = "paired_admins"
 
 func pairedIDs(db *store.Store) ([]string, error) {
-	raw, err := db.GetKV(pairedAdminsKey)
+	return parsePairedIDs(db.GetKV(pairedAdminsKey))
+}
+
+func parsePairedIDs(raw string, err error) ([]string, error) {
 	var ids []string
 	if err != nil || (raw != "" && json.Unmarshal([]byte(raw), &ids) != nil) {
 		return nil, errors.New("无法读取配对记录，请检查状态库。")
 	}
 	return ids, nil
+}
+
+func (w *setupWizard) showAdmins(static, paired []string) {
+	fmt.Fprintln(w.out, "管理员对本实例全部机器人生效。标识已隐藏部分字符，编号仅对应本次列表。")
+	for _, item := range []struct {
+		label string
+		ids   []string
+	}{{"静态管理员", static}, {"配对管理员", paired}} {
+		fmt.Fprintf(w.out, "%s %d 人\n", item.label, len(item.ids))
+		for i, id := range item.ids {
+			fmt.Fprintf(w.out, "  #%d  %s\n", i+1, adminHint(id))
+		}
+	}
+}
+
+func pairedTarget(ids []string, input string) (string, error) {
+	if !strings.HasPrefix(input, "#") {
+		return strings.TrimPrefix(input, "id:"), nil
+	}
+	i, err := strconv.Atoi(input[1:])
+	if err != nil || i < 1 || i > len(ids) || input != "#"+strconv.Itoa(i) {
+		return "", errors.New("请使用配对管理员列表中的编号，例如 #1。")
+	}
+	target := strings.TrimSpace(ids[i-1])
+	for j, id := range ids {
+		if j != i-1 && adminHint(strings.TrimSpace(id)) == adminHint(target) {
+			return "", errors.New("多位配对管理员的隐藏标识相同。请通过企业微信后台核对后输入完整 UserID，未修改配对。")
+		}
+	}
+	return target, nil
 }
 
 func adminHint(id string) string {
@@ -54,13 +88,20 @@ func (w *setupWizard) managePairing(path, op string, cfg *config.Config) error {
 	if err != nil || current.DataDir != cfg.DataDir || !slices.Equal(current.Admins, cfg.Admins) {
 		return errEditChanged
 	}
-	if op != "7" {
-		lock, e := observability.AcquireInstanceLock(filepath.Join(cfg.DataDir, "wecom-agent-dock.lock"))
-		if e != nil {
-			return errors.New("请先停止当前实例，再在本机管理配对。")
+	if op == "7" {
+		ids, err := parsePairedIDs(store.ReadKV(dbPath, pairedAdminsKey))
+		if err != nil {
+			return err
 		}
-		defer lock.Release()
+		w.showAdmins(cfg.Admins, ids)
+		fmt.Fprintln(w.out, "撤销前先核对目标身份。可在停机前私聊 /whoami 获取 UserID，或通过企微后台核对。")
+		return nil
 	}
+	lock, e := observability.AcquireInstanceLock(filepath.Join(cfg.DataDir, "wecom-agent-dock.lock"))
+	if e != nil {
+		return errors.New("请先核对目标身份，再停止当前实例并在本机管理配对。停机前可用 /whoami 核对 UserID。")
+	}
+	defer lock.Release()
 	db, err := store.Open(dbPath)
 	if err != nil {
 		return errors.New("无法打开当前实例状态库。")
@@ -70,19 +111,7 @@ func (w *setupWizard) managePairing(path, op string, cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(w.out, "管理员对本实例全部机器人生效。以下为配置文件与状态库中的记录，标识已隐藏部分字符。")
-	for _, item := range []struct {
-		label string
-		ids   []string
-	}{{"静态管理员", cfg.Admins}, {"配对管理员", ids}} {
-		fmt.Fprintf(w.out, "%s %d 人\n", item.label, len(item.ids))
-		for _, id := range item.ids {
-			fmt.Fprintf(w.out, "  %s\n", adminHint(id))
-		}
-	}
-	if op == "7" {
-		return nil
-	}
+	w.showAdmins(cfg.Admins, ids)
 	var next []string
 	var word string
 	switch op {
@@ -90,9 +119,13 @@ func (w *setupWizard) managePairing(path, op string, cfg *config.Config) error {
 		if len(ids) == 0 {
 			return errors.New("当前没有配对管理员。")
 		}
-		fmt.Fprint(w.out, "输入要撤销配对的完整 UserID，可让本人私聊发送 /whoami 查询。回车取消。 ")
-		id, e := w.line()
-		if e != nil || id == "" {
+		fmt.Fprint(w.out, "输入配对管理员编号（如 #1）或完整 UserID。数字账号直接输入，不确定请回车取消。 ")
+		input, e := w.line()
+		if e != nil || input == "" {
+			return e
+		}
+		id, e := pairedTarget(ids, input)
+		if e != nil {
 			return e
 		}
 		match := func(s string) bool { return strings.TrimSpace(s) == id }
@@ -103,7 +136,7 @@ func (w *setupWizard) managePairing(path, op string, cfg *config.Config) error {
 			fmt.Fprintln(w.out, "此人仍有静态管理员权限。如需彻底撤权，还要用第 5 项移除静态配置。")
 		}
 		next = slices.DeleteFunc(slices.Clone(ids), match)
-		fmt.Fprintln(w.out, "仅撤销刚输入账号的配对权限。")
+		fmt.Fprintf(w.out, "将撤销配对管理员 #%d（%s）的配对权限。\n", slices.IndexFunc(ids, match)+1, adminHint(id))
 		word = "revoke"
 	case "9":
 		if len(cfg.Admins) > 0 {
@@ -137,6 +170,9 @@ func (w *setupWizard) managePairing(path, op string, cfg *config.Config) error {
 	now, e := os.ReadFile(path)
 	if e != nil || !bytes.Equal(now, before) {
 		return errEditChanged
+	}
+	if current, e := pairedIDs(db); e != nil || !slices.Equal(current, ids) {
+		return errors.New("配对记录已变化，未修改。请重新核对配对管理员列表。")
 	}
 	data, err := json.Marshal(next)
 	if err != nil || db.SetKV(pairedAdminsKey, string(data)) != nil {

@@ -36,6 +36,9 @@ func (b *Bot) checkGroupSelection(ctx context.Context, cfg *config.Config, msg *
 	defer cancel()
 	st := b.engine.CheckSelection(ctx, cfg, s)
 	if !st.Available || ctx.Err() != nil {
+		if msg.ChatType != "group" {
+			return "该引擎不可用或缺少管理员私聊所需参数。未修改本次私聊设置。请用 /agent list 查看其他引擎，或在运行机器核对 CLI 版本和参数。"
+		}
 		return "该引擎不可用或缺少所选参数。未修改群配置。请用 /agent list 查看其他引擎，或在运行机器执行 check 核对 CLI。"
 	}
 	return ""
@@ -61,7 +64,11 @@ func (b *Bot) availableEngines(ctx context.Context, cfg *config.Config, msg *wec
 	if len(available) == 0 {
 		return "未检测到兼容引擎，请在运行机器执行 check。"
 	}
-	return "本机可用 " + strings.Join(available, " / ") + "（仅检查 CLI，未验证登录和模型权限）。"
+	scope := "本群"
+	if msg.ChatType != "group" {
+		scope = "管理员私聊"
+	}
+	return scope + "可用 " + strings.Join(available, " / ") + "（仅检查 CLI，未验证登录和模型权限）。"
 }
 
 func (b *Bot) handleModelCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd, arg string) string {

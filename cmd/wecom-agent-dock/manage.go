@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,13 +73,35 @@ func managementStatus(path string, cfg *config.Config) string {
 			online++
 		}
 	}
-	return fmt.Sprintf("运行中 · 企微在线 %d/%d · 执行 %d · 排队 %d", online, len(state.Bots), state.Scheduler.Active, state.Scheduler.Queued)
+	var out strings.Builder
+	fmt.Fprintf(&out, "运行中 · 企微在线 %d/%d · 执行 %d · 排队 %d", online, len(state.Bots), state.Scheduler.Active, state.Scheduler.Queued)
+	if len(cfg.Bots) > 0 {
+		changed := len(cfg.Bots) != len(state.Bots)
+		for i, bot := range cfg.Bots {
+			up, ok := state.Bots[bot.Name]
+			label := "在线"
+			if !ok {
+				changed = true
+				label = "未匹配运行配置"
+			} else if !up {
+				label = "未连接"
+			}
+			if len(cfg.Bots) > 1 || !up {
+				fmt.Fprintf(&out, "  #%d %s", i+1, label)
+			}
+		}
+		if changed {
+			out.WriteString("\n运行与文件中的机器人列表不同，请核对配置和重启状态。")
+		} else if online < len(state.Bots) {
+			out.WriteString("\n选 11 查看连接提示，选 4 管理机器人凭据。")
+		}
+	}
+	return out.String()
 }
 
 // Never copy untrusted server messages, identity fields or raw log lines
 // to the dashboard. Status files can outlive a process.
-func diagnosticTail(dir, name string) string {
-	path := filepath.Join(dir, name)
+func diagnosticTail(path string) string {
 	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
 		return ""
 	}
@@ -96,24 +120,66 @@ func diagnosticTail(dir, name string) string {
 	return string(data)
 }
 
-func recentDiagnostics(dir string) string {
-	status := diagnosticTail(dir, "status.txt")
-	log := diagnosticTail(dir, "bot.log")
-	var out strings.Builder
-	out.WriteString("最近一次连接记录（可能已过期）\n")
-	if status == "" {
-		out.WriteString("未找到连接记录，请先在前台启动。\n")
-	}
-	for _, hint := range []string{"企微长连接订阅成功", "企微订阅被拒绝，请核对机器人 ID、Secret 和长连接模式", "企微连接被替换，请关闭重复实例", "无法建立企微长连接，请排查网络和代理", "企微连接或响应超时", "企微连接已中断", "企微连接已停止", "订阅响应不完整", "未完成企微订阅"} {
-		if strings.Contains(status, strings.SplitN(hint, "，", 2)[0]) {
-			fmt.Fprintln(&out, hint)
+func connectionSummary(detail string) string {
+	if strings.HasPrefix(detail, "企微订阅被拒绝") {
+		msg := "企微订阅被拒绝"
+		if value, ok := strings.CutPrefix(detail, "企微订阅被拒绝（errcode="); ok {
+			code, _, end := strings.Cut(value, "）")
+			if n, err := strconv.ParseInt(code, 10, 32); end && err == nil {
+				msg += fmt.Sprintf("（errcode=%d）", n)
+			}
 		}
+		return msg + "，请核对长连接模式。管理中心选 4 → 2 更新对应的 Bot ID 和 Secret，重启生效。"
+	}
+	for _, hint := range []string{"企微长连接订阅成功", "企微连接被替换，请关闭重复实例", "无法建立企微长连接，请排查网络和代理", "企微连接或响应超时", "企微连接已中断", "企微连接已停止", "订阅响应不完整", "未完成企微订阅"} {
+		prefix, _, _ := strings.Cut(hint, "，")
+		if strings.HasPrefix(detail, prefix) {
+			return hint
+		}
+	}
+	return ""
+}
+
+func recentDiagnostics(cfg *config.Config) string {
+	status := diagnosticTail(filepath.Join(cfg.DataDir, "status.txt"))
+	log := diagnosticTail(configuredLogPath(cfg))
+	var out strings.Builder
+	out.WriteString("最近一次连接记录（可能已过期）")
+	lines := strings.Split(status, "\n")
+	if when, err := time.Parse(time.DateTime, strings.TrimSpace(lines[0])); err == nil {
+		out.WriteString(" · " + when.Format(time.DateTime))
+	}
+	out.WriteByte('\n')
+	// Only identify bots by their position in this config. Never copy
+	// names, free-form error text, or unknown records from status.txt.
+	summaries := make(map[string]string)
+	for _, line := range lines {
+		if !strings.HasPrefix(line, "[") {
+			continue
+		}
+		quoted, err := strconv.QuotedPrefix(line[1:])
+		if err != nil {
+			continue
+		}
+		name, err := strconv.Unquote(quoted)
+		rest, ok := strings.CutPrefix(line[1+len(quoted):], "] ")
+		if err == nil && ok {
+			_, detail, _ := strings.Cut(rest, "  ")
+			summaries[name] = connectionSummary(detail)
+		}
+	}
+	for i, bot := range cfg.Bots {
+		hint := summaries[bot.Name]
+		if hint == "" {
+			hint = "未找到连接记录，请核对本机启动状态。"
+		}
+		fmt.Fprintf(&out, "#%d %s\n", i+1, hint)
 	}
 	if log == "" {
 		out.WriteString("尚无可读日志。")
 		return out.String()
 	}
-	fmt.Fprintf(&out, "最近 64 KiB 日志中，错误 %d，警告 %d，断线 %d 次。请在本机检查 bot.log，勿转发原始内容。",
+	fmt.Fprintf(&out, "最近 64 KiB 日志中，错误 %d，警告 %d，断线 %d 次。请在本机检查日志，勿转发原始内容。",
 		strings.Count(log, "level=ERROR")+strings.Count(log, `"level":"ERROR"`), strings.Count(log, "level=WARN")+strings.Count(log, `"level":"WARN"`), strings.Count(log, "wecom ws disconnected"))
 	return out.String()
 }
@@ -151,7 +217,7 @@ func cmdManage(args []string) int {
 		return 1
 	}
 	path := filepath.Join(filepath.Dir(exe), "config.yaml")
-	w := setupWizard{in: bufio.NewScanner(os.Stdin), out: os.Stdout, detect: detectAgents}
+	w := setupWizard{in: bufio.NewScanner(os.Stdin), out: os.Stdout}
 	w.secret = w.hiddenLine
 	for {
 		state := loginTaskState()
@@ -203,10 +269,7 @@ func cmdManage(args []string) int {
 				e = managePower(choice, answer, run)
 			}
 		case "4", "5":
-			if choice == "5" {
-				fmt.Println("静态管理员选 4 或 5，查看管理员来源选 7，撤销配对选 8，重新配对选 9。")
-			}
-			e = w.manageBots(path)
+			e = w.botMenu(path, choice)
 		case "6", "7", "8":
 			w.section = map[string]string{"6": "agent", "7": "access", "8": "wecom"}[choice]
 			e = w.settings(path, "configure", nil)
@@ -214,7 +277,7 @@ func cmdManage(args []string) int {
 			if cfg == nil {
 				fmt.Println("请先选 9 核对配置。")
 			} else {
-				fmt.Println(recentDiagnostics(cfg.DataDir))
+				fmt.Println(recentDiagnostics(cfg))
 			}
 		default:
 			fmt.Println("请输入 0 到 11 的序号。")
@@ -267,12 +330,27 @@ func runManagerAction(exe, path, action, state string) error {
 			fmt.Println("正在启动本目录的后台任务。需要前台配对时，请停止后台实例并双击 start 入口。")
 			cmd = managerScript(ctx, "manage.ps1", []string{"-Action", "Resume"}, "manage.command", "--resume")
 		} else {
-			fmt.Println("前台启动，请保持窗口打开。")
+			fmt.Println("前台启动，请保持窗口打开。按 Ctrl+C 停止前台程序并返回管理中心。")
 			cmd = managerScript(ctx, "run.ps1", []string{"-ConfigPath", path, "-InteractiveStart"}, "start.command")
 		}
 	default:
 		return errors.New("未知管理操作")
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if action == "start" && state != loginEnabled {
+		// The foreground child shares the console and handles Ctrl+C itself.
+		// Keep the manager alive only while waiting for this child.
+		interrupt := make(chan os.Signal, 1)
+		signal.Notify(interrupt, os.Interrupt)
+		defer signal.Stop(interrupt)
+		err := cmd.Run()
+		select {
+		case <-interrupt:
+			fmt.Println("已返回管理中心，请核对当前运行状态。")
+			return nil
+		default:
+			return err
+		}
+	}
 	return cmd.Run()
 }

@@ -81,6 +81,21 @@ func TestDraftFreshOnlyAndFailClosed(t *testing.T) {
 
 // Executed via a symlink to this test binary. No installed CLI or network.
 func fakeDraftCLI(args []string) int {
+	// Simulate a CLI that can serve admin DMs, but lacks scoped flags and --effort.
+	switch strings.Join(args, " ") {
+	case "--version":
+		fmt.Println("2.0.0")
+		return 0
+	case "exec --help", "exec resume --help":
+		fmt.Println("--skip-git-repo-check --json --model --dangerously-bypass-approvals-and-sandbox")
+		return 0
+	case "--help":
+		fmt.Println("--resume --model --output-format --verbose --include-partial-messages --exclude-dynamic-system-prompt-sections --no-chrome --dangerously-skip-permissions")
+		return 0
+	case "run --help":
+		fmt.Println("--auto --format --model --session")
+		return 0
+	}
 	wd, err := os.Getwd()
 	if err != nil || len(args) == 0 {
 		return 1
@@ -158,12 +173,8 @@ func fakeDraftCLI(args []string) int {
 	return 0
 }
 
-func TestDraftCLIIsolation(t *testing.T) {
-	home := t.TempDir()
-	testcli.Isolate(t, home)
-	t.Setenv("DOCK_MARKER", "not-inherited")
-	t.Setenv("HTTP_PROXY", "synthetic-value")
-	putFixture(t, filepath.Join(home, ".codex", "config.toml"), "sandbox_mode = \"danger-full-access\"\n[mcp_servers.forbidden]\ncommand = \"host-only\"\n")
+func fixtureAgents(t *testing.T, home string) config.AgentsConfig {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -178,6 +189,35 @@ func TestDraftCLIIsolation(t *testing.T) {
 	cfg := config.DefaultConfig().Agents
 	cfg.Codex.Binary, cfg.Claude.Binary, cfg.OpenCode.Binary = bin, bin, bin
 	cfg.Codex.SandboxMode, cfg.Claude.PermissionMode = "yolo", "bypassPermissions"
+	return cfg
+}
+
+func TestModelAdminDMProbeUsesActualPermissions(t *testing.T) {
+	home := t.TempDir()
+	testcli.Isolate(t, home)
+	eng := NewEngine(fixtureAgents(t, home), DefaultPoolOptions())
+	defer eng.Close()
+	for _, name := range []string{"codex", "claude", "opencode"} {
+		s := Selection{Agent: name, Model: "vendor/route"}
+		if st := eng.CheckSelection(t.Context(), nil, s); !st.Available {
+			t.Errorf("%s admin DM rejected: %s", name, st.Error)
+		}
+		if st := eng.CheckSelection(t.Context(), config.DefaultConfig(), s); st.Available {
+			t.Errorf("%s missing scoped flags accepted", name)
+		}
+	}
+	if st := eng.CheckSelection(t.Context(), nil, Selection{Agent: "claude", Effort: "high"}); st.Available {
+		t.Fatal("accepted missing DM effort flag")
+	}
+}
+
+func TestDraftCLIIsolation(t *testing.T) {
+	home := t.TempDir()
+	testcli.Isolate(t, home)
+	t.Setenv("DOCK_MARKER", "not-inherited")
+	t.Setenv("HTTP_PROXY", "synthetic-value")
+	putFixture(t, filepath.Join(home, ".codex", "config.toml"), "sandbox_mode = \"danger-full-access\"\n[mcp_servers.forbidden]\ncommand = \"host-only\"\n")
+	cfg := fixtureAgents(t, home)
 	cfg.Claude.UseModelSettings = false
 	for _, args := range []*[]string{&cfg.Codex.ExtraArgs, &cfg.Claude.ExtraArgs, &cfg.OpenCode.ExtraArgs} {
 		*args = []string{"--admin-only"}

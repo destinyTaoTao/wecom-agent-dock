@@ -56,6 +56,18 @@ func TestLocalPairingManagement(t *testing.T) {
 	check("8\npaired-example\nrevoke\n", users, "停止", true)
 	lock.Release()
 	check("8\npaired-example\nn\n", users, "未修改", false)
+	check("8\n#2\nn\n", users, "未修改", false)
+	check("8\n#0\nrevoke\n", users, "编号", true)
+	check("8\n#3\nrevoke\n", users, "编号", true)
+	check("8\n#2\nrevoke\n", `["paired-example"]`, "已撤销", false)
+	const similar = `["same-111-id","same-222-id"]`
+	if err := db.SetKV("paired_admins", similar); err != nil {
+		t.Fatal(err)
+	}
+	check("8\n#1\nrevoke\n", similar, "完整 UserID", true)
+	if err := db.SetKV("paired_admins", users); err != nil {
+		t.Fatal(err)
+	}
 	check("8\npaired-example\nrevoke\n", `["remaining-user"]`, "已撤销", false)
 	if err := os.WriteFile(path, []byte(raw+"admins: [static-admin]\n"), 0600); err != nil {
 		t.Fatal(err)

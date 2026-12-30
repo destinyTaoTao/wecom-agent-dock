@@ -56,6 +56,47 @@ func profileFlags(model, effort, effortFlag string, flags ...string) []string {
 	return flags
 }
 
+// Admin DMs use the operator's CLI permission settings. They do not start
+// restricted sessions, even when ordinary members are allowed to DM the bot.
+func checkAdminDM(ctx context.Context, a Adapter) CheckStatus {
+	switch adapter := a.(type) {
+	case *CodexAdapter:
+		cfg := adapter.getConfig()
+		st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)
+		flags := profileFlags(cfg.Model, cfg.Effort, "--config", "--json", "--skip-git-repo-check")
+		mode := strings.ToLower(strings.TrimSpace(cfg.SandboxMode))
+		if mode == "yolo" {
+			flags = append(flags, "--dangerously-bypass-approvals-and-sandbox")
+		} else if cfg.Effort == "" {
+			flags = append(flags, "--config")
+		}
+		first := flags
+		if mode == "read-only" || mode == "workspace-write" || mode == "danger-full-access" {
+			first = append(first, "--sandbox")
+		}
+		st = checkFlags(ctx, st, "exec", first...)
+		return checkFlags(ctx, st, "exec resume", flags...)
+	case *ClaudeAdapter:
+		cfg := adapter.getConfig()
+		mode := strings.TrimSpace(cfg.PermissionMode)
+		permission := "--permission-mode"
+		if strings.EqualFold(mode, "bypassPermissions") || strings.EqualFold(mode, "yolo") {
+			permission = "--dangerously-skip-permissions"
+		}
+		flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--resume", "--include-partial-messages", "--output-format", "--verbose", "--exclude-dynamic-system-prompt-sections", "--no-chrome", permission)
+		return checkFlags(ctx, CheckBinaryVersion(ctx, a.Name(), cfg.Binary), "", flags...)
+	case *OpenCodeAdapter:
+		cfg := adapter.getConfig()
+		flags := profileFlags(cfg.Model, "", "", "--auto", "--format", "--session")
+		if strings.TrimSpace(cfg.AgentName) != "" {
+			flags = append(flags, "--agent")
+		}
+		return checkFlags(ctx, CheckBinaryVersion(ctx, a.Name(), cfg.Binary), "run", flags...)
+	default:
+		return a.Check(ctx)
+	}
+}
+
 func (a *CodexAdapter) checkNative(ctx context.Context, mode config.NativeMode, scopedDM bool) CheckStatus {
 	cfg := a.getConfig()
 	st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)

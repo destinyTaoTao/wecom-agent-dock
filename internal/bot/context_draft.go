@@ -136,9 +136,9 @@ func (u *contextUpdate) current(b *Bot, msg *wecom.IncomingMessage) bool {
 	}
 	g, err := b.store.GetGroup(msg.ChatID)
 	if g != nil && u.group != nil {
-		g.LastSyncAt, g.UpdatedAt = u.group.LastSyncAt, u.group.UpdatedAt
+		g.LastSyncAt = u.group.LastSyncAt
 	}
-	return err == nil && reflect.DeepEqual(g, u.group) && b.ws.ReadContext(msg.ChatID) == u.prior.Text
+	return err == nil && sameWorkspace(g, u.group) && b.ws.ReadContext(msg.ChatID) == u.prior.Text
 }
 
 const contextInstructions = `你为管理员整理本群的共享背景。仅输出一个 JSON 对象，不要代码围栏。

@@ -52,7 +52,7 @@ func TestAuthPrivateTextAdminOnly(t *testing.T) {
 	}
 	b.cfg.Access.WeComCLI = ""
 	sendMsg(b, tr, "admin1", "single", "admin1", "off", "/auth", "")
-	if checks != 1 || !strings.Contains(tr.latest(), "未配置") {
+	if checks != 1 || !strings.Contains(tr.latest(), "未配置") || !strings.Contains(tr.latest(), "管理中心") || !strings.Contains(tr.latest(), "configure") {
 		t.Fatal("disabled CLI")
 	}
 }
@@ -128,7 +128,7 @@ func TestAuthContactExpiredWindowAndRecovery(t *testing.T) {
 func TestAuthToolResultBoundToBotNoReplay(t *testing.T) {
 	grant := wecom.ParseCLIAuthorization(strings.Replace(authFixture, "contact", "doc", 1))
 	b, a, tr := newScenarioHarness(t, func(_ context.Context, _ agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
-		return &agent.TurnResult{Answer: authFixture, Grant: grant, GrantService: "doc"}, nil
+		return &agent.TurnResult{Answer: authFixture, Grants: map[string]*wecom.CLIAuthorization{"doc": grant}}, nil
 	}, authConfig)
 	b.positions.lookup = func(context.Context, string, string, string) (string, error) { return "", nil }
 	var shows atomic.Int32
@@ -152,13 +152,17 @@ func TestAuthToolResultBoundToBotNoReplay(t *testing.T) {
 	if shows.Load() != 1 || !strings.Contains(tr.latest(), "doc") || len(a.snapshotCalls()) != 1 {
 		t.Fatal("missing grant or replayed action")
 	}
+	sendMsg(b, tr, "g", "group", "usr", "last", "/last", "")
+	if !strings.Contains(tr.latest(), "重发") || strings.Contains(tr.latest(), "/auth") || len(a.snapshotCalls()) != 1 {
+		t.Fatal("recovery replayed a short-lived grant or query")
+	}
 	for _, s := range tr.replies {
 		if strings.Contains(s, "fixture-agent") || strings.Contains(s, "authorizationList") {
 			t.Fatal("grant in chat")
 		}
 	}
 	row, err := b.store.LatestReplyInChat("g")
-	if err != nil || row == nil || strings.Contains(row.Answer, "fixture-agent") {
+	if err != nil || row == nil || strings.Contains(row.Answer, "fixture-agent") || strings.Contains(row.Answer, "/auth") {
 		t.Fatal("leak in shared history")
 	}
 }
@@ -183,13 +187,25 @@ func TestAuthFailureNeverExposesDiagnostic(t *testing.T) {
 }
 
 func TestAuthSelectsPendingServiceAndBot(t *testing.T) {
-	b, _, tr := newScenarioHarness(t, nil, authConfig)
-	defer b.grants.reset()
 	doc := wecom.ParseCLIAuthorization(strings.Replace(authFixture, "contact", "doc", 1))
 	meeting := wecom.ParseCLIAuthorization(strings.Replace(authFixture, "contact", "meeting", 1))
-	b.grants.remember("main", "doc", doc)
-	b.grants.remember("main", "meeting", meeting)
-	b.grants.remember("other", "chat", doc)
+	b, a, tr := newScenarioHarness(t, func(_ context.Context, _ agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+		return &agent.TurnResult{Answer: "查询完成，部分工具缺少授权", Grants: map[string]*wecom.CLIAuthorization{
+			"meeting": meeting, "doc": doc, "chat": nil,
+		}}, nil
+	}, authConfig)
+	defer b.grants.reset()
+	b.positions.lookup = func(context.Context, string, string, string) (string, error) { return "", nil }
+	sendMsg(b, tr, "g", "group", "admin1", "init", "/init", "")
+	sendMsg(b, tr, "g", "group", "usr", "query", "查文档和会议", "")
+	if s := tr.latest(); !strings.Contains(s, "/auth doc\n/auth meeting") || strings.Count(s, "/auth") != 2 || strings.Contains(s, "fixture-agent") {
+		t.Fatal("expected a single notice listing both valid requests")
+	}
+	sendMsg(b, tr, "g", "group", "usr", "last", "/last", "")
+	if s := tr.latest(); !strings.Contains(s, "查询完成") || strings.Contains(s, "/auth") || len(a.snapshotCalls()) != 1 {
+		t.Fatal("recovery should contain the answer without any grant prompts")
+	}
+	b.grants.remember("other", map[string]*wecom.CLIAuthorization{"chat": doc})
 	var verified *wecom.CLIAuthorization
 	b.grants.verify = func(_ context.Context, _ string, g *wecom.CLIAuthorization) bool {
 		verified = g
@@ -207,5 +223,27 @@ func TestAuthSelectsPendingServiceAndBot(t *testing.T) {
 	sendMsg(b, tr, "admin1", "single", "admin1", "doc", "/auth doc", "")
 	if verified != doc || !strings.Contains(tr.latest(), " doc ") || strings.Contains(tr.latest(), "fixture-agent") {
 		t.Fatal("wrong service selected")
+	}
+	b.grants.mu.Lock()
+	defer b.grants.mu.Unlock()
+	if k, hint := b.grants.selectService("main", ""); hint != "" || k.service != "meeting" || b.grants.pending[k].grant != meeting {
+		t.Fatal("opening doc should not consume the pending meeting grant")
+	}
+}
+
+func TestAuthLateTurnDoesNotReplaceNewerService(t *testing.T) {
+	g := &grantState{}
+	defer g.reset()
+	denial := strings.Replace(authFixture, "contact", "doc", 1)
+	older := wecom.ParseCLIAuthorization(denial)
+	newer := wecom.ParseCLIAuthorization(denial)
+	g.remember("main", map[string]*wecom.CLIAuthorization{"doc": newer})
+	g.remember("main", map[string]*wecom.CLIAuthorization{"doc": older})
+	key := grantKey{"main", "doc"}
+	g.forget(key, older)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.pending[key].grant != newer {
+		t.Fatal("old result or its expiry discarded newer authorization")
 	}
 }

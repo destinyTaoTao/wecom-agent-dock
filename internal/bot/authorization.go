@@ -45,18 +45,54 @@ func (g *grantState) reset() {
 	}
 }
 
-func (g *grantState) remember(bot string, service string, grant *wecom.CLIAuthorization) {
+// Publish a whole turn at once. A concurrent /auth must never auto-select
+// just the first of several requests while the others are being recorded.
+func (g *grantState) remember(bot string, grants map[string]*wecom.CLIAuthorization) []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.pending == nil {
 		g.pending = make(map[grantKey]pendingGrant)
 	}
-	key := grantKey{bot, service}
-	if old, ok := g.pending[key]; ok {
-		old.expiry.Stop()
+	var services []string
+	for service, grant := range grants {
+		if !grant.Valid() {
+			continue
+		}
+		services = append(services, service)
+		key := grantKey{bot, service}
+		if old, ok := g.pending[key]; ok {
+			// A slower turn may complete after a newer authorization request.
+			if !old.grant.ExpiresAt().Before(grant.ExpiresAt()) {
+				continue
+			}
+			old.expiry.Stop()
+		}
+		expiry := time.AfterFunc(time.Until(grant.ExpiresAt()), func() { g.forget(key, grant) })
+		g.pending[key] = pendingGrant{grant, expiry}
 	}
-	expiry := time.AfterFunc(5*time.Minute, func() { g.forget(key, grant) })
-	g.pending[key] = pendingGrant{grant, expiry}
+	return services
+}
+
+func (b *Bot) grantNotice(cfg *config.Config, bot string, res *agent.TurnResult) string {
+	if cfg.Access.WeComCLI == "" {
+		return ""
+	}
+	var services []string
+	if res != nil && len(res.Grants) > 0 {
+		services = b.grants.remember(bot, res.Grants)
+	}
+	if len(services) == 0 {
+		return b.contactNotice(cfg)
+	}
+	notice := "\n\n企微工具权限不足。"
+	if b.positions.authRequired(cfg) {
+		notice += "通讯录当前使用后备角色。"
+		if !slices.Contains(services, "contact") {
+			services = append(services, "contact")
+		}
+	}
+	slices.Sort(services)
+	return notice + "请管理员在请求产生后 5 分钟内私聊当前机器人，每条命令单独发送。\n/auth " + strings.Join(services, "\n/auth ")
 }
 
 // Called with g.mu held. Only names from failed local tool calls can
@@ -126,7 +162,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 	cfg := b.config()
 	bin := cfg.Access.WeComCLI
 	if bin == "" {
-		return "尚未配置 access.wecom_cli，未发起授权。"
+		return "尚未配置 access.wecom_cli，未发起授权。请在本机管理中心选 8，再选 configure 第 10 项配置企微工具。保存后重载或重启。"
 	}
 	g := &b.grants
 	g.mu.Lock()

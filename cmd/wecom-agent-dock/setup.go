@@ -46,7 +46,7 @@ func cmdSetup(args []string) int {
 	if fs.Parse(args) != nil || fs.NArg() != 0 {
 		return 2
 	}
-	w := setupWizard{in: bufio.NewScanner(os.Stdin), out: os.Stdout, detect: detectAgents}
+	w := setupWizard{in: bufio.NewScanner(os.Stdin), out: os.Stdout}
 	w.secret = w.hiddenLine
 	_, lookupErr := exec.LookPath("wecom-cli")
 	w.hasWeComCLI = lookupErr == nil
@@ -308,6 +308,16 @@ func (w *setupWizard) collectSetup(path string, cfg *config.Config) error {
 				break
 			}
 			available = w.availableAgents(&draft)
+			if len(available) == 0 && draft.NativeGroupMode() != "" && draft.DMPolicy != config.DefaultDMPolicy {
+				fmt.Fprintln(w.out, "没有同时支持原生群和受控私聊的引擎，可改用 admin_only 重新检测，或输入 back 重新选择群权限。")
+				draft.DMPolicy, err = w.chooseDM(&draft)
+				if err != nil {
+					break
+				}
+				if draft.DMPolicy == config.DefaultDMPolicy {
+					available = w.availableAgents(&draft)
+				}
+			}
 			if len(available) == 0 && draft.NativeGroupMode() != "" {
 				fmt.Fprintln(w.out, "没有可用的原生群引擎。OpenCode v2 只支持受控模式。")
 				draft.GroupMode, err = w.choose("换用受控模式重新检测", []string{"restricted", "trusted", "cancel"})
@@ -397,6 +407,36 @@ func (w *setupWizard) collectSetup(path string, cfg *config.Config) error {
 		case secret:
 			bot.BotSecret, err = w.credentialInput("Bot Secret", b.BotSecret)
 		case review:
+			// Model flags were selected after discovery, and a jump to step 1
+			// can retain a member DM policy chosen in a different group mode.
+			p := agent.ResolveProfile(cfg.Agents, cfg.DefaultAgent, "", "")
+			memberDM := cfg.NativeGroupMode() != "" && cfg.DMPolicy != config.DefaultDMPolicy
+			if p.Model != "" || p.Effort != "" || memberDM {
+				if issue := w.checkProfile(cfg, cfg.DefaultAgent); issue != nil {
+					fmt.Fprintln(w.out, issue, "已保留本轮设置。")
+					editing = true
+					if memberDM {
+						onlyAdmin := *cfg
+						onlyAdmin.DMPolicy = config.DefaultDMPolicy
+						if w.checkProfile(&onlyAdmin, cfg.DefaultAgent) == nil {
+							fmt.Fprintln(w.out, "该引擎无法同时支持原生群和受控私聊。输入 admin_only 限制为管理员私聊，或输入 back 换引擎。")
+							policy, e := w.chooseDM(cfg)
+							if errors.Is(e, errWizardBack) {
+								field = mode
+								continue
+							}
+							if e != nil {
+								return e
+							}
+							cfg.DMPolicy = policy
+							continue
+						}
+					}
+					fmt.Fprintln(w.out, "请调整当前模型或强度，输入 back 可改用其他引擎。")
+					field = profile
+					continue
+				}
+			}
 			cfg.Bots = []config.BotConfig{b}
 			if err := cfg.ValidateForRun(); err != nil {
 				return errors.New("机器人配置无效，请检查 Bot ID 和 Secret。")

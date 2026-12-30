@@ -15,6 +15,11 @@ import (
 // One confirmed operation per invocation. Keep credentials out of command
 // arguments and never display the expanded configuration or administrator IDs.
 func (w *setupWizard) manageBots(path string) error {
+	return w.botMenu(path, "")
+}
+
+// Keep the same operation numbers in the focused and full menus.
+func (w *setupWizard) botMenu(path, choice string) error {
 	before, err := os.ReadFile(path)
 	if err != nil {
 		return errors.New("无法读取配置，首次安装请运行 setup。")
@@ -35,12 +40,21 @@ func (w *setupWizard) manageBots(path string) error {
 		}
 		fmt.Fprintf(w.out, "  #%d  %q · %s\n", i+1, label, credentialSource(entry))
 	}
-	fmt.Fprintln(w.out, "1 修改本机显示名   2 更新凭据   3 新增机器人\n4 添加静态管理员   5 移除静态管理员   6 移除机器人")
-	fmt.Fprintln(w.out, "7 查看管理员来源   8 撤销配对   9 重新开启首次配对")
+	if choice != "5" {
+		fmt.Fprintln(w.out, "1 修改本机显示名   2 更新凭据   3 新增机器人   6 移除机器人")
+	}
+	if choice != "4" {
+		fmt.Fprintln(w.out, "4 添加静态管理员   5 移除静态管理员")
+		fmt.Fprintln(w.out, "7 查看管理员来源   8 撤销配对   9 重新开启首次配对")
+	}
 	fmt.Fprint(w.out, "输入操作序号，回车取消。 ")
 	op, err := w.line()
 	if err != nil {
 		return err
+	}
+	if op != "" && op != "q" && (choice == "4" && !slices.Contains([]string{"1", "2", "3", "6"}, op) ||
+		choice == "5" && !slices.Contains([]string{"4", "5", "7", "8", "9"}, op)) {
+		return errors.New("请输入当前菜单中的序号，未修改配置。")
 	}
 	switch op {
 	case "", "q":

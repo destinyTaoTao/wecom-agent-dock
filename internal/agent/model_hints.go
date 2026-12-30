@@ -109,27 +109,30 @@ func LocalModelHints(cfg *config.Config, name string) ModelHints {
 			dir = filepath.Join(home, ".config")
 			source = "~/.config/opencode/opencode.json"
 		}
+		type catalog map[string]struct{ Models map[string]json.RawMessage }
 		var settings struct {
-			Model    string
-			Provider map[string]struct{ Models map[string]json.RawMessage }
+			Model               string
+			Provider, Providers catalog
 		}
 		if json.Unmarshal(readModelFile(filepath.Join(dir, "opencode", "opencode.json")), &settings) == nil {
 			add(settings.Model)
 			var ids []string
-			for provider, entry := range settings.Provider {
-				for model, raw := range entry.Models {
-					if len(provider)+len(model) > 159 || provider == "" || model == "" {
-						continue
-					}
-					id := provider + "/" + model
-					ids = append(ids, id)
-					var variants struct {
-						Variants map[string]struct{ Disabled bool }
-					}
-					if json.Unmarshal(raw, &variants) == nil {
-						for key, variant := range variants.Variants {
-							if !variant.Disabled && len(id)+len(key) < 160 {
-								ids = append(ids, id+"#"+key)
+			for _, providers := range []catalog{settings.Provider, settings.Providers} {
+				for provider, entry := range providers {
+					for model, raw := range entry.Models {
+						if len(provider)+len(model) > 159 || provider == "" || model == "" {
+							continue
+						}
+						id := provider + "/" + model
+						ids = append(ids, id)
+						var variants struct {
+							Variants map[string]struct{ Disabled bool }
+						}
+						if json.Unmarshal(raw, &variants) == nil {
+							for key, variant := range variants.Variants {
+								if !variant.Disabled && len(id)+len(key) < 160 {
+									ids = append(ids, id+"#"+key)
+								}
 							}
 						}
 					}

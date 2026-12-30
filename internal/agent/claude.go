@@ -638,13 +638,13 @@ func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest,
 			}
 			if done {
 				if derr != nil {
-					if isStaleClaudeError(derr.Error(), "") && s.ThreadID() != "" && dec.res.Answer == "" {
+					if !dec.res.hasGrants() && isStaleClaudeError(derr.Error(), "") && s.ThreadID() != "" && dec.res.Answer == "" {
 						return nil, fmt.Errorf("%w: %v", ErrStaleSession, derr)
 					}
 					return dec.res, derr
 				}
 				if strings.TrimSpace(dec.res.Answer) == "" {
-					return nil, errors.New("claude returned empty answer")
+					return dec.res, errors.New("claude returned empty answer")
 				}
 				return dec.res, nil
 			}
@@ -659,13 +659,13 @@ func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest,
 					}
 					if done {
 						if derr != nil {
-							if isStaleClaudeError(derr.Error(), "") && s.ThreadID() != "" && dec.res.Answer == "" {
+							if !dec.res.hasGrants() && isStaleClaudeError(derr.Error(), "") && s.ThreadID() != "" && dec.res.Answer == "" {
 								return nil, fmt.Errorf("%w: %v", ErrStaleSession, derr)
 							}
 							return dec.res, derr
 						}
 						if strings.TrimSpace(dec.res.Answer) == "" {
-							return nil, errors.New("claude returned empty answer")
+							return dec.res, errors.New("claude returned empty answer")
 						}
 						return dec.res, nil
 					}
@@ -675,7 +675,7 @@ func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest,
 						return dec.res, s.readErr
 					}
 					stderrMsg := strings.TrimSpace(s.stderrBuf.String())
-					if isStaleClaudeError(stderrMsg, "") && s.ThreadID() != "" {
+					if !dec.res.hasGrants() && isStaleClaudeError(stderrMsg, "") && s.ThreadID() != "" {
 						return nil, fmt.Errorf("%w: %s", ErrStaleSession, sanitizeDiagnosticText(stderrMsg, 400))
 					}
 					if safeStderr := sanitizeDiagnosticText(stderrMsg, 400); safeStderr != "" {

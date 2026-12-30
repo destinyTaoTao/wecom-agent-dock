@@ -33,7 +33,11 @@ func (w *setupWizard) availableAgents(cfg *config.Config) []string {
 	eng := agent.NewEngine(cfg.Agents, agent.PoolOptions{})
 	defer eng.Close()
 	var available []string
-	for _, check := range w.detect(context.Background(), cfg) {
+	detect := w.detect
+	if detect == nil {
+		detect = detectAgents
+	}
+	for _, check := range detect(context.Background(), cfg) {
 		switch {
 		case cfg.NativeGroupMode() != "" && !eng.Capabilities(check.Name).SupportsNativeGroup:
 			fmt.Fprintf(w.out, "  -  %s  不支持原生群\n", check.Name)
@@ -66,9 +70,54 @@ func (w *setupWizard) chooseAgent(available []string, current string) (string, e
 	return choice, err
 }
 
+// Only a profile in use needs a CLI probe. An inactive adapter can be
+// configured ahead of installing its binary. Never print CLI output.
+func (w *setupWizard) checkProfile(cfg *config.Config, name string) error {
+	fmt.Fprintf(w.out, "复核 %s 的模型、强度和权限参数，不发起模型对话。\n", name)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var st agent.CheckStatus
+	if w.detect != nil {
+		for _, c := range w.detect(ctx, cfg) {
+			if c.Name == name {
+				st = c
+				break
+			}
+		}
+	} else {
+		e := agent.NewEngine(cfg.Agents, agent.PoolOptions{})
+		defer e.Close()
+		st = e.CheckSelection(ctx, cfg, agent.Selection{Agent: name})
+	}
+	if st.Available {
+		return nil
+	}
+	hint := "请核对 CLI 安装、版本和当前权限。"
+	for _, flag := range []string{"--effort", "--model", "--config"} {
+		if strings.Contains(st.Error, flag) {
+			hint = "CLI 缺少 " + flag + " 参数，请升级或输入 default 清除对应覆盖。"
+			break
+		}
+	}
+	return fmt.Errorf("%s 参数检查未通过。%s", name, hint)
+}
+
 func (w *setupWizard) checkAgentSettings(prior, next *config.Config, raw []byte) error {
 	// Unrelated edits must not require an installed CLI.
 	if prior.GroupMode == next.GroupMode && prior.DMPolicy == next.DMPolicy && prior.DefaultAgent == next.DefaultAgent && groupDefaultsValid(next) {
+		for _, name := range profileAgents {
+			if name != next.DefaultAgent && !slices.ContainsFunc(next.Bots, func(b config.BotConfig) bool { return b.DefaultAgent == name }) {
+				continue
+			}
+			old := agent.ResolveProfile(prior.Agents, name, "", "")
+			p := agent.ResolveProfile(next.Agents, name, "", "")
+			// Allow removing stale overrides even if a CLI was uninstalled.
+			if (p.Model != "" && p.Model != old.Model) || (p.Effort != "" && p.Effort != old.Effort) {
+				if err := w.checkProfile(next, name); err != nil {
+					return fmt.Errorf("%w 可在 configure 选 9 调整。", err)
+				}
+			}
+		}
 		return nil
 	}
 	// Parse fills inherited defaults. A bot explicitly pinned to the same
@@ -93,7 +142,7 @@ func (w *setupWizard) checkAgentSettings(prior, next *config.Config, raw []byte)
 	if len(issues) == 0 {
 		return nil
 	}
-	return errors.New(strings.Join(issues, "\n") + "\n可在 configure 选 3 调整群权限或选 6 调整私聊策略。")
+	return errors.New(strings.Join(issues, "\n") + "\n可在 configure 选 3 调整群权限、选 6 调整私聊策略，或选 9 清除不支持的模型和强度。")
 }
 
 func (w *setupWizard) chooseMode(current string) (string, error) {
@@ -228,25 +277,30 @@ func (w *setupWizard) confirmSave(cfg, prior *config.Config, firstSetup bool) er
 	if firstSetup {
 		fmt.Fprintln(w.out, "输入 1 改权限与模型，2 改群偏好，3 改目录，4 改机器人和凭据。back 返回第 4 步。")
 	}
-	if initialFull {
-		fmt.Fprint(w.out, "确认以 native-full 保存并允许群成员使用本机工具？ [y/N] ")
-	} else if word != "" {
-		fmt.Fprintf(w.out, "输入 %s 确认并保存，回车取消。 ", word)
-	} else {
-		fmt.Fprint(w.out, "确认保存？ [y/N] ")
+	for {
+		if initialFull {
+			fmt.Fprint(w.out, "确认以 native-full 保存并允许群成员使用本机工具？ [y/N] ")
+		} else if word != "" {
+			fmt.Fprintf(w.out, "输入 %s 确认并保存，回车取消。 ", word)
+		} else {
+			fmt.Fprint(w.out, "确认保存？ [y/N] ")
+		}
+		s, err := w.line()
+		if err != nil {
+			return err
+		}
+		if firstSetup && len(s) == 1 && s[0] >= '1' && s[0] <= '4' {
+			w.editStep = int(s[0] - '0')
+			return errWizardBack
+		}
+		if word != "" && s == word || (word == "" || initialFull) && slices.Contains([]string{"y", "yes", "是", "确认"}, strings.ToLower(s)) {
+			return nil
+		}
+		if !firstSetup || slices.Contains([]string{"", "n", "no", "q", "cancel", "否", "取消"}, strings.ToLower(s)) {
+			return errors.New("已取消，未保存配置。")
+		}
+		fmt.Fprintln(w.out, "未识别确认输入，已保留本轮设置。输入 1 到 4 修改对应步骤，回车取消。")
 	}
-	s, err := w.line()
-	if err != nil {
-		return err
-	}
-	if firstSetup && len(s) == 1 && s[0] >= '1' && s[0] <= '4' {
-		w.editStep = int(s[0] - '0')
-		return errWizardBack
-	}
-	if word != "" && s == word || (word == "" || initialFull) && slices.Contains([]string{"y", "yes", "是", "确认"}, strings.ToLower(s)) {
-		return nil
-	}
-	return errors.New("已取消，未保存配置。")
 }
 
 var settingKeys = []string{
@@ -279,7 +333,7 @@ func cmdSettings(args []string, input io.Reader, out io.Writer) int {
 		fmt.Fprintln(out, "用法  config show | config set <key> <value> | configure [-section agent|access|wecom]\n可选键  "+strings.Join(settingKeys, " / "))
 		return 2
 	}
-	w := setupWizard{in: bufio.NewScanner(input), out: out, detect: detectAgents, section: section}
+	w := setupWizard{in: bufio.NewScanner(input), out: out, section: section}
 	w.secret = w.hiddenLine
 	if err := w.settings(*path, action, fs.Args()); err != nil {
 		fmt.Fprintln(out, err)
@@ -293,7 +347,7 @@ func (w *setupWizard) settingsMenu() {
 	case "agent":
 		fmt.Fprintln(w.out, "\nAgent 与模型  1 默认 Agent   9 模型和思考强度   12 受控 Claude 读取本机模型与认证设置")
 	case "access":
-		fmt.Fprintln(w.out, "\n访问权限  3 群权限   6 私聊策略   11 机器人和管理员（单独保存）")
+		fmt.Fprintln(w.out, "\n访问权限  3 群权限   4 项目目录   6 私聊策略   11 机器人和管理员（单独保存）")
 	case "wecom":
 		fmt.Fprintln(w.out, "\n企业微信  10 企微工具授权   11 机器人、凭据和管理员（单独保存）")
 	default:

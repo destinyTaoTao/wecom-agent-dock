@@ -50,7 +50,15 @@ func (r *TurnResult) recordCLIError(service string, output any) {
 		_, text, _ = strings.Cut(text, "\n")
 	}
 	if a := wecom.ParseCLIAuthorization(text); a != nil {
-		r.Grant = a
-		r.GrantService = service
+		if r.Grants == nil {
+			r.Grants = make(map[string]*wecom.CLIAuthorization)
+		}
+		r.Grants[service] = a
 	}
+}
+
+// A denied tool call proves the CLI did receive the request, even if it
+// failed before producing a preview or final answer. Do not replay it.
+func (r *TurnResult) hasGrants() bool {
+	return r != nil && len(r.Grants) != 0
 }

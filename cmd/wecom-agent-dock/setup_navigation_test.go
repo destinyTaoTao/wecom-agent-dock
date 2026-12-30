@@ -106,6 +106,12 @@ func TestConfigureSectionsAndBack(t *testing.T) {
 			!strings.Contains(out.String(), marker) || !strings.Contains(out.String(), "常用设置") || !bytes.Equal(raw, botRead(t, path)) {
 			t.Fatalf("wrong menu or unexpected save in %s", section)
 		}
+		if section == "access" {
+			menu, _, _ := strings.Cut(out.String(), "输入 all")
+			if !strings.Contains(menu, "4 项目目录") {
+				t.Fatal("settings group hides the project root")
+			}
+		}
 	}
 	var out bytes.Buffer
 	if cmdSettings([]string{"configure", "-section", "invalid", "-config", path}, strings.NewReader(""), &out) != 2 {

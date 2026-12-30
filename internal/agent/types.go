@@ -97,8 +97,8 @@ type TurnRequest struct {
 }
 
 type TurnResult struct {
-	Grant        *wecom.CLIAuthorization `json:"-"`
-	GrantService string                  `json:"-"`
+	// Only the latest valid denial per detected wecom-cli service survives a turn.
+	Grants map[string]*wecom.CLIAuthorization `json:"-"`
 	// Counts require paired tool IDs. A return is not proof of business success.
 	ToolCalls, ToolReturns, ToolFailures int
 	Tools                                []string // Observed tool requests only, never tool arguments or an assertion of success.

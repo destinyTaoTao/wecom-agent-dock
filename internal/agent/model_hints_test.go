@@ -55,6 +55,8 @@ func TestLocalModelHintsAreBoundedAndNeverLoadProviderFields(t *testing.T) {
 	oc := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json")
 	write(oc, `{"model":"beta/current","provider":{"beta":{"options":{"apiKey":"private-placeholder"},"models":{"current":{"variants":{"deep":{},"off":{"disabled":true}}},"other":{}}},"alpha":{"models":{"light":{},"sk-example":{}}}}}`)
 	check("opencode", "beta/current", "alpha/light", "beta/current#deep", "beta/other")
+	write(oc, `{"providers":{"alpha":{"settings":{"apiKey":"private-placeholder"},"models":{"tiny":{"variants":{"quick":{},"off":{"disabled":true}}},"x":{}}}},"provider":{"alpha":{"models":{"tiny":{},"legacy":{}}}}}`)
+	check("opencode", "alpha/legacy", "alpha/tiny", "alpha/tiny#quick", "alpha/x")
 	write(oc, `{"model":"route"}`+strings.Repeat(" ", maxModelFile))
 	check("opencode")
 	write(oc, `{"model":"partial"`)

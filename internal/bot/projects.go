@@ -23,8 +23,9 @@ import (
 // Lock ordering: never acquire code or perform Git/network I/O while holding mu;
 // mu and syncMu are always short leaf critical sections.
 type roomState struct {
-	mu   sync.Mutex
-	code sync.RWMutex
+	mu          sync.Mutex
+	code        sync.RWMutex
+	memberTurns map[*memberTurn]struct{} // ordinary group requests, guarded by mu
 
 	syncMu     sync.Mutex
 	syncSeq    uint64
@@ -126,13 +127,17 @@ func (b *Bot) replaceWorkspace(g *store.Group) error {
 	return nil
 }
 
-func (b *Bot) saveAccess(g *store.Group) error {
-	g.Epoch++
-	if err := b.store.UpsertGroup(g); err != nil {
-		return err
+// A list edit has no effect on an administrator's workspace operation.
+// Each commit reads the current group again under room.mu, so the latest
+// membership is kept without allowing unrelated edits to be overwritten.
+func sameWorkspace(current, before *store.Group) bool {
+	if current == nil || before == nil {
+		return current == before
 	}
-	b.cancelRoom(g.ChatID)
-	return nil
+	copy := *current
+	copy.Allowlist, copy.AllowedUsers, copy.BlockedUsers = before.Allowlist, before.AllowedUsers, before.BlockedUsers
+	copy.UpdatedAt = before.UpdatedAt
+	return reflect.DeepEqual(&copy, before)
 }
 
 // One cancellation covers an entire manual operation, including the gaps
@@ -179,7 +184,7 @@ func (s *projectSync) verify(b *Bot, msg *wecom.IncomingMessage) error {
 		return errors.New("同步已取消或超时，未应用绑定。")
 	}
 	current, err := b.store.GetGroup(msg.ChatID)
-	if err != nil || s.cfg != b.config() || !b.IsAdmin(msg.UserID) || !reflect.DeepEqual(current, s.before) {
+	if err != nil || s.cfg != b.config() || !b.IsAdmin(msg.UserID) || !sameWorkspace(current, s.before) {
 		return errors.New("同步期间群配置或权限已变化，未覆盖最新配置，请重新确认。")
 	}
 	return nil

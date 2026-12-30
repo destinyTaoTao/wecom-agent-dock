@@ -36,7 +36,7 @@ func TestWizardRetriesEachFieldAndKeepsAgentSettings(t *testing.T) {
 	if err != nil || c.ValidateForRun() != nil {
 		t.Fatal("invalid configuration after retry")
 	}
-	if checks != 1 || c.GroupMode != "native-full" || c.DefaultAgent != "codex" || c.DefaultRole != "qa" ||
+	if checks != 2 || c.GroupMode != "native-full" || c.DefaultAgent != "codex" || c.DefaultRole != "qa" ||
 		c.ProjectRoot != root || c.Agents.Codex.Model != "vendor/route.v1:fast" || c.Agents.Codex.Effort != "xhigh" ||
 		c.Access.WeComCLI != "wecom-cli" || len(c.Admins) != 1 || c.Admins[0] != "one" ||
 		len(c.Bots) != 1 || c.Bots[0].Name != "team" || c.Bots[0].BotID != "sample-bot" || c.Bots[0].BotSecret != "sample-key" {
@@ -111,6 +111,10 @@ func TestWizardClaudeProviderRequiresSeparateConsent(t *testing.T) {
 	}
 }
 
+func installedCodex(_ context.Context, _ *config.Config) []agent.CheckStatus {
+	return []agent.CheckStatus{{Name: "codex", Available: true}}
+}
+
 func TestConfigureProfilesPreservesSettingsAndReferences(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	path, raw := editFixture(t)
@@ -121,6 +125,7 @@ func TestConfigureProfilesPreservesSettingsAndReferences(t *testing.T) {
 	run := func(action, input string, args ...string) string {
 		t.Helper()
 		w, out := newTestWizard(t, input)
+		w.detect = installedCodex
 		if err := w.settings(path, action, args); err != nil {
 			t.Fatalf("%s: %v", action, err)
 		}
@@ -181,6 +186,7 @@ func TestConfigureSelectsLocalModelWithoutImportingProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 	w, out := newTestWizard(t, wizardLines("9", "codex", "#8", "#1", "high", "", "y"))
+	w.detect = installedCodex
 	if err := w.settings(path, "configure", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -217,6 +223,7 @@ func TestSetAddsMissingSectionsAndRejectsInvalidOverrides(t *testing.T) {
 		{"agents.opencode.model", "vendor/model#deep"}, {"access.wecom_cli", filepath.Join(filepath.Dir(path), "cli dir", "wecom-cli")},
 	} {
 		w, _ := newTestWizard(t, "y\n")
+		w.detect = installedCodex
 		if err := w.settings(path, "set", spec[:]); err != nil {
 			t.Fatalf("failed to add %s: %v", spec[0], err)
 		}

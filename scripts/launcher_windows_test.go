@@ -16,7 +16,7 @@ import (
 func TestWindowsManagementLaunchers(t *testing.T) {
 	t.Chdir("..")
 	root := filepath.Join(t.TempDir(), "release [中文] & !' space")
-	for _, file := range []string{"stop.cmd", "autostart.cmd", "scripts/manage.ps1"} {
+	for _, file := range []string{"stop.cmd", "autostart.cmd", "manage.cmd", "scripts/manage.ps1"} {
 		if err := copyPublicFile(file, root); err != nil {
 			t.Fatal(err)
 		}
@@ -56,6 +56,7 @@ exit 22
 	}
 	invoke("stop", "Y", "", 1)
 	invoke("autostart", "2", "", 1)
+	invoke("manage", "", "", 1)
 	// Simulate interactive input only in the test copy. No task cmdlet runs.
 	name := filepath.Join(root, "scripts", "manage.ps1")
 	raw, err := os.ReadFile(name)
@@ -63,10 +64,19 @@ exit 22
 	if err != nil || !strings.Contains(string(raw), guard) {
 		t.Fatalf("missing interactive guard: %v", err)
 	}
-	script := strings.Replace(string(raw), guard, "function Read-Host { [Console]::ReadLine() }\r\nif ($false)", 1)
+	const simulated = `function Read-Host { [Console]::ReadLine() }
+function Start-Process {
+    param($FilePath,$ArgumentList,$WorkingDirectory,$WindowStyle)
+    if ($FilePath -ne (Join-Path $root 'wecom-agent-dock.exe') -or $ArgumentList -ne 'manage' -or
+        $WorkingDirectory -ne $root -or $WindowStyle -ne 'Normal' -or $args.Count) { throw 'unexpected invocation' }
+    [IO.File]::WriteAllText((Join-Path $root 'calls'), 'menu')
+}
+if ($false)`
+	script := strings.Replace(string(raw), guard, simulated, 1)
 	if err := os.WriteFile(name, []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
+	invoke("manage", "", "menu", 0)
 	invoke("autostart", "1", "", 1)
 	if err := os.WriteFile(filepath.Join(root, "config.yaml"), []byte("synthetic"), 0600); err != nil {
 		t.Fatal(err)
@@ -78,7 +88,7 @@ exit 22
 
 func TestWindowsManagementClassifiesNonRunCommands(t *testing.T) {
 	const probe = `. .\instance-lib.ps1
-foreach ($op in 'setup','configure','bots','config','projects','skills') {
+foreach ($op in 'setup','configure','bots','config','projects','skills','manage') {
     if ((Parse-WeComAgentDockExeArguments -Tokens @($op,'-config','config.yaml')).Kind -ne 'NonRun') { throw $op }
 }
 if ((Parse-WeComAgentDockExeArguments -Tokens @('run','-config','config.yaml')).Kind -ne 'Run') { throw 'run' }`

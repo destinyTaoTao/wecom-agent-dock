@@ -171,6 +171,53 @@ func (b *Bot) allowGroupMember(g *store.Group, userID string) bool {
 	return true
 }
 
+type memberTurn struct {
+	user   string
+	cancel context.CancelFunc
+}
+
+// Capture admission and register the revocation callback under the same lock
+// as list edits. A revoke followed by an immediate re-grant cannot revive a
+// pending submission, a queued request, or an answer still being delivered.
+func (b *Bot) admitGroupTurn(ctx context.Context, chat, user string) (*store.Group, context.Context, func(), error) {
+	room := b.room(chat)
+	room.mu.Lock()
+	defer room.mu.Unlock()
+	g, err := b.store.GetGroup(chat)
+	if err != nil || g == nil || !g.Enabled || !b.allowGroupMember(g, user) {
+		return g, ctx, nil, err
+	}
+	if room.memberTurns == nil {
+		room.memberTurns = make(map[*memberTurn]struct{})
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	turn := &memberTurn{user: user, cancel: cancel}
+	room.memberTurns[turn] = struct{}{}
+	return g, ctx, func() {
+		cancel()
+		room.mu.Lock()
+		delete(room.memberTurns, turn)
+		room.mu.Unlock()
+	}, nil
+}
+
+// Caller holds room.mu. Do not advance the workspace epoch for roster edits.
+// The scheduler removes queued requests when their parent context is canceled.
+func (b *Bot) saveAccess(g *store.Group) error {
+	if err := b.store.UpsertGroup(g); err != nil {
+		return err
+	}
+	room := b.room(g.ChatID)
+	for turn := range room.memberTurns {
+		if !b.allowGroupMember(g, turn.user) {
+			turn.cancel()
+			delete(room.memberTurns, turn)
+			b.engine.EvictUser(g.ChatID, turn.user)
+		}
+	}
+	return nil
+}
+
 // Opening a room never clears either the bot's admission policy or the
 // room's lists. Avoid suggesting that everyone in the room can now ask.
 func (b *Bot) groupAccessNotice(g *store.Group, botName string) string {

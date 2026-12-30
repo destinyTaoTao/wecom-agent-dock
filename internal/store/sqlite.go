@@ -1082,6 +1082,17 @@ func percentileInt64(values []int64, pct int) int64 {
 
 // --- KV State (e.g. dynamic admins) ---
 
+// ReadKV opens an existing database without running setup or migrations.
+// In particular, a running instance may have uncheckpointed WAL entries.
+func ReadKV(dbPath, key string) (string, error) {
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath)+"&mode=ro")
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	return (&Store{db: db}).GetKV(key)
+}
+
 func (s *Store) GetKV(key string) (string, error) {
 	var val string
 	err := s.db.QueryRow(`SELECT value FROM kv_state WHERE key = ?`, key).Scan(&val)

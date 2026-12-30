@@ -124,7 +124,7 @@ func TestRepeatedInitPreservesNotesAndBinding(t *testing.T) {
 }
 
 func TestInFlightProjectChangeCannotOverrideLaterAdminAction(t *testing.T) {
-	for _, action := range []string{"/off", "/env sit2", "/context append new", "revoke", "reload", "/stop"} {
+	for _, action := range []string{"/off", "/env sit2", "/context append new", "revoke", "reload", "/stop", "/reset all confirm"} {
 		t.Run(action, func(t *testing.T) {
 			b, _, tr := fixture(t)
 			dispatch(b, tr, "first", "owner", "/init")

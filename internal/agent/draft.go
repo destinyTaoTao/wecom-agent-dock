@@ -15,6 +15,19 @@ import (
 
 var errDraftUnavailable = errors.New("当前引擎无法安全完成文本整理，请手动填写")
 
+// Only allow fixed guidance across the draft boundary, never a CLI diagnostic.
+type draftHint string
+
+func (e draftHint) Error() string { return string(e) }
+
+func DraftFailureHint(err error) string {
+	var hint draftHint
+	if errors.As(err, &hint) {
+		return string(hint)
+	}
+	return ""
+}
+
 // Draft deliberately bypasses RunTurn: no workspace prompt, user history,
 // persistent pool, automatic retry, previews or access to chat resources.
 func (e *Engine) Draft(ctx context.Context, selection Selection, instructions, input string, dropEnv []string) (string, error) {
@@ -53,9 +66,12 @@ func (e *Engine) Draft(ctx context.Context, selection Selection, instructions, i
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if result != nil && (result.observedTool || result.ToolCalls != 0 || result.ToolReturns != 0 || result.ToolFailures != 0 || len(result.Tools) != 0 || result.Grant != nil || result.ForcedExit) {
+	if result != nil && (result.observedTool || result.ToolCalls != 0 || result.ToolReturns != 0 || result.ToolFailures != 0 || len(result.Tools) != 0 || len(result.Grants) != 0 || result.ForcedExit) {
 		slog.Warn("discarding unsafe draft result", "agent", a.Name(), "tools", result.ToolCalls, "forced_exit", result.ForcedExit)
 		return "", errDraftUnavailable
+	}
+	if hint := FailureHint(err); hint != "" {
+		return "", draftHint(hint)
 	}
 	if err != nil || result == nil || strings.TrimSpace(result.Answer) == "" || result.WarmHit {
 		return "", errDraftUnavailable

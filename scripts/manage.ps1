@@ -1,7 +1,7 @@
 ﻿[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('Stop', 'Autostart', 'Inspect', 'Resume')]
+    [ValidateSet('Stop', 'Autostart', 'Inspect', 'Resume', 'Menu')]
     [string]$Action
 )
 
@@ -34,6 +34,15 @@ $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedire
 if (-not $interactive) {
     [Console]::Error.WriteLine('请双击入口，或在终端使用 scripts 目录中的管理脚本。')
     exit 1
+}
+
+if ($Action -eq 'Menu') {
+    # Give the interactive menu its own console. Otherwise cmd.exe also
+    # receives Ctrl+C and asks to terminate the batch file on menu exit.
+    $exe = Join-Path $root 'wecom-agent-dock.exe'
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw '请完整解压 Windows 发行包。' }
+    Start-Process -FilePath $exe -ArgumentList 'manage' -WorkingDirectory $root -WindowStyle Normal
+    exit 0
 }
 
 Write-Host "目标配置 $config"

@@ -246,8 +246,11 @@ func (b *Bot) handleProjectDescription(ctx context.Context, msg *wecom.IncomingM
 	before := notes[p.descriptionKey()]
 	input, _ := json.Marshal(map[string]any{"name": p.Alias, "titles": projectHeadings(roots, p.Path), "previous": before, "correction": correction})
 	out, err := b.draftText(ctx, msg, cfg, describeInstructions, b.replyText(string(input), false))
-	if err != nil || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		return "项目摘要生成失败或已停止，未修改索引。"
+	}
+	if err != nil {
+		return "项目摘要生成失败，未修改索引。" + err.Error() + "。"
 	}
 	var next projectDescription
 	if len(out) > 4096 || json.Unmarshal([]byte(out), &next) != nil || !next.valid() || b.replyText(next.display(), false) != next.display() {

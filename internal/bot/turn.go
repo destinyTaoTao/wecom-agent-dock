@@ -876,10 +876,9 @@ func (b *Bot) executeTurn(
 		next = sessionAfterTurn(sess, res, audit, curHash)
 		next.Agent = sessionAgent
 	}
-	notice := b.contactNotice(cfg)
-	if res != nil && res.Grant.Valid() && cfg.Access.WeComCLI != "" && sameAccess() && turnCtx.Err() == nil {
-		b.grants.remember(msg.BotName, res.GrantService, res.Grant)
-		notice = "\n\n企微 " + res.GrantService + " 权限不足，请管理员在 5 分钟内私聊当前机器人发送 /auth " + res.GrantService + "。"
+	var notice string
+	if sameAccess() && turnCtx.Err() == nil {
+		notice = replyText(b.grantNotice(cfg, msg.BotName, res))
 	}
 	if res != nil && res.ToolCalls > 0 {
 		log.Info("tool results", "agent", effAgent, "tools", audit.Details.Tools, "calls", res.ToolCalls, "returned", res.ToolReturns, "failed", res.ToolFailures, "unconfirmed", res.ToolCalls-res.ToolReturns-res.ToolFailures)
@@ -987,7 +986,7 @@ func (b *Bot) executeTurn(
 		log.Warn("session save failed")
 		b.engine.EvictSession(sessionKey)
 	}
-	cleanAnswer := strings.TrimSpace(res.Answer) + notice
+	cleanAnswer := strings.TrimSpace(res.Answer)
 	if res.ForcedExit {
 		log.Warn("CLI stopped after confirmed result exceeded exit grace")
 		cleanAnswer = "⚠️ 已收到完整答案，CLI 退出超时，已停止等待。请核对工具执行结果，避免重复操作。\n\n" + cleanAnswer
@@ -1059,7 +1058,9 @@ func (b *Bot) executeTurn(
 		deliverText = cleanAnswer + sep + "🛡️ [管理员接管模式]"
 	}
 
-	inline, finishErr := deliver(deliverText, recoverable)
+	// Grant prompts expire independently of answers. Do not put them in
+	// recovery, shared chat history, feedback or audit previews.
+	inline, finishErr := deliver(deliverText+notice, recoverable)
 	if finishErr != nil {
 		log.Error("deliver final reply failed", "err", audit.ErrorMsg)
 		audit.Status = "delivery_unknown"

@@ -169,7 +169,7 @@ func RunProcessStream(
 	}
 	stderrStr := strings.TrimSpace(stderrBuf.String())
 	isStale := func(msg string) bool {
-		return isResume && spec.StaleErrorCheck != nil && spec.StaleErrorCheck(msg, stderrStr)
+		return isResume && !res.hasGrants() && spec.StaleErrorCheck != nil && spec.StaleErrorCheck(msg, stderrStr)
 	}
 
 	if parseErr != nil {
@@ -218,10 +218,10 @@ func RunProcessStream(
 			}
 			safeStderr := sanitizeDiagnosticText(stderrStr, 400)
 			if safeStderr != "" {
-				return nil, fmt.Errorf("%s returned empty answer: %s", agentName, safeStderr)
+				return res, fmt.Errorf("%s returned empty answer: %s", agentName, safeStderr)
 			}
 		}
-		return nil, fmt.Errorf("%s returned empty answer", agentName)
+		return res, fmt.Errorf("%s returned empty answer", agentName)
 	}
 	return res, nil
 }
