@@ -56,8 +56,13 @@ func (a *OpenCodeAdapter) Capabilities() Capabilities {
 }
 
 func (a *OpenCodeAdapter) Check(ctx context.Context) CheckStatus {
-	st := openCodeVersion(ctx, a.getConfig().Binary)
-	return checkFlags(ctx, st, "run", "--standalone", "--format")
+	cfg := a.getConfig()
+	st := openCodeVersion(ctx, cfg.Binary)
+	flags := []string{"--standalone", "--format"}
+	if cfg.Model != "" {
+		flags = append(flags, "--model")
+	}
+	return checkFlags(ctx, st, "run", flags...)
 }
 
 func openCodeVersion(ctx context.Context, binary string) CheckStatus {

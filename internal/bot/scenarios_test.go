@@ -383,7 +383,12 @@ func TestChangingWorkspaceKeepsEachMembersThread(t *testing.T) {
 				}
 				threads[user] = "tid-" + first.SessionKey
 			}
-			send("admin1", "/env SIT6")
+			if got := send("admin1", "/env SIT6"); !strings.Contains(got, "停止本群") || !strings.Contains(got, "/last") || !strings.Contains(got, "/continue") {
+				t.Fatal(got)
+			}
+			if got := send("admin1", "/env sit6"); !strings.Contains(got, "设置未变") || strings.Contains(got, "/last") {
+				t.Fatal(got)
+			}
 			if strings.Contains(send("alice", "/last"), "ok:") {
 				t.Fatal("replayed an answer from a different environment")
 			}
@@ -402,7 +407,12 @@ func TestChangingWorkspaceKeepsEachMembersThread(t *testing.T) {
 					t.Fatal("continued using the previous environment's tools")
 				}
 			}
-			send("admin1", "/dir beta")
+			if got := send("admin1", "/dir beta"); !strings.Contains(got, "/last") || !strings.Contains(got, "/continue") {
+				t.Fatal(got)
+			}
+			if got := send("admin1", "/dir beta"); !strings.Contains(got, "设置未变") || strings.Contains(got, "/last") {
+				t.Fatal(got)
+			}
 			for _, user := range []string{"alice", "bob"} {
 				refreshed := ask(user, "继续查订单")
 				if refreshed.ThreadID != threads[user] || refreshed.WorkDir != beta ||
@@ -709,7 +719,7 @@ func TestScenarioPrivilegeEscalationAndSecurityBoundaries(t *testing.T) {
 	}
 
 	// Disabled group blocks ordinary member.
-	sendMsg(b, tr, "g-sec", "group", "admin1", "sec-allow-all", "/allow all", "")
+	sendMsg(b, tr, "g-sec", "group", "admin1", "sec-allow-all", "/allow all confirm", "")
 	sendMsg(b, tr, "g-sec", "group", "admin1", "sec-off", "/off", "")
 	sendMsg(b, tr, "g-sec", "group", "member2", "sec-off-ask", "查问题", "")
 	if !strings.Contains(tr.latest(), "已关闭") || len(adp.snapshotCalls()) != 0 {

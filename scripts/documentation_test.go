@@ -145,6 +145,11 @@ func TestGuideConfigurationExamples(t *testing.T) {
 	if err := base.ValidateForRun(); err != nil {
 		t.Fatal(err)
 	}
+	if base.GroupMode != "restricted" || base.Agents.Codex.Model != "" || base.Agents.Codex.Effort != "" ||
+		base.Agents.Claude.Model != "" || base.Agents.Claude.Effort != "" || base.Agents.Claude.UseModelSettings ||
+		base.Agents.OpenCode.Model != "" || base.Access.WeComCLI != "" {
+		t.Fatal("minimal installation must keep restricted mode, CLI defaults and optional account integrations off")
+	}
 	skillDir := filepath.Join(base.DataDir, "skills", "order-guide")
 	if err := os.MkdirAll(skillDir, 0700); err != nil {
 		t.Fatal(err)

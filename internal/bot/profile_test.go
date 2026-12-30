@@ -11,7 +11,7 @@ func TestGroupEngineEffortAndReset(t *testing.T) {
 	b.engine.Register(claude)
 	dispatch(b, tr, "1", "owner", "/init\n背景：结算排查\n引擎：codex default medium")
 	dispatch(b, tr, "2", "dev", "查询代码")
-	if len(codex.calls) != 1 || codex.calls[0].Effort != "medium" || codex.calls[0].Model != "gpt-6.2-sol" {
+	if len(codex.calls) != 1 || codex.calls[0].Effort != "medium" || codex.calls[0].Model != "" {
 		t.Fatal("structured initialization did not reach the adapter")
 	}
 	before, err := b.store.GetGroup("g")
@@ -46,7 +46,7 @@ func TestGroupEngineEffortAndReset(t *testing.T) {
 	}
 	dispatch(b, tr, "9", "owner", "/agent default")
 	dispatch(b, tr, "10", "dev", "查询项目实现")
-	if len(codex.calls) != 3 || codex.calls[2].ThreadID != "" || codex.calls[2].Effort != "high" {
+	if len(codex.calls) != 3 || codex.calls[2].ThreadID != "" || codex.calls[2].Effort != "" {
 		t.Fatal("reset must start a clean thread on model or effort change")
 	}
 }

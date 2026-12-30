@@ -46,8 +46,10 @@ type Bot struct {
 	engine             *agent.Engine
 	sched              *scheduler.Scheduler
 
-	liveBots map[string]botRuntimeConfig // running connection name -> active policy
-	clients  []*wecom.Client
+	liveBots         map[string]botRuntimeConfig // running connection name -> active policy
+	clients          []*wecom.Client
+	statusMu         sync.Mutex
+	connectionStatus map[string]string // last safe diagnostic per running bot
 
 	adminMu       sync.RWMutex
 	configAdmins  map[string]bool
@@ -413,8 +415,7 @@ func New(cfg *config.Config, st *store.Store, wsMgr *workspace.Manager, eng *age
 		if err != nil {
 			return nil, err
 		}
-		b.pairExpiresAt = b.now().Add(pairCodeTTL)
-		b.pairFailures = 0
+		// The first accepted subscription starts the pairing window.
 	}
 	for _, bc := range cfg.Bots {
 		b.liveBots[bc.Name] = botRuntimeConfig{
@@ -489,9 +490,7 @@ func (b *Bot) Start(parent context.Context) error {
 			OnFeedback: func(_ *wecom.Client, ev *wecom.FeedbackEvent) {
 				b.HandleFeedback(ev)
 			},
-			OnStatus: func(name, status string, err error) {
-				b.writeStatusFile(name, status, err)
-			},
+			OnStatus: b.onConnectionStatus,
 		})
 		if err := client.Start(ctx); err != nil {
 			cancel()
@@ -563,18 +562,33 @@ func (b *Bot) StatusSnapshot() map[string]any {
 	return out
 }
 
-func (b *Bot) writeStatusFile(botName, status string, err error) {
-	cfg := b.config()
-	statusPath := filepath.Join(cfg.DataDir, "status.txt")
-	line := fmt.Sprintf("%s  [%s] %s", time.Now().Format("2006-01-02 15:04:05"), botName, status)
-	if err != nil {
-		line += " (" + err.Error() + ")"
+func (b *Bot) onConnectionStatus(name, status string, err error) {
+	detail := wecom.ConnectionHint(status, err)
+	path := filepath.Join(b.config().DataDir, "status.txt")
+	// Multiple bots can come online concurrently. Avoid overwriting another
+	// bot's diagnostic or repeatedly printing the same recovery steps.
+	b.statusMu.Lock()
+	if b.connectionStatus == nil {
+		b.connectionStatus = make(map[string]string)
 	}
-	if b.PairCode() != "" {
-		line += "  |  未配置管理员，请在启动控制台查看配对码"
+	line := fmt.Sprintf("[%q] %s  %s", name, status, detail)
+	if b.connectionStatus[name] != line {
+		b.connectionStatus[name] = line
+		fmt.Println(line)
 	}
-	_ = os.MkdirAll(cfg.DataDir, 0o700)
-	_ = os.WriteFile(statusPath, []byte(line+"\n"), 0o600)
+	lines := make([]string, 0, len(b.connectionStatus))
+	for _, entry := range b.connectionStatus {
+		lines = append(lines, entry)
+	}
+	slices.Sort(lines)
+	summary := time.Now().Format("2006-01-02 15:04:05") + "\n" + strings.Join(lines, "\n") + "\n"
+	if writeErr := os.WriteFile(path, []byte(summary), 0o600); writeErr != nil {
+		slog.Warn("无法更新本机连接状态文件", "err", writeErr)
+	}
+	b.statusMu.Unlock()
+	if status == "connected" {
+		b.startPairing()
+	}
 }
 
 func (b *Bot) maintenanceLoop(ctx context.Context) {
@@ -776,13 +790,18 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		}
 		b.quickReply(ctx, tr, msg.ReplyCtx, reply)
 		handled = true
+		// Directory candidates and group membership lists belong only in the reply.
+		var preview string
+		if cmd.name != "/member" && cmd.name != "/allow" && cmd.name != "/deny" {
+			preview = truncateForLog(b.replyText(reply, false), 300)
+		}
 		b.recordAudit(&store.AuditLog{
 			BotName:      msg.BotName,
 			ChatID:       msg.ChatID,
 			UserID:       msg.UserID,
 			MsgID:        msg.MsgID,
 			Prompt:       cmd.name,
-			ReplyPreview: truncateForLog(b.replyText(reply, false), 300),
+			ReplyPreview: preview,
 			Status:       "command",
 		})
 		log.Info("handled command", "cmd", cmd.name)

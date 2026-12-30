@@ -398,7 +398,7 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 	}
 	fields := strings.Fields(strings.TrimSpace(arg))
 	if len(fields) == 0 || len(fields) > 3 {
-		return "用法：`/grant <skill> [30m|2h|1d|on] [@userid]`\n- 未填时长默认 `30m`（范围 `1m`~`7d`，`on` 为持续有效）\n- 未填 `@userid` 对本群生效，填写 `@userid` 仅对该成员生效"
+		return "用法：`/grant <skill> [30m|2h|1d|on] [id:userid]`\n- 未填时长默认 `30m`（范围 `1m`~`7d`，`on` 为持续有效）\n- 省略成员对全群生效，个人可用 `/grant <skill> 30m <userid>`。" + memberIDHint
 	}
 
 	rawSkill := strings.TrimSpace(fields[0])
@@ -412,17 +412,22 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 	hasDuration := false
 
 	for idx, tok := range fields[1:] {
-		if strings.HasPrefix(tok, "@") {
-			uid := strings.TrimSpace(strings.TrimPrefix(tok, "@"))
-			if uid == "" || len(uid) > 128 || targetUser != "" {
-				return "❌ 目标成员格式无效，请使用 `@userid`。"
+		if strings.HasPrefix(tok, "@") || strings.HasPrefix(tok, "id:") {
+			if targetUser != "" {
+				return "❌ 只能指定一名成员。" + memberIDHint
 			}
-			targetUser = uid
+			targetUser = tok
+			continue
+		}
+		// After a duration, a plain number can be a UserID. A second
+		// duration (including a malformed one) must not become a target.
+		if idx == len(fields)-2 && hasDuration && targetUser == "" && (!looksLikeDurationToken(tok) || strings.Trim(tok, "0123456789") == "") {
+			targetUser = tok
 			continue
 		}
 		if d, perm, ok, errMsg := parseGrantDurationSpec(tok); ok {
 			if hasDuration {
-				return "❌ 重复指定了委派时长，用法：`/grant <skill> [30m|2h|1d|on] [@userid]`。"
+				return "❌ 重复指定了委派时长。指定成员可用 `/grant <skill> 30m id:userid`。"
 			}
 			dur, permanent, hasDuration = d, perm, true
 			continue
@@ -432,12 +437,14 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 		if looksLikeDurationToken(tok) {
 			return "❌ 时长格式无效，支持 `30m`、`2h`、`1d`（最长 `7d`）或 `on`。"
 		}
-		// Allow bare userid in final position after a parsed duration (e.g. "/grant skill 2h alice").
-		if idx == len(fields[1:])-1 && hasDuration && targetUser == "" && len(tok) <= 128 {
-			targetUser = tok
-			continue
+		return "❌ 参数无效。个人授权用 `/grant <skill> 30m <userid>`。" + memberIDHint
+	}
+	if targetUser != "" {
+		var problem string
+		targetUser, problem = b.groupMemberTarget(msg.ChatID, targetUser)
+		if problem != "" {
+			return problem
 		}
-		return "❌ 参数无效，用法：`/grant <skill> [30m|2h|1d|on] [@userid]`（指定成员请带 `@`）。"
 	}
 
 	cfg := b.config()
@@ -508,8 +515,12 @@ func (b *Bot) handleGrantCommand(msg *wecom.IncomingMessage, arg string) string 
 		"chat", msg.ChatID, "skill", canonicalSkill, "target_user", targetUser,
 		"granted_by", msg.UserID, "expires_at", expiresAt)
 
-	reply := fmt.Sprintf("✅ **已委派技能** `%s`\n- 生效范围：%s\n- 有效期：%s\n- 回收方式：到期自动失效，或随时发 `/revoke %s`",
-		canonicalSkill, scopeLabel, ttlLabel, canonicalSkill)
+	revoke := "/revoke " + canonicalSkill
+	if targetUser != "" {
+		revoke += " " + targetUser
+	}
+	reply := fmt.Sprintf("✅ **已委派技能** `%s`\n- 生效范围：%s\n- 有效期：%s\n- 回收方式：`%s`",
+		canonicalSkill, scopeLabel, ttlLabel, revoke)
 	if !cfg.IsTrustedGroupMode() {
 		reply += "\n> 提示：当前 `group_mode` 非 `trusted`，该委派将在 `group_mode: trusted` 下生效。"
 	}
@@ -525,15 +536,17 @@ func (b *Bot) handleRevokeCommand(msg *wecom.IncomingMessage, arg string) string
 	}
 	fields := strings.Fields(strings.TrimSpace(arg))
 	if len(fields) == 0 || len(fields) > 2 {
-		return "用法：`/revoke <skill|all> [@userid]`"
+		return "用法：`/revoke <skill|all> [userid]`，省略成员会撤销所有匹配的委派。" + memberIDHint
 	}
 	targetSkill := strings.TrimSpace(fields[0])
 	revokeAll := strings.EqualFold(targetSkill, "all") || targetSkill == "全部"
 	targetUser := ""
 	if len(fields) == 2 {
-		targetUser = strings.TrimSpace(strings.TrimPrefix(fields[1], "@"))
+		// A revoke can only match an exact stored grant, even if the
+		// member's old callbacks have already been pruned.
+		targetUser, _ = parseMemberTarget(fields[1])
 		if targetUser == "" {
-			return "❌ 目标成员格式无效，请使用 `@userid`。"
+			return "❌ 目标成员格式无效，未撤销。" + memberIDHint
 		}
 	}
 
@@ -565,6 +578,9 @@ func (b *Bot) handleRevokeCommand(msg *wecom.IncomingMessage, arg string) string
 	}
 	if len(removed) == 0 {
 		b.skillGrants.mu.Unlock()
+		if targetUser != "" && strings.HasPrefix(fields[1], "@") {
+			return "未找到该 UserID 对应的个人委派，未改变全群委派。请用 `/grants` 核对。" + memberIDHint
+		}
 		if hasRemainingGroupGrantForSkill {
 			return fmt.Sprintf("ℹ️ 未找到仅针对 `%s` 的单独授权，但本群存在**全群级** `%s` 委派；如需撤销全群授权请发 `/revoke %s`。", targetUser, targetSkill, targetSkill)
 		}
@@ -625,7 +641,7 @@ func (b *Bot) handleGrantsCommand(msg *wecom.IncomingMessage) string {
 		if len(cfg.DelegableSkills) == 0 {
 			return "📋 **当前群技能委派**：无（`config.yaml` 尚未配置 `delegable_skills` 白名单）。"
 		}
-		return fmt.Sprintf("📋 **当前群技能委派**：暂无有效委派。\n- 可委派模式：`%s`\n- 授权用法：`/grant <skill> [30m|2h|1d|on] [@userid]`",
+		return fmt.Sprintf("📋 **当前群技能委派**：暂无有效委派。\n- 可委派模式：`%s`\n- 授权用法：`/grant <skill> [30m|2h|1d|on] [id:userid]`，省略成员对全群生效。",
 			strings.Join(cfg.DelegableSkills, "`, `"))
 	}
 	now := b.now()
@@ -643,7 +659,7 @@ func (b *Bot) handleGrantsCommand(msg *wecom.IncomingMessage) string {
 		}
 		fmt.Fprintf(&out, "- `%s` · %s · %s\n", g.Skill, scope, ttl)
 	}
-	out.WriteString("\n撤销发 `/revoke <skill|all> [@userid]`。")
+	out.WriteString("\n撤销发 `/revoke <skill|all> [userid]`，省略成员会撤销所有匹配的委派。")
 	return strings.TrimSpace(out.String())
 }
 

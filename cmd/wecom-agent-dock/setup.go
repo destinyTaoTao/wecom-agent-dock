@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/bot"
@@ -24,10 +26,12 @@ import (
 )
 
 type setupWizard struct {
-	in     *bufio.Scanner
-	out    io.Writer
-	detect func(context.Context, *config.Config) []agent.CheckStatus
-	secret func() (string, error)
+	in              *bufio.Scanner
+	out             io.Writer
+	detect          func(context.Context, *config.Config) []agent.CheckStatus
+	secret          func() (string, error)
+	hasWeComCLI     bool
+	modelReferences map[string]bool
 }
 
 func cmdSetup(args []string) int {
@@ -38,6 +42,8 @@ func cmdSetup(args []string) int {
 	}
 	w := setupWizard{in: bufio.NewScanner(os.Stdin), out: os.Stdout, detect: detectAgents}
 	w.secret = w.hiddenLine
+	_, lookupErr := exec.LookPath("wecom-cli")
+	w.hasWeComCLI = lookupErr == nil
 	if err := w.run(*path); err != nil {
 		fmt.Fprintln(os.Stderr, "初始化未完成。", err)
 		return 1
@@ -81,14 +87,18 @@ func (w *setupWizard) hiddenLine() (string, error) {
 }
 
 func (w *setupWizard) choose(label string, choices []string) (string, error) {
+	return w.chooseDefault(label, choices, choices[0])
+}
+
+func (w *setupWizard) chooseDefault(label string, choices []string, fallback string) (string, error) {
 	for {
-		fmt.Fprintf(w.out, "%s  %s  [回车选 %s] ", label, strings.Join(choices, " / "), choices[0])
+		fmt.Fprintf(w.out, "%s  %s  [回车选 %s] ", label, strings.Join(choices, " / "), fallback)
 		s, err := w.line()
 		if err != nil {
 			return "", err
 		}
 		if s == "" {
-			return choices[0], nil
+			return fallback, nil
 		}
 		if i, e := strconv.Atoi(s); e == nil && i > 0 && i <= len(choices) {
 			return choices[i-1], nil
@@ -100,20 +110,64 @@ func (w *setupWizard) choose(label string, choices []string) (string, error) {
 	}
 }
 
-func (w *setupWizard) chooseRoot(data string) (string, error) {
+func (w *setupWizard) chooseRoot(data, current string) (string, error) {
 	for {
-		fmt.Fprint(w.out, "代码根目录（可拖入文件夹，回车自动扫描常用开发目录） ")
+		if current == "" {
+			fmt.Fprint(w.out, "代码根目录（可拖入文件夹，回车自动扫描常用开发目录） ")
+		} else {
+			fmt.Fprint(w.out, "代码根目录（回车保留，输入 auto 改为自动扫描常用开发目录） ")
+		}
 		s, err := w.line()
 		if err != nil {
 			return "", err
 		}
 		if s == "" {
+			return current, nil
+		}
+		if s == "auto" {
 			return "", nil
 		}
 		if root, ok := projectInput(s, data); ok {
 			return root, nil
 		}
 		fmt.Fprintln(w.out, "请选择已存在的普通项目目录，避开主目录、磁盘根目录和机器人数据目录。")
+	}
+}
+
+func (w *setupWizard) readBotName(fallback string) (string, error) {
+	for {
+		fmt.Fprintf(w.out, "机器人显示名 [%s] ", fallback)
+		name, err := w.line()
+		if err != nil {
+			return "", err
+		}
+		if name == "" {
+			name = fallback
+		}
+		if name != "" && !strings.Contains(name, "${") && strings.IndexFunc(name, unicode.IsControl) < 0 {
+			return name, nil
+		}
+		fmt.Fprintln(w.out, "请输入机器人显示名，不能含变量或控制字符。")
+	}
+}
+
+func validAdminID(s string) bool {
+	return s != "" && !strings.HasPrefix(s, "@") && !strings.Contains(s, "${") && !strings.ContainsAny(s, ",，") &&
+		strings.IndexFunc(s, unicode.IsSpace) < 0 && strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func (w *setupWizard) readCredential(label string) (string, error) {
+	for {
+		fmt.Fprintf(w.out, "%s（粘贴后回车，输入不回显） ", label)
+		value, err := w.secret()
+		if err != nil {
+			return "", err
+		}
+		if value != "" && !strings.Contains(value, "${") && strings.IndexFunc(value, unicode.IsSpace) < 0 && strings.IndexFunc(value, unicode.IsControl) < 0 {
+			fmt.Fprintf(w.out, "已收到 %s。\n", label)
+			return value, nil
+		}
+		fmt.Fprintf(w.out, "%s 不能为空或含有空白、变量、控制字符，请重新粘贴。\n", label)
 	}
 }
 
@@ -170,9 +224,9 @@ func (w *setupWizard) run(path string) error {
 	}
 	cfg := config.DefaultConfig()
 	cfg.DataDir = data
-	cfg.Agents.Codex.Model, cfg.Agents.Codex.Effort = "", ""
 	fmt.Fprintln(w.out, "WeCom Agent Dock · 首次设置\n[1/5] 选择群权限和默认 Agent。保存前可以取消，稍后可用 configure 修改。")
-	cfg.GroupMode, err = w.chooseMode()
+	// Only a fresh interactive installation defaults to the host's full tools.
+	cfg.GroupMode, err = w.chooseMode(string(config.NativeFull))
 	if err != nil {
 		return err
 	}
@@ -185,30 +239,41 @@ func (w *setupWizard) run(path string) error {
 		}
 		available = w.availableAgents(cfg)
 	}
-	cfg.DefaultAgent, err = w.chooseAgent(available)
+	cfg.DefaultAgent, err = w.chooseAgent(available, "")
 	if err != nil {
+		return err
+	}
+	if err := w.setupProfile(cfg); err != nil {
 		return err
 	}
 	fmt.Fprintln(w.out, "\n[2/5] 新群偏好。视角不改变账号权限。")
-	cfg.DefaultRole, err = w.chooseRole()
+	cfg.DefaultRole, err = w.chooseRole(cfg.DefaultRole)
 	if err != nil {
 		return err
 	}
-	fmt.Fprint(w.out, "私聊仅管理员，普通执行 30 分钟，排队 10 分钟。回车沿用，输入 edit 进入高级设置（含分支同步）。 ")
-	extra, err := w.line()
-	if err != nil {
-		return err
-	}
-	if extra != "" {
-		if !strings.EqualFold(extra, "edit") {
-			return errors.New("只接受回车或 edit，未创建配置。")
-		}
-		cfg.DMPolicy, err = w.chooseDM(cfg)
+	for {
+		fmt.Fprint(w.out, "私聊仅管理员，普通执行 30 分钟，排队 10 分钟。回车沿用，输入 edit 进入高级设置（含分支同步）。 ")
+		extra, err := w.line()
 		if err != nil {
 			return err
 		}
-		if cfg.DMPolicy != config.DefaultDMPolicy && cfg.NativeGroupMode() != "" && !slices.Contains(w.availableAgents(cfg), cfg.DefaultAgent) {
-			return errors.New("该引擎不支持同时处理原生群和受控私聊，请改选仅管理员私聊。")
+		if extra == "" {
+			break
+		}
+		if !strings.EqualFold(extra, "edit") {
+			fmt.Fprintln(w.out, "请按回车沿用，或输入 edit 修改。")
+			continue
+		}
+		for {
+			cfg.DMPolicy, err = w.chooseDM(cfg)
+			if err != nil {
+				return err
+			}
+			if cfg.DMPolicy == config.DefaultDMPolicy || cfg.NativeGroupMode() == "" || slices.Contains(w.availableAgents(cfg), cfg.DefaultAgent) {
+				break
+			}
+			fmt.Fprintln(w.out, "该引擎不支持同时处理原生群和受控私聊。回车改用仅管理员私聊。")
+			cfg.DMPolicy = config.DefaultDMPolicy
 		}
 		cfg.Concurrency.TurnTimeoutSeconds, err = w.chooseNumber("普通执行超时（秒）", cfg.Concurrency.TurnTimeoutSeconds, parseTimeout)
 		if err != nil {
@@ -222,38 +287,47 @@ func (w *setupWizard) run(path string) error {
 		if err != nil {
 			return err
 		}
+		break
 	}
 	fmt.Fprintln(w.out, "\n[3/5] 选择扫描范围。未绑定项目的群可查询发现的项目，请仅选择允许共享的目录。")
-	cfg.ProjectRoot, err = w.chooseRoot(data)
+	cfg.ProjectRoot, err = w.chooseRoot(data, "")
 	if err != nil {
 		return err
 	}
-	fmt.Fprint(w.out, "\n[4/5] 企微长连接机器人显示名 [main] ")
-	name, err := w.line()
+	fmt.Fprintln(w.out, "\n[4/5] 企微长连接机器人")
+	if w.hasWeComCLI {
+		fmt.Fprintln(w.out, "检测到 wecom-cli。普通问答不需要它。启用后管理员可私聊 /auth，在本机扫码。按职务识别还需配置 access.positions。")
+		if cfg.Access.WeComCLI, err = w.choose("启用企微工具授权？", []string{"off", "wecom-cli"}); err != nil {
+			return err
+		}
+		if cfg.Access.WeComCLI == "off" {
+			cfg.Access.WeComCLI = ""
+		}
+	}
+	name, err := w.readBotName("main")
 	if err != nil {
 		return err
 	}
-	if name == "" {
-		name = "main"
+	for {
+		fmt.Fprint(w.out, "管理员 UserID（不知道就回车，启动后私聊配对） ")
+		admin, err := w.line()
+		if err != nil {
+			return err
+		}
+		if admin == "" {
+			break
+		}
+		if validAdminID(admin) {
+			cfg.Admins = []string{admin}
+			break
+		}
+		fmt.Fprintln(w.out, "请填写单个管理员 UserID，不要使用 @昵称、空格或逗号。")
 	}
-	fmt.Fprint(w.out, "管理员 UserID（不知道就回车，启动后私聊配对） ")
-	admin, err := w.line()
+	id, err := w.readCredential("Bot ID")
 	if err != nil {
 		return err
 	}
-	if strings.Contains(name+admin, "${") || strings.ContainsAny(admin, " \t,，") {
-		return errors.New("请填写有效的机器人名称和单个管理员 UserID。")
-	}
-	if admin != "" {
-		cfg.Admins = []string{admin}
-	}
-	fmt.Fprint(w.out, "Bot ID（隐藏输入） ")
-	id, err := w.secret()
-	if err != nil {
-		return err
-	}
-	fmt.Fprint(w.out, "Bot Secret（隐藏输入） ")
-	secret, err := w.secret()
+	secret, err := w.readCredential("Bot Secret")
 	if err != nil {
 		return err
 	}
@@ -266,7 +340,7 @@ func (w *setupWizard) run(path string) error {
 	if data != config.DefaultConfig().DataDir {
 		fmt.Fprintln(w.out, "已有数据将保持原样。升级旧机器人请取消并使用其原配置。")
 	}
-	if err := w.confirm(cfg, nil); err != nil {
+	if err := w.confirmSave(cfg, nil, true); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -276,11 +350,12 @@ func (w *setupWizard) run(path string) error {
 	}
 	fmt.Fprintln(w.out, "\n✓ 首次设置已保存，项目扫描结果见上方。")
 	w.summary(path, cfg)
-	fmt.Fprintln(w.out, "凭据已单独保存。用 config show 查看，configure 修改，check 自检，run 启动。模型登录和企微连接需启动后验证。")
-	if admin == "" {
-		fmt.Fprintln(w.out, "启动后 15 分钟内在企微私聊发送 /pair <code>，将 <code> 换成控制台的六位码。")
+	fmt.Fprintln(w.out, "凭据已单独保存。config show 查看设置，configure 调整模型和权限，bots 管理机器人、凭据和管理员。check 本机自检，run 启动后验证连接和问答。")
+	if len(cfg.Admins) == 0 {
+		fmt.Fprintln(w.out, "企微首次订阅成功后 15 分钟内，在私聊发送控制台给出的 /pair 六位码。配对成功后再设置登录自启。")
 	}
 	fmt.Fprintln(w.out, "私聊 /whoami 确认身份，再在可信群里 @机器人 发送 /init 或 /init template。")
+	fmt.Fprintln(w.out, "长期运行时，先完成配对并退出前台，再双击 autostart.cmd（Windows）或 autostart.command（macOS）。")
 	return nil
 }
 
@@ -355,9 +430,14 @@ func (w *setupWizard) save(ctx context.Context, path string, cfg *config.Config)
 			"turn_timeout_seconds":  cfg.Concurrency.TurnTimeoutSeconds,
 			"queue_timeout_seconds": cfg.Concurrency.QueueTimeoutSeconds,
 		},
-		"sync":   map[string]int{"ttl_minutes": cfg.Sync.TTLMinutes},
-		"bots":   []map[string]string{{"name": b.Name, "credentials_file": cred}},
-		"agents": map[string]any{"codex": map[string]string{"model": "", "effort": ""}},
+		"sync": map[string]int{"ttl_minutes": cfg.Sync.TTLMinutes},
+		"bots": []map[string]string{{"name": b.Name, "credentials_file": cred}},
+		"agents": map[string]any{
+			"codex":    map[string]string{"model": cfg.Agents.Codex.Model, "effort": cfg.Agents.Codex.Effort},
+			"claude":   map[string]any{"model": cfg.Agents.Claude.Model, "effort": cfg.Agents.Claude.Effort, "use_model_settings": cfg.Agents.Claude.UseModelSettings},
+			"opencode": map[string]string{"model": cfg.Agents.OpenCode.Model},
+		},
+		"access": map[string]string{"wecom_cli": cfg.Access.WeComCLI},
 	}
 	if err = ctx.Err(); err != nil {
 		return err

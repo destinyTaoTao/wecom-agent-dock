@@ -52,14 +52,16 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 		return nil, errEditYAML
 	}
 	lines := strings.Split(raw, eol)
-	var additions []string
+	var addition string
 	root := doc.Content[0]
 	for key, change := range changes {
 		var value string
 		switch key {
-		case "default_agent", "default_role", "group_mode", "project_root", "dm_policy":
+		case "default_agent", "default_role", "group_mode", "project_root", "dm_policy",
+			"agents.codex.model", "agents.codex.effort", "agents.claude.model", "agents.claude.effort",
+			"agents.opencode.model", "access.wecom_cli":
 			v, ok := change.(string)
-			if !ok || strings.ContainsAny(v, "\r\n\x00") || (key != "project_root" && strings.TrimSpace(v) == "") {
+			if !ok || strings.ContainsAny(v, "\r\n\x00") || (key != "project_root" && !strings.Contains(key, ".") && strings.TrimSpace(v) == "") {
 				return nil, errEditYAML
 			}
 			value = strconv.Quote(v)
@@ -69,11 +71,18 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 				return nil, errEditYAML
 			}
 			value = strconv.Itoa(v)
+		case "agents.claude.use_model_settings":
+			v, ok := change.(bool)
+			if !ok {
+				return nil, errEditYAML
+			}
+			value = strconv.FormatBool(v)
 		default:
 			return nil, errEditYAML
 		}
 		parent := root
-		for _, part := range strings.Split(key, ".") {
+		parts := strings.Split(key, ".")
+		for pos, part := range parts {
 			if parent.Kind != yaml.MappingNode || parent.Style != 0 || parent.Anchor != "" || len(parent.Content) == 0 {
 				return nil, errEditYAML
 			}
@@ -89,17 +98,21 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 			}
 			if k == nil {
 				indent := strings.Repeat(" ", parent.Content[0].Column-1)
-				if _, child, nested := strings.Cut(key, "."); parent == root && nested {
-					additions = append(additions, indent+part+":"+eol+indent+"  "+child+": "+value)
-				} else if parent == root {
-					additions = append(additions, indent+part+": "+value)
+				var add strings.Builder
+				for _, field := range parts[pos : len(parts)-1] {
+					add.WriteString(indent + field + ":" + eol)
+					indent += "  "
+				}
+				add.WriteString(indent + parts[len(parts)-1] + ": " + value + eol)
+				if parent == root && !strings.Contains(raw, "\n...") {
+					addition = add.String()
 				} else {
 					i := parent.Content[0].Line - 1
-					lines[i] = indent + part + ": " + value + eol + lines[i]
+					lines[i] = add.String() + lines[i]
 				}
 				break
 			}
-			if part == "sync" || part == "concurrency" {
+			if pos < len(parts)-1 {
 				parent = v
 				continue
 			}
@@ -129,12 +142,11 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 		}
 	}
 	raw = strings.Join(lines, eol)
-	if len(additions) > 0 {
-		sort.Strings(additions)
+	if addition != "" {
 		if !strings.HasSuffix(raw, eol) {
 			raw += eol
 		}
-		raw += strings.Join(additions, eol) + eol
+		raw += addition
 	}
 	if bom {
 		raw = "\ufeff" + raw
@@ -143,6 +155,30 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 }
 
 func editConfigFile(path string, before []byte, changes map[string]any) error {
+	data, err := editConfigYAML(before, changes)
+	if err != nil {
+		return err
+	}
+	return replaceConfigFile(path, before, data)
+}
+
+func replaceConfigFile(path string, before, data []byte) error {
+	return replaceCheckedFile(path, before, data, func(name string) error {
+		loaded, err := config.Load(name)
+		invalid := errors.New("新配置未通过校验，请检查配置项、凭据引用和引擎兼容性")
+		if err != nil || loaded.ValidateForRun() != nil {
+			return invalid
+		}
+		eng := agent.NewEngine(loaded.Agents, agent.PoolOptions{})
+		defer eng.Close()
+		if eng.ValidateGroupDefaults(loaded) != nil {
+			return invalid
+		}
+		return nil
+	})
+}
+
+func replaceCheckedFile(path string, before, data []byte, validate func(string) error) error {
 	original, err := os.Lstat(path)
 	if err != nil || !original.Mode().IsRegular() || original.Mode().Perm()&0200 == 0 {
 		return errEditChanged
@@ -175,13 +211,6 @@ func editConfigFile(path string, before []byte, changes map[string]any) error {
 	if !unchanged() {
 		return errEditChanged
 	}
-	if len(changes) == 0 {
-		return nil
-	}
-	data, err := editConfigYAML(before, changes)
-	if err != nil {
-		return err
-	}
 	temp, err := os.CreateTemp(filepath.Dir(path), ".dock-config-*.tmp")
 	if err != nil {
 		return errEditSave
@@ -195,15 +224,8 @@ func editConfigFile(path string, before []byte, changes map[string]any) error {
 	if _, err = temp.Write(data); err != nil || temp.Sync() != nil || temp.Close() != nil {
 		return errEditSave
 	}
-	loaded, err := config.Load(name)
-	invalid := errors.New("新配置未通过校验，请检查配置项、凭据引用和引擎兼容性")
-	if err != nil || loaded.ValidateForRun() != nil {
-		return invalid
-	}
-	eng := agent.NewEngine(loaded.Agents, agent.PoolOptions{})
-	defer eng.Close()
-	if eng.ValidateGroupDefaults(loaded) != nil {
-		return invalid
+	if err := validate(name); err != nil {
+		return err
 	}
 	candidate, err := os.ReadFile(name)
 	if err != nil || !bytes.Equal(candidate, data) || !unchanged() {

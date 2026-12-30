@@ -30,8 +30,8 @@ var (
 		"README.md", "docs/GETTING_STARTED.md", "config.example.yaml",
 		"docs/assets/cover.webp", "docs/assets/wecom-setup.svg", "docs/assets/conversation.svg", "docs/assets/architecture.svg", "docs/assets/context.svg",
 	}
-	windowsFiles = []string{"start.cmd", "setup.cmd", "scripts/run.ps1", "scripts/instance-lib.ps1", "scripts/start.cmd", "scripts/stop.cmd", "scripts/stop.ps1", "scripts/install-autostart.ps1"}
-	unixFiles    = []string{"start.command", "setup.command", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
+	windowsFiles = []string{"start.cmd", "setup.cmd", "stop.cmd", "autostart.cmd", "scripts/manage.ps1", "scripts/run.ps1", "scripts/instance-lib.ps1", "scripts/start.cmd", "scripts/stop.cmd", "scripts/stop.ps1", "scripts/install-autostart.ps1"}
+	unixFiles    = []string{"start.command", "setup.command", "stop.command", "autostart.command", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
 	targets      = []platform{
 		{"windows", "amd64", ".zip"}, {"darwin", "arm64", ".tar.gz"}, {"darwin", "amd64", ".tar.gz"},
 	}

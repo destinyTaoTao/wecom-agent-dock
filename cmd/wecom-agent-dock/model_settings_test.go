@@ -1,0 +1,259 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/testcli"
+)
+
+func TestWizardRetriesEachFieldAndKeepsAgentSettings(t *testing.T) {
+	home := t.TempDir()
+	testcli.Isolate(t, home)
+	root, path := t.TempDir(), filepath.Join(home, "config.yaml")
+	w, out := newTestWizard(t, wizardLines(
+		"", "", "--help", "vendor/route.v1:fast", "max", "xhigh",
+		"qa", "mistyped", "", root,
+		"wecom-cli", "${VARIABLE}", "team", "two users", "one，two", "one",
+		"", "sample-bot", "${EMPTY}", "", "sample-key", "y",
+	))
+	checks := 0
+	w.hasWeComCLI = true
+	w.detect = func(_ context.Context, c *config.Config) []agent.CheckStatus {
+		checks++
+		return []agent.CheckStatus{{Name: "codex", Available: true}}
+	}
+	if err := w.run(path); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Load(path)
+	if err != nil || c.ValidateForRun() != nil {
+		t.Fatal("invalid configuration after retry")
+	}
+	if checks != 1 || c.GroupMode != "native-full" || c.DefaultAgent != "codex" || c.DefaultRole != "qa" ||
+		c.ProjectRoot != root || c.Agents.Codex.Model != "vendor/route.v1:fast" || c.Agents.Codex.Effort != "xhigh" ||
+		c.Access.WeComCLI != "wecom-cli" || len(c.Admins) != 1 || c.Admins[0] != "one" ||
+		len(c.Bots) != 1 || c.Bots[0].Name != "team" || c.Bots[0].BotID != "sample-bot" || c.Bots[0].BotSecret != "sample-key" {
+		t.Fatal("setup restarted, changed settings or consumed the wrong field")
+	}
+	raw, _ := os.ReadFile(path)
+	for _, marker := range []string{"sample-key", "sample-bot", "${EMPTY}", "${VARIABLE}"} {
+		if strings.Contains(out.String(), marker) || bytes.Contains(raw, []byte(marker)) {
+			t.Fatal("unexpected credential or placeholder in output")
+		}
+	}
+	if strings.Count(out.String(), "已收到 Bot ID") != 1 || !strings.Contains(out.String(), "回车选 native-full") {
+		t.Fatal("credential feedback or default mode hint missing")
+	}
+}
+
+func TestWizardAgentSpecificModelAndWeComOptIn(t *testing.T) {
+	for _, tc := range []struct{ agent, model, effort string }{
+		{"claude", "other/sonnet[1m]", "max"},
+		{"opencode", "gateway/family/model:free#deep", ""},
+	} {
+		t.Run(tc.agent, func(t *testing.T) {
+			home := t.TempDir()
+			testcli.Isolate(t, home)
+			path := filepath.Join(home, "config.yaml")
+			input := []string{"restricted", tc.agent, tc.model}
+			if tc.effort != "" {
+				input = append(input, tc.effort)
+			}
+			input = append(input, "pm", "", t.TempDir(), "", "team", "", "sample-id", "sample-secret", "y")
+			w, out := newTestWizard(t, wizardLines(input...))
+			w.hasWeComCLI = true
+			if err := w.run(path); err != nil {
+				t.Fatal(err)
+			}
+			c, err := config.Load(path)
+			if err != nil || c.DefaultAgent != tc.agent || c.DefaultRole != "pm" || c.Access.WeComCLI != "" || c.Agents.Claude.UseModelSettings {
+				t.Fatal("wrong profile or implicit WeCom/Claude provider opt-in")
+			}
+			p := agent.ResolveProfile(c.Agents, tc.agent, "", "")
+			if p.Model != tc.model || p.Effort != tc.effort || !strings.Contains(out.String(), "首次订阅成功") {
+				t.Fatal("missing model, effort or pairing guidance")
+			}
+		})
+	}
+}
+
+func TestWizardClaudeProviderRequiresSeparateConsent(t *testing.T) {
+	for _, choice := range []string{"", "true"} {
+		home := t.TempDir()
+		testcli.Isolate(t, home)
+		dir := filepath.Join(home, ".claude")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"model":"alias","env":{"ANTHROPIC_MODEL":"vendor/route","ANTHROPIC_AUTH_TOKEN":"private-placeholder"}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(home, "config.yaml")
+		w, out := newTestWizard(t, wizardLines("restricted", "claude", "#9", "#2", "high", choice, "", "", t.TempDir(), "team", "", "sample-id", "sample-secret", "y"))
+		if err := w.run(path); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(path)
+		if err != nil || cfg.Agents.Claude.Model != "vendor/route" || cfg.Agents.Claude.Effort != "high" || cfg.Agents.Claude.UseModelSettings != (choice == "true") {
+			t.Fatal("selecting a model must be independent of authorizing personal settings")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || strings.Contains(out.String(), "private-placeholder") || bytes.Contains(data, []byte("private-placeholder")) {
+			t.Fatal("Claude credential crossed settings boundary")
+		}
+	}
+}
+
+func TestConfigureProfilesPreservesSettingsAndReferences(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	path, raw := editFixture(t)
+	raw = append(raw, []byte("group_mode: trusted\r\ndefault_role: qa\r\ndm_policy: open\r\nagents:\r\n  codex:\r\n    model: \"${DOCK_EDIT_SAMPLE}\"  # keep this model\r\n    effort: low  # keep effort comment\r\n")...)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(action, input string, args ...string) string {
+		t.Helper()
+		w, out := newTestWizard(t, input)
+		if err := w.settings(path, action, args); err != nil {
+			t.Fatalf("%s: %v", action, err)
+		}
+		for _, marker := range []string{"synthetic-private", "sample-secret", "DOCK_EDIT_SAMPLE"} {
+			if strings.Contains(out.String(), marker) {
+				t.Fatal("sensitive configuration in console")
+			}
+		}
+		return out.String()
+	}
+	run("configure", wizardLines("1", "", "2", "", "3", "", "4", "", "6", "", "9", "", "", "", "", ""))
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, raw) {
+		t.Fatal("enter changed an existing preference")
+	}
+	out := run("configure", wizardLines(
+		"9", "codex", "", "xhigh", "11",
+		"9", "claude", "vendor/model[1m]", "none", "max",
+		"9", "opencode", "vendor/model#fast", "10", "bad", "wecom-cli", "", "y"))
+	if !strings.Contains(out, "需单独保存") || !strings.Contains(out, "推理强度无效") {
+		t.Fatal("pending changes were lost or invalid input was accepted")
+	}
+	cfg, err := config.Load(path)
+	if err != nil || cfg.DefaultAgent != "codex" || cfg.Agents.Codex.Model != "synthetic-private" || cfg.Agents.Codex.Effort != "xhigh" ||
+		cfg.Agents.Claude.Model != "vendor/model[1m]" || cfg.Agents.Claude.Effort != "max" ||
+		cfg.Agents.OpenCode.Model != "vendor/model#fast" || cfg.Access.WeComCLI != "wecom-cli" {
+		t.Fatal("profile overrides were not saved independently")
+	}
+	saved, _ := os.ReadFile(path)
+	if !bytes.Contains(saved, []byte("\"${DOCK_EDIT_SAMPLE}\"  # keep this model\r\n")) || !bytes.Contains(saved, []byte("\"xhigh\"  # keep effort comment\r\n")) ||
+		bytes.Contains(saved, []byte("synthetic-private")) || bytes.Contains(saved, []byte("sample-secret")) {
+		t.Fatal("unrelated YAML or raw references changed")
+	}
+	info := run("show", "")
+	for _, marker := range []string{"环境变量", "vendor/model#fast", "vendor/model[1m]", "xhigh", "max", "wecom-cli"} {
+		if !strings.Contains(info, marker) {
+			t.Errorf("missing %q in show", marker)
+		}
+	}
+	run("set", "y\n", "agents.codex.effort", "default")
+	run("set", "y\n", "agents.claude.model", "default")
+	run("set", "y\n", "access.wecom_cli", "off")
+	cfg, err = config.Load(path)
+	if err != nil || cfg.Agents.Codex.Model != "synthetic-private" || cfg.Agents.Codex.Effort != "" ||
+		cfg.Agents.Claude.Model != "" || cfg.Agents.Claude.Effort != "max" || cfg.Access.WeComCLI != "" {
+		t.Fatal("default reset changed the wrong overrides")
+	}
+}
+
+func TestConfigureSelectsLocalModelWithoutImportingProvider(t *testing.T) {
+	home := t.TempDir()
+	testcli.Isolate(t, home)
+	path, _ := editFixture(t)
+	dir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("model = \"custom/team-route\"\n[model_providers.example]\napi_key = \"secret-never-copy\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, out := newTestWizard(t, wizardLines("9", "codex", "#8", "#1", "high", "", "y"))
+	if err := w.settings(path, "configure", nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil || cfg.Agents.Codex.Model != "custom/team-route" || cfg.Agents.Codex.Effort != "high" {
+		t.Fatal("did not select the offered third-party model")
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(saved, []byte("secret-never-copy")) || strings.Contains(out.String(), "secret-never-copy") {
+		t.Fatal("provider fields crossed the model selection boundary")
+	}
+}
+
+func TestSetAddsMissingSectionsAndRejectsInvalidOverrides(t *testing.T) {
+	path, raw := editFixture(t)
+	for _, spec := range [][2]string{
+		{"agents.codex.effort", "max"}, {"agents.claude.effort", "none"},
+		{"agents.claude.use_model_settings", "enabled"},
+		{"agents.opencode.effort", "high"}, {"agents.claude.model", "--help"},
+		{"agents.codex.model", "bad\narg"}, {"agents.opencode.model", "provider/model#"},
+		{"access.wecom_cli", "./untrusted"}, {"access.wecom_cli", "something-else"},
+	} {
+		w, _ := newTestWizard(t, "y\n")
+		if err := w.settings(path, "set", spec[:]); err == nil {
+			t.Fatalf("unsafe override accepted for %s", spec[0])
+		}
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, raw) {
+		t.Fatal("invalid edits changed the original file")
+	}
+	for _, spec := range [][2]string{
+		{"agents.codex.model", "provider/route"}, {"agents.codex.effort", "minimal"},
+		{"agents.claude.model", "vendor/third-party"}, {"agents.claude.effort", "HIGH"},
+		{"agents.opencode.model", "vendor/model#deep"}, {"access.wecom_cli", filepath.Join(filepath.Dir(path), "cli dir", "wecom-cli")},
+	} {
+		w, _ := newTestWizard(t, "y\n")
+		if err := w.settings(path, "set", spec[:]); err != nil {
+			t.Fatalf("failed to add %s: %v", spec[0], err)
+		}
+	}
+	cfg, err := config.Load(path)
+	if err != nil || cfg.Agents.Codex.Model != "provider/route" || cfg.Agents.Codex.Effort != "minimal" ||
+		cfg.Agents.Claude.Effort != "high" || cfg.Agents.Claude.Model != "vendor/third-party" ||
+		cfg.Agents.OpenCode.Model != "vendor/model#deep" || !filepath.IsAbs(cfg.Access.WeComCLI) {
+		t.Fatal("missing nested settings")
+	}
+}
+
+func TestClaudeProviderSettingsRequireExplicitOptIn(t *testing.T) {
+	path, raw := editFixture(t)
+	w, _ := newTestWizard(t, "12\n\n\n")
+	if err := w.settings(path, "configure", nil); err != nil {
+		t.Fatal(err)
+	}
+	w, _ = newTestWizard(t, "12\ntrue\n\nn\n")
+	if err := w.settings(path, "configure", nil); err == nil {
+		t.Fatal("cancelled provider opt-in succeeded")
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, raw) {
+		t.Fatal("settings changed without consent")
+	}
+	w, out := newTestWizard(t, "12\ntrue\n\ny\n")
+	if err := w.settings(path, "configure", nil); err != nil {
+		t.Fatal(err)
+	}
+	if c, e := config.Load(path); e != nil || !c.Agents.Claude.UseModelSettings || !strings.Contains(out.String(), "认证环境变量") {
+		t.Fatal("missing explicit provider opt-in or warning")
+	}
+	w, _ = newTestWizard(t, "y\n")
+	if err := w.settings(path, "set", []string{"agents.claude.use_model_settings", "false"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, e := config.Load(path); e != nil || c.Agents.Claude.UseModelSettings {
+		t.Fatal("cannot turn provider settings off")
+	}
+}

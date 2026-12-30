@@ -132,7 +132,7 @@ type AgentsConfig struct {
 type CodexConfig struct {
 	Binary      string            `yaml:"binary"`
 	Model       string            `yaml:"model"`
-	Effort      string            `yaml:"effort"`       // low | medium | high | xhigh
+	Effort      string            `yaml:"effort"`       // none | minimal | low | medium | high | xhigh
 	SandboxMode string            `yaml:"sandbox_mode"` // yolo | workspace-write | read-only (default)
 	CodexHome   string            `yaml:"codex_home"`   // empty = use default ~/.codex
 	ExtraArgs   []string          `yaml:"extra_args"`
@@ -152,7 +152,7 @@ type ClaudeConfig struct {
 
 type OpenCodeConfig struct {
 	Binary    string            `yaml:"binary"`
-	Model     string            `yaml:"model"` // provider/model
+	Model     string            `yaml:"model"` // provider/model or provider/model#variant
 	AgentName string            `yaml:"agent_name"`
 	ExtraArgs []string          `yaml:"extra_args"`
 	Env       map[string]string `yaml:"env"`
@@ -252,8 +252,6 @@ func DefaultConfig() *Config {
 		Agents: AgentsConfig{
 			Codex: CodexConfig{
 				Binary:      "codex",
-				Model:       "gpt-6.2-sol",
-				Effort:      "high",
 				SandboxMode: "read-only",
 			},
 			Claude: ClaudeConfig{

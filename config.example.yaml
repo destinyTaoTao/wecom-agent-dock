@@ -16,7 +16,7 @@ repo_patterns: []
 
 # 管理员企微 userid 列表（拥有 /init /on /off /agent /pin /sync /allow /deny /stats 等最高权限）
 # 如果还不确定自己的企微 userid，可以先留空 []：
-# 启动后控制台会打印 6 位配对码，在企微私聊机器人发送 `/pair <code>` 自动绑定。
+# 首个机器人订阅成功后，前台控制台会打印 6 位配对码。15 分钟内私聊发送 `/pair <code>`。
 # 也可以随时发 `/whoami` 查看自己的 userid。
 admins: []
 #  - "你的企微userid"
@@ -35,7 +35,7 @@ allowed_dm_users: []
 
 # group_mode 影响本实例的所有群。普通成员私聊始终使用受限工具。
 # - restricted（模板及缺省值）只开放限定范围的文件、搜索和 read_only_mcp。
-# 首次 setup 向导为完全信任的团队预选 native-full，必须明确确认才会写入。
+# 首次交互式 setup 预选 native-full。手写配置和本模板默认 restricted。
 # - trusted 附加获准的技能、飞书读取和经过审查的查询脚本。
 # - native 直接复用运行账号的 Codex 或 Claude Code，权限跟随本机 CLI。
 # - native-full 还请求跳过 CLI 审批和 Codex 沙箱。仅限完全可信的团队。
@@ -184,8 +184,8 @@ read_only_skill_triggers: {}
 agents:
   codex:
     binary: "codex"
-    model: "gpt-6.2-sol"      # 设为 "" 跟随本机 Codex 默认模型
-    effort: "high"            # 设为 "" 跟随 CLI 默认值，支持的档位取决于模型
+    model: ""                 # 不强制指定模型，也可填当前提供商使用的模型 ID
+    effort: ""                # 不强制指定强度，可选 none | minimal | low | medium | high | xhigh
     sandbox_mode: "read-only" # 仅管理员私聊（或群内显式接管），默认只读，可显式选择 workspace-write | danger-full-access | yolo
     # codex_home: ""          # 留空直接复用 ~/.codex；如需隔离专用 MCP 配置，可填 "~/.wecom-agent-dock/codex-home"
     extra_args: []
@@ -195,8 +195,8 @@ agents:
     binary: "claude"
     use_model_settings: false # 受限会话按需读取 ~/.claude/settings.json 中的模型与认证项
     admin_inject_read_only_mcp: false # 管理员私聊默认保留本机原生 MCP；设为 true 时额外注入 read_only_mcp
-    # model: ""               # 留空使用本机 Claude Code 默认模型（如 opus / sonnet）
-    # effort: ""              # 可选 low | medium | high | xhigh | max
+    model: ""                 # Claude Code 别名或第三方模型 ID
+    effort: ""                # 可选 low | medium | high | xhigh | max，取决于模型
     permission_mode: "dontAsk" # 仅管理员私聊（或群内显式接管），如需放开写操作可改为 auto 或 bypassPermissions
     extra_args: []
     env: {}
@@ -204,7 +204,7 @@ agents:
   # OpenCode 仅支持 v2 受限会话，使用本地只读工具，不挂载外部 MCP。
   opencode:
     binary: "opencode"
-    # model: ""               # 留空使用 OpenCode 默认模型（格式：provider/model）
+    model: ""                 # provider/model 或 provider/model#variant，取决于本机 CLI 和提供商
     # agent_name: ""          # 可选指定 OpenCode 内置/自定义 agent 名
     extra_args: []
     env: {}

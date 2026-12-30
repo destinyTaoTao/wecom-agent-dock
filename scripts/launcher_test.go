@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-func TestShellLaunchers(t *testing.T) {
+func launcherShell(t *testing.T) string {
+	t.Helper()
 	sh, err := exec.LookPath("sh")
 	if err != nil && runtime.GOOS == "windows" {
 		// Git for Windows can ship sh without exposing it on PATH.
@@ -23,6 +24,11 @@ func TestShellLaunchers(t *testing.T) {
 	if err != nil {
 		t.Skip("no POSIX sh available")
 	}
+	return sh
+}
+
+func TestShellLaunchers(t *testing.T) {
+	sh := launcherShell(t)
 	t.Chdir("..")
 	root := filepath.Join(t.TempDir(), "release [中文] & space")
 	for _, name := range []string{"start.command", "setup.command", "scripts/run.sh"} {
@@ -148,4 +154,102 @@ esac
 	}
 	invoke("start.command", 0)
 	checkCalls("setup\ncheck\nrun\n")
+}
+
+// Exercise only copied launchers and stand-in management scripts. A failing
+// child is intentional: the wrappers must preserve the original exit status.
+var managementCases = []struct {
+	entry, answer, call string
+	exit                int
+}{
+	{"stop", "", "", 0},
+	{"stop", "n", "", 0},
+	{"stop", "Y", "stop", 17},
+	{"autostart", "", "", 0},
+	{"autostart", "1 & echo bad", "", 0},
+	{"autostart", "1", "install", 18},
+	{"autostart", "2", "remove", 19},
+}
+
+func checkManagementCall(t *testing.T, cmd *exec.Cmd, root, answer, call string, status int) {
+	t.Helper()
+	cmd.Env = append(os.Environ(), "WECOM_AGENT_DOCK_CONFIG=unrelated.yaml")
+	cmd.Stdin = strings.NewReader(answer + "\n\n")
+	output, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != status {
+		t.Fatalf("%v %q want exit %d, got %v: %v %s", cmd.Args, answer, status, cmd.ProcessState, err, output)
+	}
+	trace := filepath.Join(root, "calls")
+	data, err := os.ReadFile(trace)
+	if string(data) != call || call == "" && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%v %q invoked %q instead of %q", cmd.Args, answer, data, call)
+	}
+	if call != "" {
+		if err := os.Remove(trace); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestShellManagementLaunchers(t *testing.T) {
+	sh := launcherShell(t)
+	t.Chdir("..")
+	root := filepath.Join(t.TempDir(), "release [中文] & !' space")
+	for _, entry := range []string{"stop.command", "autostart.command"} {
+		if err := copyPublicFile(entry, root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, script := range []string{"scripts/stop.sh", "scripts/install-autostart.sh"} {
+		if out, err := exec.Command(sh, "-n", script).CombinedOutput(); err != nil {
+			t.Fatalf("syntax %s: %v %s", script, err, out)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "scripts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const fake = `#!/bin/sh
+set -eu
+[ "$1" = --config ] && [ "$2" = "$(pwd -P)/config.yaml" ] || exit 20
+[ "$3" = --label ] && [ "$4" = com.wecom-agent-dock.agent ] || exit 21
+case "$0:$#:${5:-}" in
+    ./scripts/stop.sh:4:) printf stop > calls; exit 17 ;;
+    ./scripts/install-autostart.sh:5:--start-now) printf install > calls; exit 18 ;;
+    ./scripts/install-autostart.sh:5:--uninstall) printf remove > calls; exit 19 ;;
+    *) exit 22 ;;
+esac
+`
+	for _, file := range []string{"scripts/stop.sh", "scripts/install-autostart.sh", "scripts/run.sh", project} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte(fake), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invoke := func(entry, answer, call string, status int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, sh, filepath.Base(root)+"/"+entry+".command")
+		cmd.Dir = filepath.Dir(root)
+		checkManagementCall(t, cmd, root, answer, call, status)
+	}
+	invoke("stop", "Y", "", 1)
+	invoke("autostart", "2", "", 1)
+	for _, path := range []string{"stop.command", "autostart.command"} {
+		name := filepath.Join(root, path)
+		raw, err := os.ReadFile(name)
+		const guard = "[ ! -t 0 ] || [ ! -t 1 ]"
+		if err != nil || !strings.Contains(string(raw), guard) {
+			t.Fatalf("%s missing interactive guard: %v", name, err)
+		}
+		if err := os.WriteFile(name, []byte(strings.Replace(string(raw), guard, "false", 1)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invoke("autostart", "1", "", 1)
+	if err := os.WriteFile(filepath.Join(root, "config.yaml"), []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range managementCases {
+		invoke(tc.entry, tc.answer, tc.call, tc.exit)
+	}
 }

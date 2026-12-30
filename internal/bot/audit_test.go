@@ -13,6 +13,7 @@ import (
 func TestAuditAdmissionFailureIsSafeAndObservable(t *testing.T) {
 	b, a, tr := fixture(t)
 	dispatch(b, tr, "init", "owner", "/init")
+	dispatch(b, tr, "set-effort", "owner", "/agent codex default high")
 	db, err := sql.Open("sqlite", filepath.Join(b.cfg.DataDir, "bot.db"))
 	if err != nil {
 		t.Fatal(err)

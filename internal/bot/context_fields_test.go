@@ -37,14 +37,18 @@ func TestStructuredContextLifecycle(t *testing.T) {
 	}
 	check(member().UserPrompt, link, "R42")
 	answer = `{"background":"处理超时并检查回调"}`
-	check(admin("/context 补充回调核查"), "已更新")
+	pureEdit := admin("/context 补充回调核查")
+	check(pureEdit, "已更新", "保留原会话")
+	if strings.Contains(pureEdit, "/continue") {
+		t.Fatalf("background edit warned about stopping tasks: %s", pureEdit)
+	}
 	changed := member()
 	check(changed.UserPrompt, "updated_group_workspace", link, "检查回调", "单笔只退一次")
 	if changed.ThreadID == "" || strings.Contains(member().UserPrompt, link) {
 		t.Fatal("expected reuse and a single refresh")
 	}
 	answer = `{"env":"SIT3","docs":[]}`
-	check(admin("/context 把默认环境改成 sit3"), "SIT3")
+	check(admin("/context 把默认环境改成 sit3"), "SIT3", "/last", "/continue")
 	switched := member()
 	if switched.ThreadID != "member-thread" || strings.Contains(switched.UserPrompt, "SIT7") {
 		t.Fatal("stale environment or lost thread")
@@ -53,7 +57,7 @@ func TestStructuredContextLifecycle(t *testing.T) {
 	if next := member(); next.ThreadID != switched.ThreadID || strings.Contains(next.UserPrompt, "group_workspace") {
 		t.Fatal("environment refresh should occur only once")
 	}
-	check(admin("/context rollback"), "SIT7")
+	check(admin("/context rollback"), "SIT7", "/last", "/continue")
 	restored := member()
 	check(restored.UserPrompt, "updated_group_workspace", "SIT7", link)
 	if restored.ThreadID != switched.ThreadID || strings.Contains(restored.UserPrompt, "SIT3") {

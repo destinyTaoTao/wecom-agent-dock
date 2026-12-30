@@ -67,7 +67,7 @@ func TestWizardInstallsAndScans(t *testing.T) {
 	}
 	path := filepath.Join(home, "config.yaml")
 	// Reject an unavailable agent and invalid role, then accept the first usable CLI.
-	w, out := newTestWizard(t, wizardLines("restricted", "codex", "", "unknown", "qa", "",
+	w, out := newTestWizard(t, wizardLines("restricted", "codex", "", "", "", "unknown", "qa", "",
 		"missing-directory", fmt.Sprintf("%q", filepath.ToSlash(root)), "Helpful Bot", "owner", "synthetic-id", "synthetic-secret", "Y"))
 	if err := w.run(path); err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func TestWizardSelectsAgentAndProtectsPreviousInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, "config.yaml")
-	w, out := newTestWizard(t, wizardLines("restricted", "2", "", "", t.TempDir(), "", "", "synthetic-id", "synthetic-secret", "yes"))
+	w, out := newTestWizard(t, wizardLines("restricted", "2", "", "", "", t.TempDir(), "", "", "synthetic-id", "synthetic-secret", "yes"))
 	if err := w.run(path); err != nil {
 		t.Fatal(err)
 	}
@@ -152,21 +152,22 @@ func TestWizardSelectsAgentAndProtectsPreviousInstall(t *testing.T) {
 	}
 }
 
-func TestWizardNativeDefaultsRequireExplicitConsent(t *testing.T) {
-	for _, answer := range []string{"", "y", "native", "native-full"} {
+func TestWizardDefaultsToNativeFullWithSaveConfirmation(t *testing.T) {
+	for _, answer := range []string{"", "n", "y", "native", "native-full"} {
 		t.Run("answer="+answer, func(t *testing.T) {
 			home := t.TempDir()
 			testcli.Isolate(t, home)
 			path := filepath.Join(home, "config.yaml")
-			// Accept the wizard defaults for mode, CLI, role and preferences.
+			// Take the first-run defaults for mode, CLI, model and preferences.
 			// Always supply an isolated root, even on hosts with other drives.
-			w, out := newTestWizard(t, wizardLines("", "", "", "", t.TempDir(), "", "", "synthetic-id", "synthetic-secret", answer))
+			w, out := newTestWizard(t, wizardLines("", "", "", "", "", "", t.TempDir(), "", "", "synthetic-id", "synthetic-secret", answer))
 			err := w.run(path)
-			if !strings.Contains(out.String(), "输入 native-full") || !strings.Contains(out.String(), "跳过 CLI 审批") ||
+			if !strings.Contains(out.String(), "回车选 native-full") || !strings.Contains(out.String(), "跳过 CLI 审批") ||
+				!strings.Contains(out.String(), "确认以 native-full 保存") ||
 				!strings.Contains(out.String(), "群内所有成员") {
 				t.Fatal("native-full must explain the risk and require explicit confirmation")
 			}
-			if answer != "native-full" {
+			if answer != "y" && answer != "native-full" {
 				if err == nil {
 					t.Fatal("enabled native-full without explicit confirmation")
 				}
@@ -196,11 +197,31 @@ func TestWizardNativeDefaultsRequireExplicitConsent(t *testing.T) {
 	}
 }
 
+func TestWizardShortConfirmationDoesNotExtendToOtherPermissionChanges(t *testing.T) {
+	for _, tc := range []struct{ mode, dm, word string }{
+		{"native-full", "open", "native-full"},
+		{"native", "admin_only", "native"},
+		{"restricted", "open", "open"},
+	} {
+		t.Run(tc.mode+"-"+tc.dm, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.GroupMode, cfg.DMPolicy = tc.mode, tc.dm
+			for _, answer := range []string{"y", tc.word} {
+				w, out := newTestWizard(t, wizardLines(answer))
+				err := w.confirmSave(cfg, nil, true)
+				if (err == nil) != (answer == tc.word) || !strings.Contains(out.String(), "输入 "+tc.word+" 确认") {
+					t.Fatalf("expected full confirmation for %s/%s", tc.mode, tc.dm)
+				}
+			}
+		})
+	}
+}
+
 func TestWizardOpenCodeOnlyRetriesInControlledMode(t *testing.T) {
 	home := t.TempDir()
 	testcli.Isolate(t, home)
 	path := filepath.Join(home, "config.yaml")
-	w, out := newTestWizard(t, wizardLines("", "restricted", "", "", "", t.TempDir(), "", "", "synthetic-id", "synthetic-secret", "y"))
+	w, out := newTestWizard(t, wizardLines("", "", "", "", "", "", t.TempDir(), "", "", "synthetic-id", "synthetic-secret", "y"))
 	var modes []string
 	w.detect = func(_ context.Context, cfg *config.Config) []agent.CheckStatus {
 		modes = append(modes, cfg.GroupMode)
@@ -234,7 +255,7 @@ func TestWizardEditDMAndSync(t *testing.T) {
 			home := t.TempDir()
 			testcli.Isolate(t, home)
 			path := filepath.Join(home, "config.yaml")
-			w, out := newTestWizard(t, wizardLines("restricted", "claude", "pm", "edit", tc.policy,
+			w, out := newTestWizard(t, wizardLines("restricted", "claude", "", "", "pm", "edit", tc.policy,
 				"0", "1600", "140", "-1", tc.ttl, t.TempDir(), "", "", "synthetic-id", "synthetic-secret", tc.answer))
 			err := w.run(path)
 			if !strings.Contains(out.String(), "非负整数") {
@@ -270,18 +291,27 @@ func TestWizardEditDMAndSync(t *testing.T) {
 func TestWizardRechecksNativeAgentForOpenDM(t *testing.T) {
 	home := t.TempDir()
 	testcli.Isolate(t, home)
-	w, _ := newTestWizard(t, wizardLines("", "claude", "", "edit", "open", "5"))
+	w, out := newTestWizard(t, wizardLines("native-full", "claude", "", "", "", "edit", "open", "5"))
 	var policies []string
 	w.detect = func(_ context.Context, cfg *config.Config) []agent.CheckStatus {
 		policies = append(policies, cfg.DMPolicy)
 		return []agent.CheckStatus{{Name: "claude", Available: cfg.DMPolicy == "admin_only"}}
 	}
 	path := filepath.Join(home, "config.yaml")
-	if err := w.run(path); err == nil || !strings.Contains(err.Error(), "受控私聊") || strings.Join(policies, ",") != "admin_only,open" {
+	if err := w.run(path); err == nil || !strings.Contains(out.String(), "受控私聊") || strings.Join(policies, ",") != "admin_only,open" {
 		t.Fatalf("missing compatibility check before collecting credentials: %v, %v", policies, err)
 	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Fatal("saved incompatible group and private chat settings")
+	}
+	retry, _ := newTestWizard(t, wizardLines("native-full", "claude", "vendor/route", "low", "", "edit", "open", "", "", "", "", t.TempDir(), "", "", "sample-id", "sample-secret", "native-full"))
+	retry.detect = w.detect
+	if err := retry.run(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil || cfg.DMPolicy != "admin_only" || cfg.GroupMode != "native-full" || cfg.Agents.Claude.Model != "vendor/route" || cfg.Agents.Claude.Effort != "low" {
+		t.Fatal("retry should keep the selected agent profile and only correct the incompatible DM choice")
 	}
 }
 
@@ -291,7 +321,7 @@ func TestWizardNeverWritesBeforeConfirmation(t *testing.T) {
 			home := t.TempDir()
 			testcli.Isolate(t, home)
 			path := filepath.Join(home, "config.yaml")
-			input := wizardLines("restricted", "", "", "", t.TempDir(), "", "", "synthetic-id")
+			input := wizardLines("restricted", "", "", "", "", "", t.TempDir(), "", "", "synthetic-id")
 			if tc == "missing-secret" {
 				input += "\ny\n"
 			} else {

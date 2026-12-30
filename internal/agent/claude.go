@@ -70,7 +70,9 @@ func (a *ClaudeAdapter) Check(ctx context.Context) CheckStatus {
 }
 
 func (a *ClaudeAdapter) checkScoped(ctx context.Context, st CheckStatus) CheckStatus {
-	return checkFlags(ctx, st, "", "--tools", "--strict-mcp-config", "--setting-sources", "--restricted", "--disable-slash-commands", "--permission-prompts", "--exclude-dynamic-system-prompt-sections")
+	cfg := a.getConfig()
+	flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--tools", "--strict-mcp-config", "--setting-sources", "--restricted", "--disable-slash-commands", "--permission-prompts", "--exclude-dynamic-system-prompt-sections")
+	return checkFlags(ctx, st, "", flags...)
 }
 
 func (a *ClaudeAdapter) effectiveModel(req TurnRequest) string {

@@ -445,7 +445,11 @@ func (b *Bot) contextChangeReply(g *store.Group, text string, d *contextUpdate) 
 		title = "✅ 群设置已恢复。"
 		hint = "回滚前的版本已排到第 1 位。再次恢复前请用 `/context history` 查看最新编号。"
 	}
-	title += workspaceUpdateNotice
+	if !d.keepBindings || d.prior.Env != g.DefaultEnv {
+		title += workspaceSwitchNotice("group")
+	} else {
+		title += workspaceUpdateNotice
+	}
 	if !g.Enabled {
 		title += "发 /on 开启成员提问。"
 	}
@@ -487,6 +491,9 @@ func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, 
 		return b.contextChangeReply(g, text, d)
 	}
 	reply := "✅ 本群初始化完成，已开启成员提问。"
+	if d.group != nil && d.prior.Env != g.DefaultEnv {
+		reply += workspaceSwitchNotice(msg.ChatType)
+	}
 	if mode != "" {
 		reply += "\n⚠️ " + mode.Notice()
 	}

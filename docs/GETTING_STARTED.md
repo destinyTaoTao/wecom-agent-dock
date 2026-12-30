@@ -8,7 +8,7 @@
 | 在已经开通的群里提问 | [提问、追问和取消](#群和会话) · [长任务](#排队和长任务) · [反馈](#反馈和复盘) |
 | 给群接入代码和业务背景 | [双仓库实操](#用两个演示仓库验证分支对比) · [项目索引](#项目和环境) · [修改和回滚](#群背景编辑与回滚) |
 | 给团队开放工具 | [权限与数据边界](#权限与数据边界) · [本机技能和 MCP](#直接使用本机技能和-mcp) · [受控工具](#受控工具) · [通讯录和扫码](#通讯录和扫码) |
-| 维护或开发 | [调整设置](#安装后修改设置) · [架构与原理](#架构与工作原理) · [自启和更新](#运行目录和更新) · [验收清单](#验收清单) · [开发验证](#开发验证) |
+| 维护或开发 | [调整设置](#安装后修改设置) · [模型与思考强度](#模型与思考强度) · [机器人和管理员](#机器人和管理员) · [架构与原理](#架构与工作原理) · [自启和更新](#运行目录和更新) · [验收清单](#验收清单) · [开发验证](#开发验证) |
 
 ## 首次启动
 
@@ -47,22 +47,24 @@
 | --- | --- | --- |
 | 完成设置并启动 | `start.cmd`，原有的 `scripts\start.cmd` 也可以使用 | `start.command` |
 | 只设置，稍后启动 | `setup.cmd` | `setup.command` |
+| 停止当前实例 | `stop.cmd` | `stop.command` |
+| 安装或移除登录自启 | `autostart.cmd` | `autostart.command` |
 | 终端中只做设置 | `.\wecom-agent-dock.exe setup -config .\config.yaml` | `./wecom-agent-dock setup -config ./config.yaml` |
 
 使用原有配置时可直接跳到[启动验收](#启动并验收第一条消息)。需要手写 YAML 时可改用[手动配置](#凭据和首次配对)。
 
 | 向导步骤 | 初次试用怎么选 | 后续可调整的内容 |
 | --- | --- | --- |
-| 1. 群权限和 Agent | **输入 `restricted`**，再选已登录的 CLI | 检测顺序为 Codex、Claude Code、OpenCode v2。可输入名称或序号，选择引擎时回车用第一个可用项。原生群只支持前两种 |
+| 1. 群权限和 Agent | **回车选 `native-full`**，再选已登录的 Codex 或 Claude Code。使用 OpenCode v2 或需要限制工具时选 `restricted` | 回车选首个可用的 CLI。没有可用原生引擎时，按提示回车切换到 `restricted` 重新检测。模型和思考强度可留空，或选择[本机模型和第三方路由](#模型与思考强度) |
 | 2. 新群偏好 | 沿用 `dev` 和仅管理员私聊 | `qa` 偏测试，`pm` 偏产品。视角不改变授权。输入 `edit` 可改私聊策略、执行和排队超时（秒）、分支刷新间隔（分钟） |
 | 3. 扫描范围 | 填刚准备的空目录 | 正式使用可填多个仓库的父目录。回车会自动扫描常用开发目录。未绑定项目的群可能查到这些仓库 |
-| 4. 机器人信息 | 填机器人显示名、Bot ID 和 Secret。管理员 UserID 不清楚可留空 | 显示名默认 `main`。两项凭据隐藏输入，保存到新数据目录下的 `secrets/primary.yaml`，主配置只记录文件路径 |
-| 5. 核对并保存 | 上述试用配置输入 `y` 保存，回车取消 | 核对权限、引擎、视角、目录、同步、并发和超时。完成后查看扫描结果和最终设置 |
+| 4. 机器人信息 | 如果检测到 `wecom-cli`，普通问答回车跳过。填本机显示名、Bot ID 和 Secret。管理员 UserID 不清楚可留空 | 显示名默认 `main`。两项凭据隐藏输入，回车后提示已收到。保存在新数据目录的 `secrets/primary.yaml`，主配置只记录路径 |
+| 5. 核对并保存 | 首次使用 `native-full` 和仅管理员私聊时，输入 `y` 保存，回车取消 | 若选择 `native` 或开放普通成员私聊，按提示输入确认词。保存后查看扫描结果和最终设置 |
 
 > [!WARNING]
-> 群权限这一步直接回车会预选 `native-full`，最终保存还需手输 `native-full`。它会请求跳过 CLI 审批和 Codex 沙箱。**同一实例的所有群共用此设置。** 未限制提问名单时，所有已开启群的成员都可能触发本机或远端写入。扫描目录不能限制原生工具。手动配置模板默认 `restricted`。
+> **同一实例的所有群共用群权限。** 向导默认的 `native-full` 请求跳过 CLI 审批和 Codex 沙箱。未限制提问名单时，所有已开启群的成员都可能触发本机或远端写入。扫描目录不能限制原生工具。仅在信任所有可提问成员时使用。
 
-向导不会覆盖已有配置、继承旧安装的授权或注册登录自启。检测 CLI 时只核对版本和必要参数，不能代替真实问答。
+选项写错、凭据留空或 UserID 格式不对时，按提示重填当前项。两项凭据都不会回显，收到输入不代表企微已接受。向导不会覆盖已有配置、继承旧安装的授权或注册登录自启。检测 CLI 时只核对版本和必要参数，不能代替真实问答。
 
 ### 启动并验收第一条消息
 
@@ -81,8 +83,8 @@ if ($LASTEXITCODE -eq 0) { .\wecom-agent-dock.exe run -config .\config.yaml }
 
 `check` 会打开 SQLite，检查配置、默认引擎和 CLI 参数，提示凭据、符号链接和工具配置问题。未使用的引擎可以缺失。它不会验证企微远端登录，也不会调用模型。省略 `-config` 时依次使用 `WECOM_AGENT_DOCK_CONFIG` 和当前目录的 `config.yaml`。
 
-1. **检查连接。** 保持前台窗口打开。默认配置下打开 [本机健康检查](http://127.0.0.1:18900/healthz)，确认 `ok` 为 `true`，或查看日志中的 `wecom ws subscribed`。
-2. **确认管理员身份。** 没有预设管理员时，启动后 15 分钟内**私聊**发送控制台给出的整条 `/pair` 命令，包含六位配对码。不要在群里发送。已填管理员 UserID 时跳过配对。私聊发 `/whoami` 核实身份。
+1. **检查连接。** 保持前台窗口打开，等“企微长连接订阅成功”。失败时按窗口或 `<data_dir>/status.txt` 提示检查。默认[健康检查](http://127.0.0.1:18900/healthz)成功表示至少一个机器人在线，多个机器人要在[本机状态页](http://127.0.0.1:18900/status)逐项核对 `bots`。
+2. **确认管理员身份。** 没有静态或已配对管理员时，从**首个机器人订阅成功**起 15 分钟内，私聊发送前台控制台给出的整条 `/pair` 命令，包含六位码。多机器人共用这段时间，断线重连不会续期。勿在群里发送。已指定管理员时跳过配对。私聊发 `/whoami` 核实身份。
 3. **启用测试群。** 把机器人加入群聊。管理员通过企微的 @ 菜单选中机器人，单独发送 `/init`。收到初始化完成的回复后，再 @ 发送 `/context` 核对群设置。`/status` 可以核对引擎和权限，但管理员在群内使用时可能展示运行机器的工作目录。
 4. **验证模型和续聊。** 同一成员在群内发下面两条消息。每次都 @ 机器人，等上一条回答完成再发下一条。
 
@@ -170,7 +172,7 @@ git -C payments -c user.name=Demo -c user.email=demo@example.invalid commit -m "
 
 ### 安装后修改设置
 
-在程序目录运行下列命令。macOS 请将 `.\wecom-agent-dock.exe` 换成 `./wecom-agent-dock`。多实例时在 `configure`、`config show` 或 `config set` 后、键名之前加 `-config <path>` 指定配置。
+在程序目录运行下列命令。macOS 请将 `.\wecom-agent-dock.exe` 换成 `./wecom-agent-dock`。多实例时在 `configure`、`bots`、`config show` 或 `config set` 后、键名之前加 `-config <path>` 指定配置。
 
 ```powershell
 .\wecom-agent-dock.exe config show
@@ -189,19 +191,45 @@ git -C payments -c user.name=Demo -c user.email=demo@example.invalid commit -m "
 | `config set concurrency.turn_timeout_seconds 1800` | 设置普通问答的执行时限为 30 分钟 |
 | `config set concurrency.queue_timeout_seconds 600` | 设置排队时限为 10 分钟，`/long` 同样适用 |
 | `config set dm_policy admin_only` | 限制为仅管理员私聊。选择 `open` 会允许可见成员私聊，普通成员仍走受控工具。已配置 `allowed_dm_users` 时还可选 `allowlist` |
+| `config set access.wecom_cli wecom-cli` | 同 `configure` 第 10 项。也可填程序绝对路径，`off` 关闭。启用后仍需[初始化和授权](#通讯录和扫码) |
 
 命令仅修改本机配置文件，保留凭据引用和其他字段。复杂 YAML 写法无法安全修改时会提示手动编辑。保存后先运行 `check`，再由管理员发送 `/reload` 并核对 `/status`。修改权限可能取消在途请求。原来指定 OpenCode 的群切换到原生模式后，需要改为支持的引擎。机器人身份、凭据和数据目录等其他配置请按[运行目录和更新](#运行目录和更新)处理。
 
 若保存时程序意外退出，先确认没有其他配置编辑进程在运行，并检查原配置是否完整。确认对应的 `config.yaml.edit-lock` 已失效后再移除它。残留的 `.dock-config-*.tmp` 可能包含凭据，按私有配置处理，不要上传。不要清理正在运行的机器人实例锁。
 
-**引擎选择顺序**依次为当前会话、机器人单独指定的 `default_agent`、全局 `default_agent`。向导生成的 Codex 配置沿用本机模型和默认推理强度。手动配置时留意以下区别。
+### 模型与思考强度
 
-| 常用设置 | 说明 |
+**第一次设置**只需配置所选的 Agent。**日后调整**时用 `configure` 第 `9` 项，选任意引擎，设置模型和该引擎支持的强度。可以接着再选 `9` 配置其他引擎，无需改变默认 Agent。首次回车沿用 CLI 默认值，编辑时回车保留当前值，输入 `default` 单独清除该项覆盖。向导、模板和省略 `agents` 的配置都不再预设 Codex 模型或强度。
+
+**已有第三方模型**时，输入候选前面的 `#1`、`#2` 等序号，或直接填 CLI 使用的模型 ID、别名或路由。向导参考 Codex 的 `config.toml`、Claude 的 `settings.json` 和 OpenCode 的 `opencode.json`，最多列出 8 个候选。识别到 Codex 的 `model_reasoning_effort`、Claude 的 `effortLevel` 或 OpenCode 模型的可用变体时也会提示。它们仅供选择，回车不会把候选写入配置。
+
+配置放在别处、使用 JSONC 或通过插件提供时可能没有候选。这里不会联网查询账号权限，也不会把服务地址、密钥或插件复制到网关配置。不要在模型栏填写凭据。
+
+| Agent | 模型和强度示例，接在程序名后 | 支持的覆盖方式 |
+| --- | --- | --- |
+| Codex | `config set agents.codex.model vendor/route.v1`、`config set agents.codex.effort high` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh` |
+| Claude Code | `config set agents.claude.model sonnet[1m]`、`config set agents.claude.effort medium` | `low`、`medium`、`high`、`xhigh`、`max` |
+| OpenCode v2 | `config set agents.opencode.model "vendor/model#deep"` | 用 `provider/model`，若供应商提供变体可加 `#variant`。不另设 `effort` |
+
+表内模型和变体是示例。`check` 会核对设置这些覆盖项所需的 CLI 参数。具体模型支持哪些档位由 CLI 版本和供应商决定，不确定时先留空。要恢复默认，例如依次运行 `config set agents.codex.model default` 和 `config set agents.codex.effort default`。每条命令保存前都会要求确认。
+
+**模型名与服务认证分开配置。** 受控会话使用隔离目录。仅指定模型名不会把个人 Codex 或 OpenCode 的自定义供应商配置带入隔离目录。受控 Claude 默认不读取个人模型认证。若 `~/.claude/settings.json` 的 `env` 含可用认证字段，首次选择受控 Claude 时可单独同意读取。后续用 `configure` 第 `12` 项或 `config set agents.claude.use_model_settings true` 开启，仅传给受控 Claude 允许的字段。关闭用 `false`。开启前确认获准成员可以使用该账号和服务。原生群使用运行账号的 CLI 配置，[按原生权限核对工具](#直接使用本机技能和-mcp)。
+
+**生效顺序**为当前会话选定的引擎、机器人 `default_agent`、全局 `default_agent`。选定引擎后，群内明确设置的模型或强度优先，未指定的字段沿用该引擎的配置。例如 `/agent claude default high` 沿用配置中的 Claude 模型，只覆盖强度。`/agent default` 清除群覆盖。保存后先 `check`，再由管理员发 `/reload` 和 `/status` 核对，最后用虚构问题验证。更换模型或强度可能开启新会话。后台找不到 CLI 时可设置 `agents.<引擎>.binary` 的绝对路径。
+
+### 机器人和管理员
+
+在程序目录运行 `.\wecom-agent-dock.exe bots` 或 `./wecom-agent-dock bots`。也可以从 `configure` 第 `11` 项进入。机器人管理每次单独保存一项，有其他待保存设置时先保存或取消。
+
+| 选项 | 操作和影响 |
 | --- | --- |
-| `default_agent: codex` | 手动模板指定模型和推理强度。模型可用性取决于 CLI 登录账号和服务端 |
-| `agents.codex.model`、`agents.codex.effort` | 两个字段都显式填 `""` 时跟随本机模型选择和 CLI 默认推理强度。省略字段会使用项目默认值 |
-| `default_agent: claude` | 使用 Claude Code。受限会话中，如果认证保存在 `~/.claude/settings.json` 的 `env` 下，可开启 `agents.claude.use_model_settings`，只读取适配器允许的模型和认证项 |
-| `agents.<引擎>.binary` | 后台启动找不到命令时，填可执行文件的绝对路径 |
+| `1` 改显示名 | 只修改本机识别用的名称，请与企微实际昵称保持一致 |
+| `2` 更新凭据 | 选目标机器人，重新输入 Bot ID 和 Secret。仅更新独立的 `credentials_file`。内联或环境变量凭据按提示在来源处修改。更换 Bot ID 会沿用原有群、管理员和准入配置，高权限模式需重新确认 |
+| `3` 新增机器人 | 输入独立名称和凭据，在 `<data_dir>/secrets` 下新建独立文件。共享本实例管理员、数据和群模式。新机器人不会复制其他机器人的 `allow_from`，启动前检查可见范围和准入名单 |
+| `4` 添加、`5` 移除静态管理员 | 使用本人核对过的 UserID。对本实例全部机器人生效。不会删除数据库里的配对记录，已配对的人仍是管理员 |
+| `6` 移除机器人 | 删除该配置条目及内联字段，独立凭据文件和历史记录保留。至少保留一个机器人 |
+
+先备份私有配置和凭据。列表编辑可能重排对应的 `bots` 或 `admins` 段。保存后运行 `check`。静态管理员可由现有管理员发 `/reload` 或重启生效，其他操作都要重启。检查本机状态页后，私聊 `/whoami` 确认身份。不同组织或权限范围请分开实例、运行账号和数据目录。
 
 ### 凭据和首次配对
 
@@ -246,6 +274,7 @@ bot_secret: "替换为 Secret"
 
 | 场景 | 使用方法 |
 | --- | --- |
+| 查命令 | 发 `/help`。管理员默认看常用命令，发 `/help all` 或 `/帮助 全部` 展开当前场景可用的管理命令 |
 | 继续追问 | 直接发下一句。引用同事的消息时，引用内容进入本人的会话，不接管对方的 CLI 线程 |
 | 切换话题 | `/new 查一下支付回调` 新开会话并立即提问。`/reset` 重置自己在本群的会话，下一问重新开始。两者都保留群背景和项目绑定 |
 | 取消 | `/stop` 停止本人的任务，管理员可用 `/stop all` |
@@ -425,7 +454,7 @@ background: 下单超时后先用原请求号回查。
 
 每次 AI 整理都另开临时会话，会消耗模型额度。模型收到请求、现有群背景、环境和项目候选名。网关不带入个人问答历史，也不授予群技能、MCP 和原生全权限。
 
-`/context history` 显示最近 5 版的摘要。`/context rollback [n]` 校验通过后直接恢复第 `n` 版，省略编号恢复上一版。只恢复群背景、默认环境和项目绑定，不回退代码提交、权限、视角、引擎或问答会话。
+`/context history` 显示最近 5 版的摘要。`/context rollback [n]` 校验通过后直接恢复第 `n` 版，省略编号恢复上一版。只恢复群背景、默认环境和项目绑定，不回退代码提交、权限、视角、引擎或问答会话。单独用 `/env`、`/dir` 或 `/project add` 修改工作区不会各自生成一版背景。只想改回环境或目录时，请直接设置原值。
 
 **每次回滚都会更新编号。** 原来使用的版本会排到第 1 位。再次回滚前，请用 `/context history` 核对最新编号。
 
@@ -545,10 +574,14 @@ sequenceDiagram
 | `admins`、私聊配对 | 授予管理员身份。职务和回答视角不能产生管理员 |
 | `dm_policy` | 默认 `admin_only`。`allowlist` 配合 `allowed_dm_users`。`open` 开放普通成员私聊 |
 | `/on`、`/off` | 开启或关闭当前群 |
-| `/allow userid`、`/deny userid` | 管理本群名单。首次 `/allow` 开启白名单，`/allow all` 清空白名单和黑名单 |
-| `group_mode` | 同一实例的所有群共用。手动模板默认 `restricted`，向导预选 `native-full`，需输入确认词才能启用。切换到 `trusted`、`native` 或 `native-full` 前，核对已开群和准入名单 |
+| `/allow list` | 管理员在群里查看本群的提问范围、白名单和黑名单。回复全群可见 |
+| `/allow userid`、`/deny userid` | 首次添加白名单后，名单外的普通成员不能提问。`/deny` 从白名单移除并禁止该成员提问。管理员仍受机器人的 `allow_from` 限制 |
+| `/allow all` | 清空黑白名单。黑名单非空时先提示影响，核对后需发 `/allow all confirm`。群开关和机器人准入保持不变 |
+| `group_mode` | 同一实例的所有群共用。首次向导预选 `native-full`，`init-config` 模板和省略此项的手写配置默认 `restricted`。已有配置在 `configure` 中回车保留当前值，切换到原生模式需输入模式名确认 |
 | `/role dev`、`/role qa`、`/role pm`、`/role default` | 只改当前群或私聊的回答视角，不授予权限。`/role` 查看当前和默认视角 |
 | `work_only` | 默认开启。明确的非工作闲聊可在调用模型前拒绝，其余由模型判断。这个选项不能阻止工具写入 |
+
+**先核对 UserID 再授权。** 请对方私聊机器人发 `/whoami`，或由管理员私聊 `/member find 姓名` [查询通讯录](#通讯录和扫码)。若 `allow_from` 已限制对方，请在企微后台核对。不要直接用昵称或 @ 选人。群内带 `@` 的授权目标只有与本群留存消息中的发送者 UserID 完全一致时才可识别，无法证明当前仍在群内。用 `id:list`、`id:all` 或 `id:find` 可明确指定与命令关键字同名的账号。
 
 安装时的 `default_role` 是新群的默认值，后续修改不会批量改已有群。`/role default` 将当前会话恢复为当时配置的默认值。成员已有个人研发、测试或产品视角时，优先使用个人视角。修改回答视角不会改变管理员身份或数据展示权限。
 
@@ -596,7 +629,7 @@ access:
 
 1. 确认所有已开群都可以使用这个账号的工具。需要区分信任范围时，分开运行实例、账号和数据目录。用 `/allow userid` 限制谁能提问，注意回复仍然全群可见。
 2. 选择 `codex` 或 `claude`。在实际运行账号和项目目录里，用对应 CLI 验证登录、技能和 MCP。先用虚构数据测试，确认不依赖桌面点击或交互授权。
-3. 修改现有 `config.yaml` 中的 `group_mode`，只保留一个值。执行 `check`，再启动或由管理员 `/reload`。核对群内 `/status` 的模式和引擎。
+3. 首次向导已选 `native-full` 时可直接用 `/status` 核对模式和引擎。后续调整用 `configure` 第 `3` 项，执行 `check`，再启动或由管理员 `/reload`。
 
 | 选择 | 后台启动方式 |
 | --- | --- |
@@ -677,7 +710,7 @@ trusted_drop_env_vars: ["INTERNAL_ADMIN_SECRET"]
 
 1. `trusted_skill_exclude_prefixes` 按前缀排除，不能委派。
 2. `privileged_skills` 只留给管理员原生环境，不能委派。
-3. `delegable_skills` 默认隐藏。管理员直接发 `/grant ticket-read 30m @成员` 可授权个人，省略成员则对本群授权。有效期可用 `30m`、`2h`、`1d` 或 `on`，后者持续到撤销。`/grants` 查看，`/revoke ticket-read` 或 `/revoke all` 撤销。授权失效会取消受影响的执行。
+3. `delegable_skills` 默认隐藏。管理员发 `/grant ticket-read 30m dev_user` 可授权指定 UserID，省略成员则对本群授权。有效期可用 `30m`、`2h`、`1d` 或 `on`，后者持续到撤销。用 `/grants` 查看，`/revoke ticket-read dev_user` 撤销该成员的授权，`/revoke ticket-read` 或 `/revoke all` 撤销对应范围的授权。授权失效会取消受影响的执行。
 4. 其余技能可供受信群成员使用。开放技能不会放开任意命令，也不会将群授权带进普通私聊。OpenCode v2 可通过同一套本地工具读取代码与群资料，暂不接入外部 MCP 和原生技能镜像。受限会话使用 [v2 权限规则](https://opencode.ai/docs/permissions/) 和 [MCP 配置](https://opencode.ai/docs/mcp-servers/)，不支持 v1。
 
 ### 飞书文档
@@ -786,7 +819,11 @@ wecom-cli auth show
 wecom-cli auth init
 ```
 
-`access.wecom_cli` 可填 `wecom-cli` 或可执行文件的绝对路径。程序使用 `contact users search`，只接受与消息发送者 userid 完全相符且唯一的记录。`position` 对应通讯录中的职务，可能留空或只有管理职务。`positions` 逐字映射实际值。按 userid 搜索无结果时，可以用 `lookup_keywords` 为该 userid 提供姓名、拼音或别名，最终仍校验 userid。
+向导检测到 `wecom-cli` 时可以选择启用，默认关闭。后续用 `configure` 第 `10` 项设置 `access.wecom_cli`，填 `wecom-cli` 或可执行文件的绝对路径，保存后重载。原生群需要网关提示企微 CLI 扫码授权时也要设置这一项。选择工具不会自动登录或发起授权。
+
+**查成员**时，管理员私聊机器人，直接发送纯文字 `/member find 姓名或关键词`。最多展示 5 位候选的姓名和 UserID，结果太多请缩小范围。即使只匹配到一人，也要与本人核对后另发管理命令。搜索不会修改名单、后备角色或技能授权。候选信息不完整或需要脱敏时，请改用 `/whoami` 或企微后台核对。
+
+**按职务识别**还要配置 `access.positions`。程序使用 `contact users search`，只接受与消息发送者 userid 完全相符且唯一的记录。`position` 对应通讯录中的职务，可能留空或只有管理职务。`positions` 逐字映射实际值。按 userid 搜索无结果时，可以用 `lookup_keywords` 为该 userid 提供姓名、拼音或别名，最终仍校验 userid。
 
 **角色优先级**依次为管理员绑定、通讯录职务、`access.users`、管理员私聊 `/member` 的本地绑定、普通成员。查询结果缓存 5 分钟，查询故障时短暂回退。管理员可私聊发送 `/member qa_user qa`，用 `/member qa_user clear` 清除后备绑定。让该成员在目标群 @ 机器人发送 `/whoami`，确认角色来源和当前展示方式。
 
@@ -800,6 +837,8 @@ wecom-cli auth init
 ### 运行目录和更新
 
 建议将源码、程序、数据分开存放。运行目录放解压后的可执行文件、脚本和私有 `config.yaml`。数据目录放数据库、日志、群工作区和会话目录。凭据文件可单独备份，限制访问权限。
+
+**默认安装可双击维护。** 先在前台完成配对，按 Ctrl+C 退出。双击根目录 `autostart.cmd` 或 `autostart.command`，输入 `1` 安装并立即启动，`2` 移除自启，回车取消。双击 `stop.cmd` 或 `stop.command` 后输入 `Y` 停止当前实例，保留登录自启。双击入口只管理本目录的 `config.yaml` 和默认任务名或标签。自定义安装用下表脚本并传入对应参数。
 
 **从 0.5 或更早开发版切换时**，请解压到新目录，基于新模板创建配置，指定一个全新的 `data_dir`。本版调整了会话标识、群目录名、权限策略和统计字段，未提供旧数据迁移。保留旧安装和备份供回退，切换前先停旧实例。切勿直接用新程序对旧库执行 `check`、`stats` 或 `run`。
 
@@ -833,8 +872,9 @@ wecom-cli auth init
 | 现象 | 优先检查 |
 | --- | --- |
 | `check` 提示 CLI 缺参数 | 用运行账号查看本机 CLI 的 `--help`。确认路径和版本，避免 PATH 命中另一份安装 |
-| 自检成功但机器人离线 | 长连接凭据、网络、订阅日志、是否有其他实例使用同一个机器人 |
-| 配对失败 | 确认尚未设置管理员、使用的是私聊、六位码未过 15 分钟有效期。检查机器人 `allow_from` 是否包含自己 |
+| 自检成功但机器人离线 | `check` 只做本机检查。查看前台窗口或 `<data_dir>/status.txt`。订阅被拒绝时核对同一机器人的 ID、Secret 与长连接模式，用 `bots` 检查凭据来源，更新后重启。连接被替换时检查是否重复运行。超时先排查网络和代理 |
+| 没看到配对码或已过期 | 先确认没有静态或已配对管理员、机器人订阅成功且 `allow_from` 包含自己。配对码只显示在交互式前台，过期后停止原实例再前台启动，或直接用 `bots` 添加静态管理员 |
+| 选择第三方模型后失败 | 先确认运行账号和对应 CLI 的模型 ID、供应商认证和变体。清除强度覆盖再试。受控模式还需核对隔离目录内可用的服务和认证，详见[模型与思考强度](#模型与思考强度) |
 | 在线但无回应 | 是否 @ 机器人、群是否开启、提问人名单、登录状态、额度和模型 ID |
 | 能在终端问答，后台失败 | 登录任务的账号、PATH、环境变量、符号链接权限和隔离目录的模型认证 |
 | 项目未发现 | 用 `/project scan` 刷新，核对重名、扫描范围、目录权限和 `repos` |

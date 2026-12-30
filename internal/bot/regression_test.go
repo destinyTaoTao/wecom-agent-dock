@@ -41,7 +41,7 @@ func TestRevokingLastMemberAndRoleRefresh(t *testing.T) {
 	if len(a.calls) > 0 {
 		t.Error("access expanded")
 	}
-	send("6", "owner", "/allow all")
+	send("6", "owner", "/allow all confirm")
 	send("7", "c", "first")
 	send("8", "owner", "/role qa")
 	send("9", "c", "second")

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -32,28 +33,47 @@ func (b *Bot) now() time.Time {
 func (b *Bot) PairCode() string {
 	b.adminMu.RLock()
 	defer b.adminMu.RUnlock()
-	if b.pairCode == "" {
-		return ""
-	}
-	if !b.pairExpiresAt.IsZero() && b.now().After(b.pairExpiresAt) {
+	if b.pairExpiresAt.IsZero() || !b.now().Before(b.pairExpiresAt) {
 		return ""
 	}
 	return b.pairCode
 }
 
-func (b *Bot) announceRotatedPairCode(code string) {
+func (b *Bot) startPairing() {
+	b.adminMu.Lock()
+	if b.pairCode == "" || !b.pairExpiresAt.IsZero() {
+		b.adminMu.Unlock()
+		return
+	}
+	b.pairExpiresAt = b.now().Add(pairCodeTTL)
+	code := b.pairCode
+	b.adminMu.Unlock()
+	b.announcePairCode(code, false)
+}
+
+func (b *Bot) announcePairCode(code string, rotated bool) {
 	b.adminMu.RLock()
 	notify := b.pairNotify
+	current := code != "" && b.pairCode == code && b.now().Before(b.pairExpiresAt)
+	deadline := b.pairExpiresAt
 	b.adminMu.RUnlock()
+	if !current {
+		return
+	}
 	if notify != nil {
 		notify(code)
 		return
 	}
-	fmt.Printf("\n============================================================\n")
-	fmt.Printf("配对码连续失败次数过多，已自动轮换新配对码！请在企业微信【私聊】机器人发送：\n")
-	fmt.Printf("    /pair %s\n", code)
-	fmt.Printf("（或在 config.yaml 的 admins 中填写你的企微 userid 后重启）\n")
-	fmt.Printf("============================================================\n\n")
+	// A LaunchAgent or shell may redirect stdout to a persistent log.
+	if info, err := os.Stdout.Stat(); err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		fmt.Println("尚未配置管理员。请停止后台实例并在前台完成首次配对，或运行 bots 配置静态管理员后重启。")
+		return
+	}
+	message := "首次订阅成功，管理员配对码有效期为 15 分钟。"
+	if rotated {
+		message = "配对码已自动轮换，原有效期不变。"
+	}
+	fmt.Printf("\n%s请在 %s 前私聊机器人发送以下命令，请勿发到群里。\n    /pair %s\n配对成功后，私聊 /whoami 核实身份，再设置登录自启。\n\n", message, deadline.Format("15:04:05"), code)
 }
 
 func (b *Bot) IsAdmin(userID string) bool {

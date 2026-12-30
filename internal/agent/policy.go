@@ -651,30 +651,7 @@ func codexModelFromConfig(source string) string {
 	if err != nil {
 		return ""
 	}
-	model := ""
-	for _, line := range strings.Split(string(raw), "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if strings.HasPrefix(t, "[") {
-			break // stop at first TOML section header
-		}
-		k, v, ok := strings.Cut(t, "=")
-		if !ok || strings.TrimSpace(k) != "model" {
-			continue
-		}
-		v = strings.TrimSpace(v)
-		if idx := strings.Index(v, "#"); idx >= 0 {
-			v = strings.TrimSpace(v[:idx])
-		}
-		v = strings.Trim(v, `"'`)
-		if v != "" {
-			model = v
-			break
-		}
-	}
-
+	model := codexRootSetting(raw, "model")
 	codexModelCacheMu.Lock()
 	if len(codexModelCache) > 32 {
 		clear(codexModelCache)
@@ -686,6 +663,31 @@ func codexModelFromConfig(source string) string {
 	}
 	codexModelCacheMu.Unlock()
 	return model
+}
+
+func codexRootSetting(raw []byte, field string) string {
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasPrefix(t, "[") {
+			break // stop at first TOML section header
+		}
+		k, v, ok := strings.Cut(t, "=")
+		if !ok || strings.TrimSpace(k) != field {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if idx := strings.Index(v, "#"); idx >= 0 {
+			v = strings.TrimSpace(v[:idx])
+		}
+		v = strings.Trim(v, `"'`)
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (r TurnRequest) sortedMCPNames() []string {

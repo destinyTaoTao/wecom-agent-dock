@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
@@ -36,6 +37,8 @@ func main() {
 			os.Exit(cmdSetup(os.Args[2:]))
 		case "configure", "config":
 			os.Exit(cmdSettings(os.Args[1:], os.Stdin, os.Stdout))
+		case "bots":
+			os.Exit(cmdBots(os.Args[2:], os.Stdin, os.Stdout))
 		case "projects":
 			os.Exit(cmdProjects(os.Args[2:], os.Stdout))
 		case "skills":
@@ -61,6 +64,7 @@ func printUsage() {
 Usage:
   wecom-agent-dock setup [-config config.yaml]      Detect agents and configure a new installation
   wecom-agent-dock configure [-config config.yaml]  Edit an existing installation interactively
+  wecom-agent-dock bots [-config config.yaml]       Manage bots, local credentials and static administrators
   wecom-agent-dock config show [-config config.yaml]
   wecom-agent-dock config set [-config config.yaml] <key> <value>
   wecom-agent-dock projects [-config config.yaml]   Refresh and list local project aliases and Git remotes
@@ -71,6 +75,23 @@ Usage:
   wecom-agent-dock stats [-config config.yaml]      Show recent usage, latency, tokens, and feedback
   wecom-agent-dock init-config [-out config.yaml]   Create a starter config.yaml
   wecom-agent-dock version                          Print version`)
+}
+
+func cmdBots(args []string, input io.Reader, out io.Writer) int {
+	fs := flag.NewFlagSet("bots", flag.ContinueOnError)
+	fs.SetOutput(io.Discard) // Never echo a credential accidentally supplied as a flag.
+	path := fs.String("config", defaultConfigPath(), "config file")
+	if fs.Parse(args) != nil || fs.NArg() != 0 {
+		fmt.Fprintln(out, "用法  bots [-config config.yaml]。请在本机交互输入凭据。")
+		return 2
+	}
+	w := setupWizard{in: bufio.NewScanner(input), out: out}
+	w.secret = w.hiddenLine
+	if err := w.manageBots(*path); err != nil {
+		fmt.Fprintln(out, err)
+		return 1
+	}
+	return 0
 }
 
 func cmdRun(args []string) int {
@@ -129,6 +150,7 @@ func cmdRun(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	fmt.Printf("本机配置已加载，正在连接 %d 个企微机器人。请等待各机器人订阅成功。\n", len(cfg.Bots))
 	if err := b.Start(ctx); err != nil {
 		slog.Error("start bot failed", "err", err)
 		return 1
@@ -158,13 +180,6 @@ func cmdRun(args []string) int {
 		"max_concurrency", cfg.Concurrency.MaxGlobal,
 		"max_warm_sessions", cfg.Concurrency.MaxWarmSessions,
 	)
-	if code := b.PairCode(); code != "" {
-		fmt.Printf("\n============================================================\n")
-		fmt.Printf("尚未配置管理员！请在企业微信【私聊】机器人发送：\n")
-		fmt.Printf("    /pair %s\n", code)
-		fmt.Printf("（或在 config.yaml 的 admins 中填写你的企微 userid 后重启）\n")
-		fmt.Printf("============================================================\n\n")
-	}
 
 	<-ctx.Done()
 	slog.Info("shutting down wecom-agent-dock...")

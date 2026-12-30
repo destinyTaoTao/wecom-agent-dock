@@ -246,7 +246,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleAuthorization(ctx, msg, cmd.arg, isAdmin)
 	}
 	if cmd.name == "/member" {
-		return b.bindMember(msg, cmd.arg, isAdmin)
+		return b.bindMember(ctx, msg, cmd.arg, isAdmin)
 	}
 	if cmd.name == "/whoami" {
 		cfg := b.config()
@@ -301,6 +301,9 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handlePairCommand(msg.UserID, cmd.arg)
 
 	case "/help":
+		if isAdmin && !strings.EqualFold(cmd.arg, "all") && cmd.arg != "全部" {
+			return b.adminQuickHelp(isGroup)
+		}
 		return b.formatHelp(isAdmin, isGroup)
 
 	case "/stop":
@@ -427,6 +430,27 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 	}
 }
 
+func (b *Bot) adminQuickHelp(group bool) string {
+	var out strings.Builder
+	if group {
+		out.WriteString("**群管理常用命令**（回复全群可见）\n")
+		if mode := b.config().NativeGroupMode(); mode != "" {
+			out.WriteString("⚠️ " + mode.Notice() + "\n")
+		}
+		out.WriteString("- `/init` 开群，`/off` 暂停，`/on` 恢复\n")
+		out.WriteString("- `/project list` 看绑定，`/project add orders@main` 追加分支\n")
+		out.WriteString("- `/context` 看背景，`/context 补充验收要求……` 修改，`/env SIT3` 切环境\n")
+		out.WriteString("- `/allow list` 查名单。首次 `/allow <userid>` 会限制其他成员提问\n")
+	} else {
+		out.WriteString("**私聊管理常用命令**\n")
+		out.WriteString("- `/whoami` 核对身份，`/member find <姓名>` 查 UserID，`/member <userid> qa` 设置后备角色\n")
+		out.WriteString("- `/auth contact` 检查通讯录，`/auth` 处理待授权请求\n")
+	}
+	out.WriteString("- `/status` 看状态，`/new <问题>` 换话题，`/stop` 取消，`/last` 补发\n")
+	out.WriteString("发 `/help all` 或 `/帮助 全部` 查看完整命令。")
+	return out.String()
+}
+
 func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	var out strings.Builder
 	if isGroup {
@@ -457,7 +481,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("- `/context 补充验收要求，重复申请只能退款一次` 校验通过后直接保存\n")
 		out.WriteString("- `/context` 看项目、环境、迭代需求和飞书链接，`/context show` 看全文\n")
 		out.WriteString("- `/context 默认环境改为 SIT3` 或 `/env SIT3` 改环境\n")
-		out.WriteString("- 修改背景、环境、项目或分支后，" + workspaceUpdateNotice + "\n")
+		out.WriteString("- 改背景后可直接追问。切换环境或换绑项目会停止旧任务，旧答案不能补发\n")
 		out.WriteString("- 先用 `/context history` 查最新编号，`/context rollback 1` 直接恢复上一版\n")
 	}
 	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
@@ -474,15 +498,16 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("\n**群管理**\n")
 		out.WriteString("- `/context append <text>` 补背景，引用消息发 `/doc save <name>` 归档，`/pin` 收录到 FAQ\n")
 		out.WriteString("- `/review` 看反馈，`/review show <id>` 看问答，`/review pin <id>` 收录核实过的结论\n")
-		out.WriteString("- `/on` 开群，`/off` 关群，`/allow <userid|all>` 或 `/deny <userid>` 调整名单\n")
+		out.WriteString("- `/on` 开群，`/off` 关群，`/allow list` 看名单。首次 `/allow <userid>` 开启白名单，名单外的普通成员无法提问\n")
+		out.WriteString("- `/deny <userid>` 禁止提问，`/allow all` 清空黑白名单。" + memberIDHint + "\n")
 		out.WriteString("- `/reset [@userid|all]` 重置会话，`/stop all` 停止本群任务\n")
 		out.WriteString("\n**授权与接管**（仅限文字直发）\n")
 		if mode == "" {
-			out.WriteString("- `/grant <skill> [30m|2h|1d|on] [@user]` 授权，`/revoke <skill|all> [@user]` 撤销，`/grants` 查看\n")
+			out.WriteString("- `/grant <skill> 30m <userid>` 授权个人，省略成员则授权全群。`/revoke <skill|all> [userid]` 撤销，`/grants` 查看\n")
 		}
 		out.WriteString("- 开启 admin_group_takeover 后，`/exec <instruction>` 执行一次，`/takeover [minutes|status|off]` 限时接管。结果全群可见。\n")
 	} else {
-		out.WriteString("\n**私聊管理**\n- `/member <userid> dev|qa|pm|member|clear` 设置成员角色，`/auth contact` 在本机授权通讯录\n")
+		out.WriteString("\n**私聊管理**\n- `/member find <姓名>` 查通讯录并核对 UserID，`/auth contact` 在本机授权通讯录\n- `/member <userid> dev|qa|pm|member|clear` 设置成员后备角色\n")
 	}
 	out.WriteString("\n`/reload` 重载配置，`/stats [days]` 查看统计。")
 	return out.String()
@@ -497,16 +522,20 @@ func (b *Bot) handlePairCommand(userID, code string) string {
 	reply := func() string {
 		b.adminMu.Lock()
 		defer b.adminMu.Unlock()
-		if b.pairCode == "" {
+		if len(b.configAdmins)+len(b.pairedAdmins) > 0 {
 			return "当前未启用配对模式（已有管理员配置）。"
 		}
 		now := b.now()
-		if !b.pairExpiresAt.IsZero() && now.After(b.pairExpiresAt) {
+		if !b.pairExpiresAt.IsZero() && !now.Before(b.pairExpiresAt) {
+			if b.pairCode != "" {
+				slog.Warn("admin pairing code expired")
+			}
 			b.pairCode = ""
-			b.pairExpiresAt = time.Time{}
 			b.pairFailures = 0
-			slog.Warn("admin pairing code expired", "user", userID)
-			return "⏰ 配对码已过期（有效期 15 分钟），请重启机器人获取新配对码，或在 config.yaml 的 admins 中配置管理员。"
+			return "⏰ 配对码已过期（有效期 15 分钟）。请在前台重启机器人获取新码，或在本机运行 bots 配置静态管理员后重启。"
+		}
+		if b.pairCode == "" || b.pairExpiresAt.IsZero() {
+			return "配对尚未开启。请检查前台订阅状态，或在本机运行 bots 配置静态管理员后重启。"
 		}
 		if subtle.ConstantTimeCompare([]byte(code), []byte(b.pairCode)) != 1 {
 			b.pairFailures++
@@ -540,7 +569,7 @@ func (b *Bot) handlePairCommand(userID, code string) string {
 		return fmt.Sprintf("✅ 管理员绑定成功！你的 UserID `%s` 已加入管理员名单，现在可以在群内发送 `/init` 初始化项目群了。", userID)
 	}()
 	if rotatedCode != "" {
-		b.announceRotatedPairCode(rotatedCode)
+		b.announcePairCode(rotatedCode, true)
 	}
 	return reply
 }
@@ -783,19 +812,24 @@ func (b *Bot) handleEnvCommand(msg *wecom.IncomingMessage, arg string) string {
 			return "无效环境。请填写 read_only_mcp.scopes 中的环境名、别名或 SIT 编号。清空发 `/env clear`。"
 		}
 	}
-	if g.DefaultEnv != norm {
-		g.DefaultEnv = norm
-		if err := b.replaceWorkspace(g); err != nil {
-			return "保存默认环境失败：" + err.Error()
+	if g.DefaultEnv == norm {
+		if norm == "" {
+			return "当前未设置默认环境，无需清空。"
 		}
+		return fmt.Sprintf("默认环境已经是 `%s`，设置未变。", strings.ToUpper(norm))
 	}
+	g.DefaultEnv = norm
+	if err := b.replaceWorkspace(g); err != nil {
+		return "保存默认环境失败：" + err.Error()
+	}
+	notice := workspaceSwitchNotice(msg.ChatType)
 	if norm == "" {
-		return "✅ 已清空本群默认环境。后续按问题、群背景或分支匹配环境。" + workspaceUpdateNotice
+		return "✅ 已清空本群默认环境。后续按问题、群背景或分支匹配环境。" + notice
 	}
 	if native {
-		return fmt.Sprintf("✅ 本群默认环境已设为 %s，实际连接由 CLI 决定。", strings.ToUpper(norm)) + workspaceUpdateNotice
+		return fmt.Sprintf("✅ 本群默认环境已设为 %s，实际连接由 CLI 决定。", strings.ToUpper(norm)) + notice
 	}
-	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`，按配置挂载对应的只读 MCP。", strings.ToUpper(norm)) + workspaceUpdateNotice
+	return fmt.Sprintf("✅ 本群默认环境已设为 `%s`，按配置挂载对应的只读 MCP。", strings.ToUpper(norm)) + notice
 }
 
 func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, []store.Project) {
@@ -808,7 +842,11 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 		return fmt.Sprintf("📁 当前工作目录：`%s`", b.resolveGroupWorkDir(g)), nil
 	}
 	previous := projects(g)
+	localOnly := g.Branch == "" && g.WorktreePath == "" && len(g.Projects) == 0
 	if strings.EqualFold(arg, "reset") || arg == "重置" || arg == "默认" {
+		if localOnly && g.RepoAlias == "" && g.RepoOriginPath == "" && len(g.RelatedDirs) == 0 {
+			return "当前已使用默认工作目录，设置未变。", nil
+		}
 		g.RepoAlias = ""
 		g.RepoOriginPath = ""
 		g.Branch = ""
@@ -818,7 +856,7 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 		if err := b.replaceWorkspace(g); err != nil {
 			return "保存目录失败：" + err.Error(), nil
 		}
-		return fmt.Sprintf("✅ 已重置工作目录，恢复默认按需查找 `%s`。", b.resolveGroupWorkDir(g)) + workspaceUpdateNotice, previous
+		return fmt.Sprintf("✅ 已重置工作目录，恢复默认按需查找 `%s`。", b.resolveGroupWorkDir(g)) + workspaceSwitchNotice(msg.ChatType), previous
 	}
 
 	tokens := strings.FieldsFunc(arg, func(r rune) bool {
@@ -856,6 +894,9 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 	if len(dirs) == 0 {
 		return "请提供至少一个有效仓库别名或本地路径。", nil
 	}
+	if localOnly && g.RepoAlias == firstAlias && g.RepoOriginPath == dirs[0] && slices.Equal(g.RelatedDirs, dirs[1:]) {
+		return "工作目录设置未变。", nil
+	}
 	g.RepoAlias = firstAlias
 	g.RepoOriginPath = dirs[0]
 	g.Branch = ""
@@ -865,31 +906,87 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 	if err := b.replaceWorkspace(g); err != nil {
 		return "保存目录失败：" + err.Error(), nil
 	}
-	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个）。", dirs[0], len(g.RelatedDirs)) + workspaceUpdateNotice, previous
+	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个）。", dirs[0], len(g.RelatedDirs)) + workspaceSwitchNotice(msg.ChatType), previous
+}
+
+const accessListHint = "首次 `/allow <userid>` 会开启白名单，名单外的普通成员无法提问。`/allow all` 会清空黑白名单。"
+
+func formatAccessList(g *store.Group) string {
+	mode := "开放（黑名单除外）"
+	if g.Allowlist || len(g.AllowedUsers) != 0 {
+		mode = "白名单（仅名单内的普通成员可提问）"
+	}
+	if !g.Enabled {
+		mode = "已关闭，重新开启后为" + mode
+	}
+	formatIDs := func(ids []string) string {
+		if len(ids) == 0 {
+			return "无"
+		}
+		return "`" + strings.Join(ids, "`、`") + "`"
+	}
+	return fmt.Sprintf("**本群提问权限** %s\n白名单（%d）%s\n黑名单（%d）%s\n管理员不受群名单限制，普通成员还需通过机器人准入。\n%s",
+		mode, len(g.AllowedUsers), formatIDs(g.AllowedUsers), len(g.BlockedUsers), formatIDs(g.BlockedUsers), accessListHint)
 }
 
 func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, arg string, allow bool) string {
-	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
+	if msg.ChatType != "group" {
+		return "请在目标群中使用 `/allow` 和 `/deny` 管理本群提问权限。"
+	}
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return "`/allow list` 查看本群名单，`/deny <userid>` 禁止成员提问。" + accessListHint + "\n" + memberIDHint
+	}
+	list := allow && (strings.EqualFold(arg, "list") || arg == "列表")
+	confirmed := allow && strings.EqualFold(arg, "all confirm")
+	reset := confirmed || (allow && strings.EqualFold(arg, "all"))
+	var target string
+	if !list && !reset {
+		var problem string
+		target, problem = b.groupMemberTarget(msg.ChatID, arg)
+		if problem != "" {
+			return problem
+		}
+		if b.IsAdmin(target) {
+			return "管理员不受本群名单限制，未修改。"
+		}
+	}
+	g, err := b.store.GetGroup(msg.ChatID)
 	if err != nil {
 		return "读取群配置失败：" + err.Error()
 	}
-	target := strings.TrimPrefix(strings.TrimSpace(arg), "@")
-	if target == "" {
-		if allow {
-			return "用法：`/allow <userid>`（添加白名单成员）或 `/allow all`（清空用户白名单，对全群开放）"
+	if g == nil {
+		if list || reset {
+			return "本群尚未初始化，没有成员名单。" + accessListHint
 		}
-		return "用法：`/deny <userid>`（禁止某成员在本群提问）"
+		g, err = b.ensureGroupRecord(msg.ChatID, msg.BotName)
+		if err != nil {
+			return "读取群配置失败：" + err.Error()
+		}
 	}
-	if allow && strings.EqualFold(target, "all") {
+	if list {
+		return formatAccessList(g)
+	}
+	if reset {
+		if len(g.BlockedUsers) > 0 && !confirmed {
+			return fmt.Sprintf("⚠️ 黑名单中有 %d 人。清空黑白名单会同时解除对他们的限制。本次未修改。请先用 `/allow list` 核对，确定全部清空再发 `/allow all confirm`。", len(g.BlockedUsers))
+		}
+		if !g.Allowlist && len(g.AllowedUsers)+len(g.BlockedUsers) == 0 {
+			return "本群未限制成员名单，无需清空。"
+		}
 		g.Allowlist = false
 		g.AllowedUsers = nil
 		g.BlockedUsers = nil
 		if err := b.saveAccess(g); err != nil {
 			return "保存授权失败：" + err.Error()
 		}
-		return "✅ 已放开本群全部成员权限（清空用户白/黑名单）。"
+		return "✅ 已清空本群黑白名单。群开关和机器人准入设置不变。"
 	}
 	if allow {
+		first := !g.Allowlist && len(g.AllowedUsers) == 0
+		if slices.Contains(g.AllowedUsers, target) && !slices.Contains(g.BlockedUsers, target) {
+			return fmt.Sprintf("UserID `%s` 已在本群白名单中。", target)
+		}
 		g.Allowlist = true
 		g.BlockedUsers = removeString(g.BlockedUsers, target)
 		if !slices.Contains(g.AllowedUsers, target) {
@@ -898,7 +995,14 @@ func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, arg string, al
 		if err := b.saveAccess(g); err != nil {
 			return "保存授权失败：" + err.Error()
 		}
-		return fmt.Sprintf("✅ 已将 `%s` 加入本群允许名单（当前白名单共 %d 人；发 `/allow all` 可恢复全群开放）。", target, len(g.AllowedUsers))
+		reply := fmt.Sprintf("✅ 已将 UserID `%s` 加入本群白名单（共 %d 人）。", target, len(g.AllowedUsers))
+		if first {
+			reply += "已开启白名单，名单外的普通成员无法提问。发 `/allow list` 核对。"
+		}
+		return reply
+	}
+	if slices.Contains(g.BlockedUsers, target) && !slices.Contains(g.AllowedUsers, target) {
+		return fmt.Sprintf("UserID `%s` 已在本群黑名单中。", target)
 	}
 	g.AllowedUsers = removeString(g.AllowedUsers, target)
 	if !slices.Contains(g.BlockedUsers, target) {
@@ -907,7 +1011,7 @@ func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, arg string, al
 	if err := b.saveAccess(g); err != nil {
 		return "保存授权失败：" + err.Error()
 	}
-	return fmt.Sprintf("🔒 已禁止 `%s` 在本群使用机器人。", target)
+	return fmt.Sprintf("🔒 已禁止 UserID `%s` 在本群提问。", target)
 }
 
 func (b *Bot) handleResetCommand(msg *wecom.IncomingMessage, arg string, isAdmin bool) string {

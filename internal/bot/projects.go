@@ -107,7 +107,15 @@ func (b *Bot) cancelRoom(chat string) {
 	b.engine.EvictChat(chat)
 }
 
-const workspaceUpdateNotice = "保留原会话，下次提问自动带上最新设置。"
+const workspaceUpdateNotice = "原线程可用时保留原会话，下次提问会带上最新设置。"
+
+func workspaceSwitchNotice(chatType string) string {
+	notice := "下次提问将使用新设置。本次切换会停止当前私聊"
+	if chatType == "group" {
+		notice = workspaceUpdateNotice + "本次切换会停止本群"
+	}
+	return notice + "中正在执行和排队的任务。`/last` 不再补发旧答案，`/continue` 不再续接旧任务。"
+}
 
 func (b *Bot) replaceWorkspace(g *store.Group) error {
 	g.Epoch++
@@ -351,7 +359,7 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		return "保存绑定失败：" + err.Error()
 	}
 	room.mu.Unlock()
-	reply := fmt.Sprintf("已绑定 %s @ %s (%s)。%s\n%s", alias, branch, info.Commit, workspaceUpdateNotice, contextSettings(contextRevision(cfg, g, "")))
+	reply := fmt.Sprintf("已绑定 %s @ %s (%s)。%s\n%s", alias, branch, info.Commit, workspaceSwitchNotice(msg.ChatType), contextSettings(contextRevision(cfg, g, "")))
 	if !g.Enabled {
 		reply += "\n发 /on 开启成员提问。"
 	}

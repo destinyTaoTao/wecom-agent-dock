@@ -196,8 +196,9 @@ func (c *Client) connectLoop() {
 		if time.Since(started) > 2*wsPingInterval {
 			backoff = time.Second
 		}
-		if c.kickedByOther.Swap(false) && backoff < 10*time.Second {
-			backoff = 10 * time.Second
+		if c.kickedByOther.Swap(false) {
+			err = errDisplaced
+			backoff = max(backoff, 10*time.Second)
 		}
 		c.emitStatus("reconnecting", err)
 		slog.Warn("wecom ws disconnected, retrying", "bot", c.opts.Name, "backoff", backoff, "err", err)
@@ -219,7 +220,7 @@ func (c *Client) runOnce() error {
 	slog.Info("wecom ws dialing", "bot", c.opts.Name)
 	conn, _, err := websocket.DefaultDialer.DialContext(c.ctx, c.opts.WSURL, nil)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return connectionError("dial", err)
 	}
 
 	c.writeMu.Lock()
@@ -246,25 +247,21 @@ func (c *Client) runOnce() error {
 		},
 	}
 	if err := c.writeJSON(c.ctx, subFrame); err != nil {
-		return fmt.Errorf("subscribe write: %w", err)
+		return connectionError("subscribe write", err)
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	var subResp Frame
 	if err := conn.ReadJSON(&subResp); err != nil {
-		return fmt.Errorf("subscribe read: %w", err)
+		return connectionError("subscribe read", err)
 	}
 	_ = conn.SetReadDeadline(time.Time{})
 
-	if subResp.Headers.ReqID != subReqID {
-		return errors.New("wecom: invalid subscription ACK")
+	if subResp.Headers.ReqID != subReqID || subResp.ErrCode == nil {
+		return errInvalidSubscription
 	}
-	if subResp.ErrCode == nil || *subResp.ErrCode != 0 {
-		code := -1
-		if subResp.ErrCode != nil {
-			code = *subResp.ErrCode
-		}
-		return fmt.Errorf("subscribe rejected: errcode=%d", code)
+	if *subResp.ErrCode != 0 {
+		return subscriptionRejected(*subResp.ErrCode)
 	}
 
 	c.missedPong.Store(0)
@@ -284,7 +281,7 @@ func (c *Client) runOnce() error {
 		_ = conn.SetReadDeadline(time.Now().Add((wsMaxMissedPong + 2) * wsPingInterval))
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
-			return fmt.Errorf("read: %w", err)
+			return connectionError("read", err)
 		}
 		var frame Frame
 		if err := json.Unmarshal(raw, &frame); err != nil {

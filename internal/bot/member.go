@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -39,31 +40,43 @@ type positionCache struct {
 	retryAfter time.Time
 	needsGrant bool
 	lookup     func(context.Context, string, string, string) (string, error)
+	search     func(context.Context, string, string) ([]byte, error)
+}
+
+type directoryUser struct {
+	UserID   string `json:"userid"`
+	Name     string `json:"name"`
+	Position string `json:"position"`
 }
 
 type directoryResponse struct {
-	ErrCode int `json:"errcode"`
-	Users   []struct {
-		UserID   string `json:"userid"`
-		Position string `json:"position"`
-	} `json:"users"`
-	Data *directoryResponse `json:"data"`
+	ErrCode int                `json:"errcode"`
+	Users   []directoryUser    `json:"users"`
+	Data    *directoryResponse `json:"data"`
 }
 
-func exactPosition(data []byte, id string) (string, error) {
+func directoryUsers(data []byte) ([]directoryUser, error) {
 	var r directoryResponse
-	if json.Unmarshal(data, &r) != nil || r.ErrCode != 0 {
-		return "", errors.New("directory unavailable")
+	if len(data) > 1<<20 || json.Unmarshal(data, &r) != nil || r.ErrCode != 0 {
+		return nil, errors.New("directory unavailable")
 	}
 	if r.Data != nil {
-		if r.Data.ErrCode != 0 || len(r.Users) > 0 {
-			return "", errors.New("ambiguous directory response")
+		if r.Data.ErrCode != 0 || r.Data.Data != nil || r.Users != nil {
+			return nil, errors.New("ambiguous directory response")
 		}
 		r = *r.Data
 	}
+	return r.Users, nil
+}
+
+func exactPosition(data []byte, id string) (string, error) {
+	users, err := directoryUsers(data)
+	if err != nil {
+		return "", err
+	}
 	found := false
 	var title string
-	for _, u := range r.Users {
+	for _, u := range users {
 		if u.UserID != id || id == "" {
 			continue
 		}
@@ -77,14 +90,22 @@ func exactPosition(data []byte, id string) (string, error) {
 }
 
 func lookupPosition(ctx context.Context, bin, id, keyword string) (string, error) {
+	data, err := searchDirectory(ctx, bin, keyword)
+	if err != nil {
+		return "", err
+	}
+	return exactPosition(data, id)
+}
+
+func searchDirectory(ctx context.Context, bin, keyword string) ([]byte, error) {
 	payload, _ := json.Marshal(map[string][]string{"keywords": {keyword}})
 	res, err := agent.RunProcessStream(ctx, "contact", false, agent.ProcessSpec{
 		Binary: bin, Restricted: true,
 		Args: []string{"contact", "users", "search", "--json", string(payload)},
 	}, func(out io.Reader) (*agent.TurnResult, error) {
-		raw, err := io.ReadAll(io.LimitReader(out, 1<<20))
-		if err != nil {
-			return nil, err
+		raw, err := io.ReadAll(io.LimitReader(out, (1<<20)+1))
+		if err != nil || len(raw) > 1<<20 {
+			return nil, errors.New("invalid directory output")
 		}
 		return &agent.TurnResult{Answer: string(raw)}, nil
 	})
@@ -92,13 +113,13 @@ func lookupPosition(ctx context.Context, bin, id, keyword string) (string, error
 	// when it exits nonzero. Never propagate its raw diagnostics.
 	if res != nil {
 		if grant := wecom.ParseCLIAuthorization(res.Answer); grant != nil {
-			return "", grant
+			return nil, grant
 		}
 	}
-	if err != nil {
-		return "", errors.New("directory lookup failed")
+	if err != nil || res == nil {
+		return nil, errors.New("directory lookup failed")
 	}
-	return exactPosition([]byte(res.Answer), id)
+	return []byte(res.Answer), nil
 }
 
 func (p *positionCache) role(ctx context.Context, cfg *config.Config, id string) string {
@@ -192,29 +213,67 @@ func (b *Bot) member(ctx context.Context, cfg *config.Config, msg *wecom.Incomin
 
 func memberKey(id string) string { return "member_role:" + id }
 
+const memberIDHint = "请让对方私聊机器人发送 `/whoami`，复制 UserID 后直接填写，不要用昵称或 @ 选人。"
+
+// A mention is only text. Never resolve names or trust earlier mentions.
+// Explicit IDs are also useful before a member has sent their first message.
+var memberIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-][a-zA-Z0-9_.@-]{0,127}$`)
+
+func parseMemberTarget(raw string) (id string, mention bool) {
+	id, mention = strings.CutPrefix(raw, "@")
+	if !mention {
+		id = strings.TrimPrefix(raw, "id:")
+	}
+	if !memberIDPattern.MatchString(id) {
+		return "", false
+	}
+	return id, mention
+}
+
+func (b *Bot) groupMemberTarget(chat, raw string) (string, string) {
+	id, mention := parseMemberTarget(raw)
+	if id == "" {
+		return "", "成员格式无效，未修改。" + memberIDHint
+	}
+	if mention {
+		seen, err := b.store.HasChatSender(chat, id)
+		if err != nil || !seen {
+			return "", "无法在本群确认这个 @ 对应的 UserID，未修改。" + memberIDHint
+		}
+	}
+	return id, ""
+}
+
 // Manual bindings are a fallback when the directory cannot classify the sender.
-func (b *Bot) bindMember(msg *wecom.IncomingMessage, arg string, admin bool) string {
-	if !admin || msg.ChatType != "single" || msg.FromVoice || msg.HasQuote {
-		return "仅管理员可在私聊中直接输入文字设置成员角色。"
+func (b *Bot) bindMember(ctx context.Context, msg *wecom.IncomingMessage, arg string, admin bool) string {
+	if !admin || !b.IsAdmin(msg.UserID) || msg.ChatType != "single" || msg.FromVoice || msg.HasQuote || msg.QuoteText != "" || msg.HasMedia() {
+		return "仅管理员可在私聊中直接输入文字查询成员或设置角色。"
+	}
+	if action, keyword := splitFirstToken(arg); strings.EqualFold(action, "find") {
+		return b.findMembers(ctx, msg.UserID, keyword)
 	}
 	args := strings.Fields(arg)
-	if len(args) != 2 || len(args[0]) > 128 || (!config.ValidMemberRole(args[1]) && args[1] != "clear") {
-		return "用法 /member <userid> dev|qa|pm|member|clear，仅设置本地后备角色。"
+	if len(args) != 2 || (!config.ValidMemberRole(args[1]) && args[1] != "clear") {
+		return "用 /member find <姓名或关键词> 查通讯录。/member <userid> dev|qa|pm|member|clear 仅设置本地后备角色。" + memberIDHint
 	}
-	if b.IsAdmin(args[0]) {
+	id, mention := parseMemberTarget(args[0])
+	if id == "" || mention {
+		return "未修改成员角色。" + memberIDHint
+	}
+	if b.IsAdmin(id) {
 		return "管理员身份由配置或配对决定，不能通过成员角色修改。"
 	}
 	role := args[1]
 	if role == "clear" {
 		role = ""
 	}
-	if err := b.store.SetKV(memberKey(args[0]), role); err != nil {
+	if err := b.store.SetKV(memberKey(id), role); err != nil {
 		return "成员角色保存失败。"
 	}
-	b.evictExecUserAllChats(args[0])
-	b.sched.CancelUserAllChats(args[0])
+	b.evictExecUserAllChats(id)
+	b.sched.CancelUserAllChats(id)
 	if b.engine != nil {
-		b.engine.EvictUserAllChats(args[0])
+		b.engine.EvictUserAllChats(id)
 	}
 	return fmt.Sprintf("本地后备角色已更新（%s）。通讯录和配置文件优先，该设置不授予管理权或入群权限。", args[1])
 }

@@ -200,7 +200,7 @@ func TestEndToEndCommandsMultiAgentAndResume(t *testing.T) {
 	}
 
 	// 9. Engine self-healing stale session auto-recovery
-	send("m11", "g1", "group", "admin1", "/allow all", "")
+	send("m11", "g1", "group", "admin1", "/allow all confirm", "")
 	claudeFake.failStale = true
 	if got := send("m12", "g1", "group", "alice", "继续查", ""); !strings.Contains(got, "[claude]") {
 		t.Fatalf("expected stale recovery reply, got %q", got)

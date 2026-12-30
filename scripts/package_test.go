@@ -15,7 +15,7 @@ import (
 
 func TestPublicSourcesAndArchiveModes(t *testing.T) {
 	t.Chdir("..")
-	for _, entry := range []string{"setup", "start"} {
+	for _, entry := range []string{"setup", "start", "stop", "autostart"} {
 		if !slices.Contains(windowsFiles, entry+".cmd") || slices.Contains(windowsFiles, entry+".command") ||
 			!slices.Contains(unixFiles, entry+".command") || slices.Contains(unixFiles, entry+".cmd") {
 			t.Fatalf("missing or wrong platform for top-level %s launcher", entry)
@@ -135,7 +135,7 @@ func TestPackagingRejectsPrivateTemplate(t *testing.T) {
 
 func TestUnixOpsScriptsPackagingLineEndingsAndHygiene(t *testing.T) {
 	t.Chdir("..")
-	wantUnix := []string{"setup.command", "start.command", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
+	wantUnix := []string{"setup.command", "start.command", "stop.command", "autostart.command", "scripts/run.sh", "scripts/stop.sh", "scripts/install-autostart.sh"}
 	for _, script := range wantUnix {
 		if !slices.Contains(unixFiles, script) {
 			t.Fatalf("unixFiles missing %s: %v", script, unixFiles)

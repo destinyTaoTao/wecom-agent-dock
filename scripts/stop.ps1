@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'instance-lib.ps1')
 
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $result = Invoke-WeComAgentDockStopCore -RepoRoot $root -ConfigPath $ConfigPath -TaskName $TaskName -TimeoutSeconds $TimeoutSeconds
 
 foreach ($line in $result.Stdout) {

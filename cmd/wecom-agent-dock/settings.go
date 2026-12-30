@@ -18,7 +18,7 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 )
 
-var groupModes = []string{"native-full", "native", "restricted", "trusted"}
+var groupModes = []string{"restricted", "trusted", "native", "native-full"}
 var setupRoles = []string{"dev", "qa", "pm"}
 
 func groupDefaultsValid(cfg *config.Config) bool {
@@ -46,23 +46,26 @@ func (w *setupWizard) availableAgents(cfg *config.Config) []string {
 	return available
 }
 
-func (w *setupWizard) chooseAgent(available []string) (string, error) {
+func (w *setupWizard) chooseAgent(available []string, current string) (string, error) {
+	if current != "" {
+		return w.chooseDefault("默认 Agent", available, current)
+	}
 	if len(available) == 0 {
 		return "", errors.New("未发现兼容引擎。请安装并登录 Codex、Claude Code 或 OpenCode v2，把命令加入 PATH 后重试。")
 	}
 	return w.choose("默认 Agent", available)
 }
 
-func (w *setupWizard) chooseMode() (string, error) {
-	fmt.Fprintln(w.out, "  native-full  完全信任的团队。沿用本机技能和 MCP，跳过 CLI 审批和 Codex 沙箱，可写入本地和远端。")
-	fmt.Fprintln(w.out, "  native       沿用本机 CLI 权限，可能写入。需要确认的操作可能失败。")
-	fmt.Fprintln(w.out, "  restricted   普通团队试用。仅使用受控工具。")
-	fmt.Fprintln(w.out, "  trusted      受控工具和经授权的技能。")
-	return w.choose("群权限", groupModes)
+func (w *setupWizard) chooseMode(current string) (string, error) {
+	fmt.Fprintln(w.out, "  1. restricted   仅使用受控工具。使用 OpenCode 或限制工具权限时可选。")
+	fmt.Fprintln(w.out, "  2. trusted      受控工具和经授权的技能。")
+	fmt.Fprintln(w.out, "  3. native       沿用本机 CLI 权限，可能写入。需要确认的操作可能失败。")
+	fmt.Fprintln(w.out, "  4. native-full  Codex / Claude Code。使用本机技能和 MCP，请求跳过 CLI 审批和 Codex 沙箱，可写入本地和远端。")
+	return w.chooseDefault("群权限", groupModes, current)
 }
 
-func (w *setupWizard) chooseRole() (string, error) {
-	return w.choose("默认视角（开发者 / 测试 / 产品）", setupRoles)
+func (w *setupWizard) chooseRole(current string) (string, error) {
+	return w.chooseDefault("默认视角（开发者 / 测试 / 产品）", setupRoles, current)
 }
 
 func dmOptions(cfg *config.Config) []string {
@@ -75,7 +78,7 @@ func dmOptions(cfg *config.Config) []string {
 
 func (w *setupWizard) chooseDM(cfg *config.Config) (string, error) {
 	fmt.Fprintln(w.out, "admin_only 仅管理员，open 允许所有可见成员私聊。普通成员私聊仍受限。")
-	return w.choose("私聊策略", dmOptions(cfg))
+	return w.chooseDefault("私聊策略", dmOptions(cfg), cfg.DMPolicy)
 }
 
 func parseTTL(s string) (int, error) {
@@ -129,7 +132,13 @@ func (w *setupWizard) summary(path string, cfg *config.Config) {
 		health = "off"
 	}
 	fmt.Fprintf(w.out, "  配置文件      %s\n  数据目录      %s\n", path, cfg.DataDir)
-	fmt.Fprintf(w.out, "  默认 Agent    %s · 模型 %s\n", cfg.DefaultAgent, agent.ResolveProfile(cfg.Agents, cfg.DefaultAgent, "", "").Label())
+	fmt.Fprintf(w.out, "  默认 Agent    %s\n", cfg.DefaultAgent)
+	w.profileSummary(cfg)
+	if cfg.Access.WeComCLI != "" {
+		fmt.Fprintln(w.out, "  企微工具      已配置 wecom-cli，可由管理员私聊 /auth，扫码仅在本机进行")
+	} else {
+		fmt.Fprintln(w.out, "  企微工具      未启用，普通问答无需配置。需要 /auth 可在 configure 中选择 10")
+	}
 	roles := map[string]string{"dev": "开发者", "qa": "测试", "pm": "产品"}
 	rawCount := 0
 	if cfg.GroupAllowsOriginal() {
@@ -155,6 +164,10 @@ func (w *setupWizard) summary(path string, cfg *config.Config) {
 }
 
 func (w *setupWizard) confirm(cfg, prior *config.Config) error {
+	return w.confirmSave(cfg, prior, false)
+}
+
+func (w *setupWizard) confirmSave(cfg, prior *config.Config, firstSetup bool) error {
 	word := ""
 	if mode := cfg.NativeGroupMode(); mode != "" && (prior == nil || prior.GroupMode != cfg.GroupMode) {
 		fmt.Fprintln(w.out, "此设置作用于该实例全部启用的群。未限制提问名单时，群内所有成员都能以运行账号的权限调用工具。")
@@ -169,7 +182,12 @@ func (w *setupWizard) confirm(cfg, prior *config.Config) error {
 			word = "open"
 		}
 	}
-	if word != "" {
+	// An added or replaced bot also has no prior policy. Only setup of a
+	// fresh data directory may use the short confirmation for native-full.
+	initialFull := firstSetup && word == string(config.NativeFull) && cfg.DMPolicy == config.DefaultDMPolicy
+	if initialFull {
+		fmt.Fprint(w.out, "确认以 native-full 保存并允许群成员使用本机工具？ [y/N] ")
+	} else if word != "" {
 		fmt.Fprintf(w.out, "输入 %s 确认并保存，回车取消。 ", word)
 	} else {
 		fmt.Fprint(w.out, "确认保存？ [y/N] ")
@@ -178,13 +196,18 @@ func (w *setupWizard) confirm(cfg, prior *config.Config) error {
 	if err != nil {
 		return err
 	}
-	if word != "" && s == word || word == "" && slices.Contains([]string{"y", "yes", "是", "确认"}, strings.ToLower(s)) {
+	if word != "" && s == word || (word == "" || initialFull) && slices.Contains([]string{"y", "yes", "是", "确认"}, strings.ToLower(s)) {
 		return nil
 	}
 	return errors.New("已取消，未保存配置。")
 }
 
-var settingKeys = []string{"default_agent", "default_role", "group_mode", "project_root", "sync.ttl_minutes", "dm_policy", "concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds"}
+var settingKeys = []string{
+	"default_agent", "default_role", "group_mode", "project_root", "sync.ttl_minutes", "dm_policy",
+	"concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds",
+	"agents.codex.model", "agents.codex.effort", "agents.claude.model", "agents.claude.effort",
+	"agents.opencode.model", "access.wecom_cli", "agents.claude.use_model_settings",
+}
 
 func cmdSettings(args []string, input io.Reader, out io.Writer) int {
 	if len(args) == 0 {
@@ -205,6 +228,7 @@ func cmdSettings(args []string, input io.Reader, out io.Writer) int {
 		return 2
 	}
 	w := setupWizard{in: bufio.NewScanner(input), out: out, detect: detectAgents}
+	w.secret = w.hiddenLine
 	if err := w.settings(*path, action, fs.Args()); err != nil {
 		fmt.Fprintln(out, err)
 		return 1
@@ -222,25 +246,25 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		return errors.New("无法解析配置。请用 check 自检。")
 	}
 	fmt.Fprintln(w.out, "WeCom Agent Dock · 文件设置（运行中实例以 /status 为准）")
+	w.noteModelReferences(before)
 	w.summary(path, prior)
 	if action == "show" {
 		fmt.Fprintln(w.out, "运行 configure 分项修改，或 config set <key> <value>。\n可选键  "+strings.Join(settingKeys, " / "))
+		fmt.Fprintln(w.out, "模型或思考强度输入 default 取消该项覆盖。access.wecom_cli 输入 off 关闭。agents.claude.use_model_settings 可设 true 或 false。")
 		return nil
 	}
 	changes := map[string]any{}
 	next := prior
 	for {
-		var key string
-		var value any
+		pending := make(map[string]any)
 		if action == "set" {
-			key = args[0]
-			value, err = settingValue(next, key, strings.TrimSpace(args[1]))
+			pending[args[0]], err = settingValue(next, args[0], strings.TrimSpace(args[1]))
 		} else {
-			fmt.Fprintln(w.out, "\n常用设置    1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录\n高级设置    5 分支刷新间隔   6 私聊策略   7 普通执行超时   8 排队超时")
+			fmt.Fprintln(w.out, "\n常用设置    1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录\n高级设置    5 分支刷新间隔   6 私聊策略   7 普通执行超时   8 排队超时\n模型与企微  9 模型和思考强度   10 企微工具授权   11 机器人和管理员（单独保存）\n            12 受控 Claude 读取本机模型与认证设置")
 			fmt.Fprint(w.out, "输入序号或设置键，回车结束选择，q 取消。 ")
-			key, err = w.line()
-			if err != nil {
-				return err
+			key, readErr := w.line()
+			if readErr != nil {
+				return readErr
 			}
 			if key == "q" {
 				return errors.New("已取消，未保存配置。")
@@ -248,18 +272,51 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 			if key == "" {
 				break
 			}
-			if n, e := strconv.Atoi(key); e == nil && n > 0 && n <= len(settingKeys) {
+			if n, e := strconv.Atoi(key); e == nil && n > 0 && n <= 8 {
 				key = settingKeys[n-1]
 			}
-			if !slices.Contains(settingKeys, key) {
-				continue
+			switch key {
+			case "11", "bots":
+				if len(changes) > 0 {
+					fmt.Fprintln(w.out, "机器人和管理员需单独保存。请先回车确认当前修改，或输入 q 取消，再重新打开 configure 选择 11。")
+					continue
+				}
+				return w.manageBots(path)
+			case "9":
+				name, e := w.chooseDefault("设置哪个 Agent 的模型", profileAgents, next.DefaultAgent)
+				if e != nil {
+					return e
+				}
+				pending, err = w.promptProfile(next, name)
+			default:
+				if key == "10" {
+					key = "access.wecom_cli"
+				} else if key == "12" {
+					key = "agents.claude.use_model_settings"
+				}
+				if !slices.Contains(settingKeys, key) {
+					fmt.Fprintln(w.out, "未识别的设置，请输入列表中的序号或设置键。")
+					continue
+				}
+				pending[key], err = w.promptSetting(next, key)
 			}
-			value, err = w.promptSetting(next, key)
 		}
 		if err != nil {
 			return err
 		}
-		changes[key] = value
+		for _, key := range settingKeys {
+			value, ok := pending[key]
+			if !ok || action != "set" && value == currentSetting(next, key) {
+				continue
+			}
+			changes[key] = value
+			if action != "set" {
+				fmt.Fprintf(w.out, "待保存  %s = %v\n", key, value)
+			}
+		}
+		if len(changes) == 0 {
+			continue
+		}
 		data, err := editConfigYAML(before, changes)
 		if err != nil {
 			return err
@@ -268,10 +325,10 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		if err != nil {
 			return errors.New("新设置未通过检查，请核对配置。")
 		}
+		w.noteModelReferences(data)
 		if action == "set" {
 			break
 		}
-		fmt.Fprintf(w.out, "待保存  %s = %v\n", key, value)
 	}
 	if len(changes) == 0 {
 		fmt.Fprintln(w.out, "未修改配置。")
@@ -290,6 +347,9 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 	}
 	fmt.Fprintln(w.out, "\n请核对修改后的设置")
 	w.summary(path, next)
+	if next.Agents.Claude.UseModelSettings && !prior.Agents.Claude.UseModelSettings {
+		fmt.Fprintln(w.out, "启用后，受控 Claude 会在运行时读取 ~/.claude/settings.json 中允许的模型、服务地址和认证环境变量。请核实服务与账号，密钥不会写入机器人配置。")
+	}
 	if err := w.confirm(next, prior); err != nil {
 		return err
 	}
@@ -310,6 +370,15 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 
 func settingValue(cfg *config.Config, key, s string) (any, error) {
 	switch key {
+	case "agents.claude.use_model_settings":
+		if s == "true" || s == "false" {
+			return s == "true", nil
+		}
+		return nil, errors.New("agents.claude.use_model_settings 仅接受 true 或 false。")
+	case "agents.codex.model", "agents.codex.effort", "agents.claude.model", "agents.claude.effort", "agents.opencode.model":
+		return modelSetting(key, s)
+	case "access.wecom_cli":
+		return wecomCLISetting(s)
 	case "default_role":
 		if slices.Contains(setupRoles, s) {
 			return s, nil
@@ -343,12 +412,15 @@ func settingValue(cfg *config.Config, key, s string) (any, error) {
 
 func (w *setupWizard) promptSetting(cfg *config.Config, key string) (any, error) {
 	switch key {
+	case "agents.claude.use_model_settings":
+		s, err := w.chooseDefault("允许受控 Claude 读取 ~/.claude/settings.json 中的模型与认证设置？", []string{"false", "true"}, strconv.FormatBool(cfg.Agents.Claude.UseModelSettings))
+		return s == "true", err
 	case "default_role":
-		return w.chooseRole()
+		return w.chooseRole(cfg.DefaultRole)
 	case "default_agent":
-		return w.chooseAgent(w.availableAgents(cfg))
+		return w.chooseAgent(w.availableAgents(cfg), cfg.DefaultAgent)
 	case "group_mode":
-		return w.chooseMode()
+		return w.chooseMode(cfg.GroupMode)
 	case "dm_policy":
 		return w.chooseDM(cfg)
 	case "sync.ttl_minutes":
@@ -358,7 +430,12 @@ func (w *setupWizard) promptSetting(cfg *config.Config, key string) (any, error)
 	case "concurrency.queue_timeout_seconds":
 		return w.chooseNumber("排队超时（秒）", cfg.Concurrency.QueueTimeoutSeconds, parseTimeout)
 	case "project_root":
-		return w.chooseRoot(cfg.DataDir)
+		return w.chooseRoot(cfg.DataDir, cfg.ProjectRoot)
+	case "access.wecom_cli":
+		return w.promptWeComCLI(cfg.Access.WeComCLI)
+	}
+	if strings.HasPrefix(key, "agents.") {
+		return w.promptModelField(cfg, key)
 	}
 	return nil, errEditYAML
 }

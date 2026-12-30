@@ -13,6 +13,82 @@ import (
 	"time"
 )
 
+func TestWindowsManagementLaunchers(t *testing.T) {
+	t.Chdir("..")
+	root := filepath.Join(t.TempDir(), "release [中文] & !' space")
+	for _, file := range []string{"stop.cmd", "autostart.cmd", "scripts/manage.ps1"} {
+		if err := copyPublicFile(file, root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const stub = `param([string]$ConfigPath,[string]$TaskName,[switch]$StartNow,[switch]$Uninstall,[switch]$NoPause)
+$ErrorActionPreference = 'Stop'
+$base = Split-Path -Parent $PSScriptRoot
+if ($ConfigPath -ne (Join-Path $base 'config.yaml') -or $TaskName -ne 'WeComAgentDockAutoStart' -or $args.Count) { exit 21 }
+$calls = Join-Path $base 'calls'
+if ($PSCommandPath -like '*\stop.ps1' -and $NoPause -and !$StartNow -and !$Uninstall) {
+    [IO.File]::WriteAllText($calls, 'stop')
+    exit 17
+}
+if ($PSCommandPath -like '*\install-autostart.ps1' -and $StartNow -and !$Uninstall -and !$NoPause) {
+    [IO.File]::WriteAllText($calls, 'install')
+    exit 18
+}
+if ($PSCommandPath -like '*\install-autostart.ps1' -and $Uninstall -and !$StartNow -and !$NoPause) {
+    [IO.File]::WriteAllText($calls, 'remove')
+    exit 19
+}
+exit 22
+`
+	for _, file := range []string{"scripts/stop.ps1", "scripts/install-autostart.ps1", "scripts/run.ps1", project + ".exe"} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte(stub), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invoke := func(entry, answer, call string, status int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "cmd.exe", "/d", "/c", entry+".cmd")
+		cmd.Dir = root
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		checkManagementCall(t, cmd, root, answer, call, status)
+	}
+	invoke("stop", "Y", "", 1)
+	invoke("autostart", "2", "", 1)
+	// Simulate interactive input only in the test copy. No task cmdlet runs.
+	name := filepath.Join(root, "scripts", "manage.ps1")
+	raw, err := os.ReadFile(name)
+	const guard = "if (-not $interactive)"
+	if err != nil || !strings.Contains(string(raw), guard) {
+		t.Fatalf("missing interactive guard: %v", err)
+	}
+	script := strings.Replace(string(raw), guard, "function Read-Host { [Console]::ReadLine() }\r\nif ($false)", 1)
+	if err := os.WriteFile(name, []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	invoke("autostart", "1", "", 1)
+	if err := os.WriteFile(filepath.Join(root, "config.yaml"), []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range managementCases {
+		invoke(tc.entry, tc.answer, tc.call, tc.exit)
+	}
+}
+
+func TestWindowsManagementClassifiesNonRunCommands(t *testing.T) {
+	const probe = `. .\instance-lib.ps1
+foreach ($op in 'setup','configure','bots','config','projects','skills') {
+    if ((Parse-WeComAgentDockExeArguments -Tokens @($op,'-config','config.yaml')).Kind -ne 'NonRun') { throw $op }
+}
+if ((Parse-WeComAgentDockExeArguments -Tokens @('run','-config','config.yaml')).Kind -ne 'Run') { throw 'run' }`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", probe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("non-run classification: %v %s", err, out)
+	}
+}
+
 func TestWindowsEntryPoints(t *testing.T) {
 	t.Chdir("..")
 	root := filepath.Join(t.TempDir(), "release [中文] & space")

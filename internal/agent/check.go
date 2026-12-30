@@ -27,7 +27,15 @@ func checkFlags(ctx context.Context, st CheckStatus, command string, flags ...st
 		st.Error = "无法读取 " + strings.Join(args, " ") + "，请检查 CLI 安装与版本。"
 		return st
 	}
+	return checkHelpText(st, command, text, flags...)
+}
+
+func checkHelpText(st CheckStatus, command, text string, flags ...string) CheckStatus {
 	words := strings.Fields(text)
+	for i, word := range words {
+		// OpenCode lists aliases as "--model, -m".
+		words[i] = strings.TrimSuffix(word, ",")
+	}
 	for _, flag := range flags {
 		if !slices.Contains(words, flag) {
 			st.Available = false
@@ -38,12 +46,23 @@ func checkFlags(ctx context.Context, st CheckStatus, command string, flags ...st
 	return st
 }
 
+func profileFlags(model, effort, effortFlag string, flags ...string) []string {
+	if model != "" {
+		flags = append(flags, "--model")
+	}
+	if effort != "" {
+		flags = append(flags, effortFlag)
+	}
+	return flags
+}
+
 func (a *CodexAdapter) checkNative(ctx context.Context, mode config.NativeMode, scopedDM bool) CheckStatus {
-	st := CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	cfg := a.getConfig()
+	st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)
 	if scopedDM {
 		st = a.checkScoped(ctx, st)
 	}
-	flags := []string{"--json", "--skip-git-repo-check"}
+	flags := profileFlags(cfg.Model, cfg.Effort, "--config", "--json", "--skip-git-repo-check")
 	if mode == config.NativeFull {
 		flags = append(flags, "--dangerously-bypass-approvals-and-sandbox")
 	}
@@ -52,11 +71,12 @@ func (a *CodexAdapter) checkNative(ctx context.Context, mode config.NativeMode, 
 }
 
 func (a *ClaudeAdapter) checkNative(ctx context.Context, mode config.NativeMode, scopedDM bool) CheckStatus {
-	st := CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary)
+	cfg := a.getConfig()
+	st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)
 	if scopedDM {
 		st = a.checkScoped(ctx, st)
 	}
-	flags := []string{"--resume", "--include-partial-messages", "--output-format", "--verbose"}
+	flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--resume", "--include-partial-messages", "--output-format", "--verbose")
 	if mode == config.NativeFull {
 		flags = append(flags, "--dangerously-skip-permissions")
 	}

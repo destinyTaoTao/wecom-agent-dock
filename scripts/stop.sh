@@ -563,6 +563,13 @@ EOF
             OWN_REASON="可执行文件指向其他目录: $ipo_bin"
             return 0
         fi
+        case "$ipo_arg2" in
+            check|stats|skills|init-config|setup|configure|bots|projects|config|version|help|-v|--version|-h|-help|--help)
+                OWN_STATUS="Foreign"
+                OWN_REASON="非运行子命令: $ipo_arg2"
+                return 0
+                ;;
+        esac
         ipo_cfg_raw=""
         if [ "$ipo_argc" -eq 4 ] && [ "$ipo_arg2" = "run" ] && { [ "$ipo_arg3" = "-config" ] || [ "$ipo_arg3" = "--config" ]; }; then
             ipo_cfg_raw=$ipo_arg4
@@ -576,11 +583,6 @@ EOF
             ipo_cfg_raw=$ipo_arg3
         elif [ "$ipo_argc" -eq 2 ]; then
             case "$ipo_arg2" in
-                check|stats|skills|init-config|version|help|-v|--version|-h|-help|--help)
-                    OWN_STATUS="Foreign"
-                    OWN_REASON="非运行子命令: $ipo_arg2"
-                    return 0
-                    ;;
                 -config=*)  ipo_cfg_raw=${ipo_arg2#-config=} ;;
                 --config=*) ipo_cfg_raw=${ipo_arg2#--config=} ;;
                 *)          OWN_STATUS="Unknown"; OWN_REASON="未显式指定 -config，无法确认配置归属"; return 0 ;;
@@ -671,11 +673,13 @@ verify_process_cmd() {
     vpc_rest=$(trim_ws "$vpc_rest")
 
     # Reject non-run subcommands.
-    case "$vpc_rest" in
-        check|check\ *|stats|stats\ *|skills|skills\ *|init-config|init-config\ *|version|version\ *|help|help\ *|-v|-v\ *|--version|--version\ *|-h|-h\ *|-help|-help\ *|--help|--help\ *)
+    case "${vpc_rest%% *}" in
+        check|stats|skills|init-config|setup|configure|bots|projects|config|version|help|-v|--version|-h|-help|--help)
             VERIFY_REASON="进程处于非运行子命令状态"
             return 1
             ;;
+    esac
+    case "$vpc_rest" in
         run)
             vpc_rest=""
             ;;

@@ -40,6 +40,52 @@ func TestRegisteredAgentIsSelectable(t *testing.T) {
 	}
 }
 
+func TestCheckConfiguredProfileFlags(t *testing.T) {
+	st := CheckStatus{Available: true}
+	base := profileFlags("", "", "--effort", "--tools")
+	if !checkHelpText(st, "", "--tools", base...).Available {
+		t.Fatal("default profile required an unused flag")
+	}
+	flags := profileFlags("vendor/alias", "high", "--effort", "--tools")
+	if checkHelpText(st, "", "--tools --model --effort-other", flags...).Available ||
+		!checkHelpText(st, "", "--tools --model --effort", flags...).Available {
+		t.Fatal("Claude overrides require both flags")
+	}
+	if !checkHelpText(st, "run", "--model, -m string", "--model").Available ||
+		checkHelpText(st, "exec resume", "--model", profileFlags("route", "medium", "--config")...).Available {
+		t.Fatal("missing Codex config option or unexpected OpenCode alias rejection")
+	}
+}
+
+func TestNoImplicitOverridesAndOpenCodeVariants(t *testing.T) {
+	cfg := config.DefaultConfig().Agents
+	for _, id := range []string{"", "existing-thread"} {
+		req := TurnRequest{ThreadID: id, PromptInput: PromptInput{IsAdmin: true}}
+		for _, args := range [][]string{
+			NewCodexAdapter(cfg.Codex).buildArgs(req),
+			NewClaudeAdapter(cfg.Claude).buildBaseArgs(req, "", false),
+			NewOpenCodeAdapter(cfg.OpenCode).buildArgs(req),
+		} {
+			if slices.Contains(args, "--model") || slices.Contains(args, "--effort") || strings.Contains(strings.Join(args, " "), "model_reasoning_effort=") {
+				t.Fatal("adapter overrode the CLI default")
+			}
+		}
+		const route = "vendor/provider/model#deep"
+		oc := NewOpenCodeAdapter(config.OpenCodeConfig{Model: route})
+		args := oc.buildArgs(req)
+		idx := slices.Index(args, "--model")
+		if idx < 0 || idx+1 >= len(args) || args[idx+1] != route || slices.Contains(args, "--effort") {
+			t.Fatal("OpenCode variant must stay in a single --model argument")
+		}
+	}
+	e := NewEngine(cfg, PoolOptions{})
+	defer e.Close()
+	s, err := e.ParseSelection("opencode vendor/model#deep")
+	if err != nil || s.Model != "vendor/model#deep" || s.Effort != "" {
+		t.Fatal("OpenCode group selection lost its variant")
+	}
+}
+
 func TestTurnAdapterKeepsOriginalConfigThroughReload(t *testing.T) {
 	cfg := config.DefaultConfig().Agents
 	e := NewEngine(cfg, PoolOptions{})

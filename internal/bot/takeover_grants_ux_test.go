@@ -1019,14 +1019,27 @@ func TestStructuredMultilineInitTemplateStatusHelpAndParallelSync(t *testing.T) 
 
 	// /help layered output: admin sees new commands, member does not.
 	sendMsg(b, tr, "g1", "group", "admin1", "hp-adm", "/help", "")
+	short := tr.latest()
+	if !strings.Contains(short, "/help all") || !strings.Contains(short, "/allow list") || strings.Contains(short, "/exec") {
+		t.Fatal(short)
+	}
+	sendMsg(b, tr, "g1", "group", "admin1", "hp-all", "/help all", "")
 	admHelp := tr.latest()
 	for _, want := range []string{"/init template", "/project list", "/project add", "/role default", "/exec", "/takeover", "/grant", "/revoke", "/grants"} {
 		if !strings.Contains(admHelp, want) {
 			t.Fatalf("admin /help missing %q:\n%s", want, admHelp)
 		}
 	}
+	sendMsg(b, tr, "g1", "group", "admin1", "hp-cn", "/帮助 全部", "")
+	if tr.latest() != admHelp {
+		t.Fatal("Chinese and English help disagree")
+	}
 	sendMsg(b, tr, "g1", "group", "alice", "hp-mem", "/help", "")
 	memHelp := tr.latest()
+	sendMsg(b, tr, "g1", "group", "alice", "hp-mem-all", "/help all", "")
+	if tr.latest() != memHelp {
+		t.Fatal("member full help should stay scoped to member commands")
+	}
 	for _, forbid := range []string{"/exec", "/takeover", "/grant", "/revoke"} {
 		if strings.Contains(memHelp, forbid) {
 			t.Fatalf("member /help leaked admin command %q:\n%s", forbid, memHelp)

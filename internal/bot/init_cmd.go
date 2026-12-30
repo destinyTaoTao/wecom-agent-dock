@@ -455,6 +455,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if update != nil {
 		prior = update.prior
 	}
+	wasEnabled := g.Enabled
 	g.Enabled = g.Enabled || update == nil || update.open
 	g.RepoAlias = ""
 	g.RepoOriginPath = ""
@@ -564,8 +565,8 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if notes := b.ws.ContextNotes(ctxMD); notes != "" {
 		fmt.Fprintf(&summary, "\n%s\n", truncateForLog(b.replyText(notes, true), 400))
 	}
-	if len(prior.Projects) > 0 {
-		summary.WriteString(workspaceUpdateNotice + "\n")
+	if wasEnabled || previousVersion != nil {
+		summary.WriteString(workspaceSwitchNotice(msg.ChatType) + "\n")
 	}
 	summary.WriteString("\n成员直接 @我 提问。管理员发 `/context` 查看背景，发 `/context 补充一条，重复提交只处理一次` 继续修改。")
 	return summary.String()
