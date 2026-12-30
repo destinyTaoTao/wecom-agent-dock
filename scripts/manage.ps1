@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)]
     [ValidateSet('Stop', 'Autostart', 'Inspect', 'Resume', 'Menu')]
-    [string]$Action
+    [string]$Action,
+    [switch]$NoPause
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,7 +27,7 @@ if ($Action -eq 'Inspect' -or $Action -eq 'Resume') {
     if ($Action -eq 'Inspect') { Write-Output 'owned'; exit 0 }
     if ($current.State -ne 'Ready') { throw '登录任务已运行或尚未就绪。' }
     Start-ScheduledTask -InputObject $current
-    Write-Host '已请求后台启动。请稍后在管理中心按回车核对在线状态。'
+    Write-Host '已请求后台启动，正在等待本机服务。'
     exit 0
 }
 $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and
@@ -69,11 +70,12 @@ try {
                 }
             }
             & $script -ConfigPath $config -TaskName $task -StartNow
+            if ($LASTEXITCODE -eq 0) { & (Join-Path $root 'wecom-agent-dock.exe') manage -wait-ready }
         } else {
             & $script -ConfigPath $config -TaskName $task -Uninstall
         }
     }
     exit $LASTEXITCODE
 } finally {
-    $null = Read-Host '按回车键退出'
+    if (-not $NoPause) { $null = Read-Host '按回车键退出' }
 }

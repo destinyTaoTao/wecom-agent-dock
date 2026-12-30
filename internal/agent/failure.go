@@ -2,6 +2,36 @@ package agent
 
 import "strings"
 
+const (
+	modelHint  = "请管理员使用 /model 核对模型 ID、路由和访问权限。"
+	effortHint = "请管理员使用 /effort 核对模型支持的思考强度。"
+)
+
+// The adapter's effective values are compared with the room overrides only
+// to select a recovery path. Never include actual IDs or diagnostics here.
+func FailureHintFor(err error, overrides Selection, effective Profile) string {
+	hint := DraftFailureHint(err)
+	if hint == "" {
+		hint = FailureHint(err)
+	}
+	var cmd, override, value string
+	switch hint {
+	case modelHint:
+		cmd, override, value = "/model", overrides.Model, effective.Model
+	case effortHint:
+		cmd, override, value = "/effort", overrides.Effort, effective.Effort
+	default:
+		return hint
+	}
+	if override != "" {
+		return hint + "当前由本会话指定，可发 " + cmd + " default 清除该项覆盖。"
+	}
+	if value != "" {
+		return hint + "当前沿用网关设置。请在本机管理中心 6 → 2 选择对应引擎，修正该项或输入 default 清除，保存并自检后发 /reload。"
+	}
+	return hint + "网关未指定该项。请在运行机器上核对 CLI 默认模型、供应商配置和登录状态。"
+}
+
 // FailureHint only emits fixed recovery guidance. Diagnostics can contain
 // local paths, provider URLs, tokens, and text returned by external tools.
 func FailureHint(err error) string {
@@ -27,9 +57,9 @@ func FailureHint(err error) string {
 	case matches("rate_limit", "rate limit", "too many requests"):
 		return "模型服务可能正在限流，请稍后重试。"
 	case matches("reasoning_effort", "reasoning effort", "invalid effort", "unsupported effort"):
-		return "请管理员使用 /effort 核对思考强度，发 /effort default 清除本会话的强度覆盖。"
+		return effortHint
 	case matches("model not found", "model_not_found", "unknown model", "invalid model", "invalid_model", "unsupported model", "model is not supported", "model does not exist", "does not exist or you do not have access", "模型不存在"):
-		return "请管理员使用 /model 核对模型 ID、路由和访问权限。发 /model default 清除模型覆盖，/agent default 恢复全部默认设置。"
+		return modelHint
 	}
 	return ""
 }

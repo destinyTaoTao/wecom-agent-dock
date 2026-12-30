@@ -376,14 +376,6 @@ func testGatewayBurst(t *testing.T, name, mode string) {
 	}))
 	t.Cleanup(models.Close)
 	b, receive, send := installedGateway(t, models.URL, mode)
-	send("setup", "owner", "/init\n背景：batch-notes\n引擎："+name)
-	if f := receive(); f.Headers.ReqID != "setup" || !strings.Contains(string(f.Body), "初始化完成") {
-		t.Fatalf("init failed %q", f.Cmd)
-	}
-	for _, user := range first {
-		id := string(user) + "1"
-		send(id, string(user), "查询测试项目 burst-"+id)
-	}
 	read := func() (string, string, bool) {
 		t.Helper()
 		for {
@@ -402,6 +394,20 @@ func testGatewayBurst(t *testing.T, name, mode string) {
 			}
 			return f.Headers.ReqID, m.Stream.Content, m.Stream.Finish
 		}
+	}
+	send("setup", "owner", "/init\n背景：batch-notes\n引擎："+name)
+	for {
+		id, content, finish := read()
+		if id != "setup" || (!finish && !strings.Contains(content, "正在核对项目")) || (finish && !strings.Contains(content, "初始化完成")) {
+			t.Fatalf("unexpected init reply %q, final=%t: %q", id, finish, content)
+		}
+		if finish {
+			break
+		}
+	}
+	for _, user := range first {
+		id := string(user) + "1"
+		send(id, string(user), "查询测试项目 burst-"+id)
 	}
 	pending := map[string]bool{}
 	for len(pending) < 5 {

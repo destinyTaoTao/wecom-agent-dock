@@ -108,7 +108,7 @@ func TestConfigureSectionsAndBack(t *testing.T) {
 		}
 		if section == "access" {
 			menu, _, _ := strings.Cut(out.String(), "输入 all")
-			if !strings.Contains(menu, "4 项目目录") {
+			if !strings.Contains(menu, "2 项目目录") {
 				t.Fatal("settings group hides the project root")
 			}
 		}

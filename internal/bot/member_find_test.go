@@ -68,6 +68,82 @@ func TestMemberFindOnlyReturnsVerifiedFieldsInAdminDM(t *testing.T) {
 	}
 }
 
+func TestMemberRoleOverviewAndSourceArePrivateAndReadOnly(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+		c.Access.WeComCLI = "wecom-cli"
+		c.Access.Positions = map[string]string{"工程师": "dev"}
+		c.Access.Users = map[string]string{"alpha": "pm", "beta": "qa"}
+		c.DMPolicy = "open"
+		c.Bots[0].BotSecret = "fixture-secret"
+	})
+	calls := 0
+	b.positions.lookup = func(_ context.Context, _, id, _ string) (string, error) {
+		calls++
+		if id == "alpha" {
+			return "工程师", nil
+		}
+		return "", nil
+	}
+	for _, id := range []string{"alpha", "beta", "list", "fixture-secret", "13800000001"} {
+		if err := b.store.SetKV(memberKey(id), "qa"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.store.SetKV(memberKey("cleared"), ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"/member list", "/member alpha"} {
+		for _, pair := range [][2]string{{"group", "admin1"}, {"single", "ordinary"}} {
+			sendMsg(b, tr, "room", pair[0], pair[1], pair[0]+cmd, cmd, "")
+			if strings.Contains(tr.latest(), "alpha") || !strings.Contains(tr.latest(), "管理员") {
+				t.Fatal(tr.latest())
+			}
+		}
+		sendMsg(b, tr, "admin1", "single", "admin1", "quote"+cmd, cmd, "quote")
+		if strings.Contains(tr.latest(), "alpha") {
+			t.Fatal("query allowed from quote")
+		}
+	}
+	if calls != 0 {
+		t.Fatal("untrusted search reached directory")
+	}
+	send := func(id, cmd string) string {
+		sendMsg(b, tr, "admin1", "single", "admin1", id, cmd, "")
+		assertMemberFindAudit(t, b, id)
+		return tr.latest()
+	}
+	if got := send("overview", "/member list"); !strings.Contains(got, "alpha") || !strings.Contains(got, "qa") ||
+		strings.Contains(got, "fixture") || strings.Contains(got, "138") || strings.Contains(got, "cleared") || !strings.Contains(got, "隐藏") || calls != 0 {
+		t.Fatal(got)
+	}
+	for _, tc := range []struct{ id, role, source string }{
+		{"alpha", "dev", "企微通讯录"}, {"beta", "qa", "本地配置"}, {"id:list", "qa", "本地绑定"}, {"unknown", "member", "默认"}, {"admin1", "admin", "管理员绑定"},
+	} {
+		got := send("read-"+tc.id, "/member "+tc.id)
+		if !strings.Contains(got, tc.role) || !strings.Contains(got, tc.source) || strings.Contains(got, "工程师") {
+			t.Fatalf("%s: %s", tc.id, got)
+		}
+	}
+	if v, _ := b.store.GetKV(memberKey("alpha")); v != "qa" || len(a.snapshotCalls()) != 0 {
+		t.Fatal("query ran an agent or overwrote a fallback")
+	}
+	for i := 0; i < 12; i++ {
+		if err := b.store.SetKV(memberKey(fmt.Sprintf("zz%02d", i)), "dev"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := send("page1", "/member list 1"); !strings.Contains(got, "/member list 2") || strings.Contains(got, "zz11") {
+		t.Fatal(got)
+	}
+	if got := send("page2", "/member list 2"); !strings.Contains(got, "zz11") || strings.Contains(got, "alpha") {
+		t.Fatal(got)
+	}
+	if got := send("bad-page", "/member list -1"); !strings.Contains(got, "页码") {
+		t.Fatal(got)
+	}
+}
+
 func assertMemberFindAudit(t *testing.T, b *Bot, msgID string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(b.cfg.DataDir, "bot.db"))

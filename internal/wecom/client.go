@@ -356,7 +356,7 @@ func (c *Client) handleFrame(frame Frame) {
 		if frame.ErrCode == nil {
 			ackErr = errors.New("wecom: missing ACK status")
 		} else if *frame.ErrCode != 0 {
-			ackErr = fmt.Errorf("wecom ack errcode=%d", *frame.ErrCode)
+			ackErr = fmt.Errorf("%w errcode=%d", ErrAckRejected, *frame.ErrCode)
 		}
 		if chVal, ok := c.pendingAcks.LoadAndDelete(reqID); ok {
 			if ch, ok := chVal.(chan ackResult); ok {
@@ -601,24 +601,27 @@ func (c *Client) buildIncomingMessage(body *MsgCallbackBody, rctx ReplyContext) 
 	}
 	quoteText := strings.Join(quoteTexts, "\n")
 
-	if text == "" && quoteText == "" && len(refs) == 0 {
+	empty := text == "" && quoteText == "" && len(refs) == 0
+	mentionOnly := empty && body.ChatType == "group" && rawText != "" && !hasQuote && !fromVoice
+	if empty && !mentionOnly {
 		return nil
 	}
 	return &IncomingMessage{
-		BotName:    c.opts.Name,
-		BotID:      c.opts.BotID,
-		MsgID:      body.MsgID,
-		ChatID:     rctx.conversationID(),
-		ChatType:   body.ChatType,
-		UserID:     body.From.UserID,
-		Text:       text,
-		RawText:    rawText,
-		QuoteText:  quoteText,
-		HasQuote:   hasQuote,
-		FromVoice:  fromVoice,
-		CreateTime: body.CreateTime,
-		media:      refs,
-		ReplyCtx:   rctx,
+		MentionOnly: mentionOnly,
+		BotName:     c.opts.Name,
+		BotID:       c.opts.BotID,
+		MsgID:       body.MsgID,
+		ChatID:      rctx.conversationID(),
+		ChatType:    body.ChatType,
+		UserID:      body.From.UserID,
+		Text:        text,
+		RawText:     rawText,
+		QuoteText:   quoteText,
+		HasQuote:    hasQuote,
+		FromVoice:   fromVoice,
+		CreateTime:  body.CreateTime,
+		media:       refs,
+		ReplyCtx:    rctx,
 	}
 }
 

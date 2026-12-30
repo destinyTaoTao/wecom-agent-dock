@@ -44,7 +44,7 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 		return "", errors.New("整理已停止")
 	}
 	if err == nil && ctx.Err() == nil && failure != nil && current() {
-		hint := agent.DraftFailureHint(failure)
+		hint := agent.FailureHintFor(failure, s, p)
 		if hint == "" {
 			hint = "请检查运行账号的隔离会话登录、模型和 CLI 版本。"
 		}

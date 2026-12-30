@@ -19,7 +19,35 @@ func (w *setupWizard) manageBots(path string) error {
 	return w.botMenu(path, "")
 }
 
-// Keep the same operation numbers in the focused and full menus.
+// Focused menus have consecutive local numbers. The standalone bots command
+// retains its original operation numbers.
+func (w *setupWizard) botOperation(choice string) (string, error) {
+	var ops []string
+	switch choice {
+	case "4":
+		fmt.Fprintln(w.out, "1 修改本机显示名   2 更新凭据   3 新增机器人   4 移除机器人   5 机器人准入")
+		ops = []string{"1", "2", "3", "6", "10"}
+	case "5":
+		fmt.Fprintln(w.out, "1 添加静态管理员   2 移除静态管理员   3 查看管理员来源   4 撤销配对   5 重新开启首次配对")
+		ops = []string{"4", "5", "7", "8", "9"}
+	default:
+		fmt.Fprintln(w.out, "1 修改本机显示名   2 更新凭据   3 新增机器人   4 添加静态管理员   5 移除静态管理员")
+		fmt.Fprintln(w.out, "6 移除机器人   7 查看管理员来源   8 撤销配对   9 重新开启首次配对   10 机器人准入")
+		ops = []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}
+	}
+	for {
+		fmt.Fprint(w.out, "输入操作序号，回车取消。 ")
+		input, err := w.line()
+		if err != nil || input == "" || input == "q" || input == "back" {
+			return "", err
+		}
+		if n, e := strconv.Atoi(input); e == nil && n > 0 && n <= len(ops) {
+			return ops[n-1], nil
+		}
+		fmt.Fprintf(w.out, "请输入当前菜单中的序号 1 至 %d。\n", len(ops))
+	}
+}
+
 func (w *setupWizard) botMenu(path, choice string) error {
 	for {
 		err := w.editBot(path, choice)
@@ -61,33 +89,18 @@ func (w *setupWizard) editBot(path, choice string) error {
 		}
 		fmt.Fprintf(w.out, "  #%d  %q · %s\n", i+1, label, source)
 	}
-	if choice != "5" {
-		fmt.Fprintln(w.out, "1 修改本机显示名   2 更新凭据   3 新增机器人   6 移除机器人")
-	}
-	if choice != "4" {
-		fmt.Fprintln(w.out, "4 添加静态管理员   5 移除静态管理员")
-		fmt.Fprintln(w.out, "7 查看管理员来源   8 撤销配对   9 重新开启首次配对")
-	}
-	fmt.Fprint(w.out, "输入操作序号，回车取消。 ")
-	op, err := w.line()
+	op, err := w.botOperation(choice)
 	if err != nil {
 		return err
 	}
-	if op != "" && op != "q" && (choice == "4" && !slices.Contains([]string{"1", "2", "3", "6"}, op) ||
-		choice == "5" && !slices.Contains([]string{"4", "5", "7", "8", "9"}, op)) {
-		return errors.New("请输入当前菜单中的序号，未修改配置。")
-	}
 	switch op {
-	case "", "q":
+	case "":
 		fmt.Fprintln(w.out, "未修改配置。")
 		return nil
 	case "4", "5":
 		return w.editStaticAdmin(path, before, cfg, op == "4")
 	case "7", "8", "9":
 		return w.managePairing(path, op, cfg)
-	case "1", "2", "3", "6":
-	default:
-		return errors.New("请输入 1 至 9，未修改配置。")
 	}
 	index := 0
 	if op != "3" && len(cfg.Bots) > 1 {
@@ -107,6 +120,8 @@ func (w *setupWizard) editBot(path, choice string) error {
 	}
 	entry := section.list.Content[index]
 	switch op {
+	case "10":
+		return w.editBotAdmission(path, before, cfg, section, index)
 	case "1":
 		field := botField(entry, "name")
 		if field != nil && strings.Contains(field.Value, "${") {
@@ -159,6 +174,7 @@ func (w *setupWizard) editBot(path, choice string) error {
 	if err != nil {
 		return err
 	}
+	w.saved = true
 	fmt.Fprintln(w.out, "✓ 已保存。运行 check 后重启，/reload 不会更新连接。请用本机 /status 逐个核对在线状态。")
 	return nil
 }
@@ -286,7 +302,7 @@ func (w *setupWizard) editStaticAdmin(path string, before []byte, cfg *config.Co
 			if section.list.Content[i].Value != id || slices.ContainsFunc(cfg.Admins[i+1:], matches) {
 				return errors.New("该项由变量控制或重复配置，请直接核对 admins。")
 			}
-			fmt.Fprintln(w.out, "将移除该用户的静态管理员权限。若该用户也已配对，仍有管理员权限。彻底撤权还需在管理员菜单第 8 项撤销配对。")
+			fmt.Fprintln(w.out, "将移除该用户的静态管理员权限。若该用户也已配对，仍有管理员权限。彻底撤权还需在管理中心 5 → 4 撤销配对。")
 			if len(section.list.Content) == 1 {
 				fmt.Fprintln(w.out, "静态名单将为空。若无配对管理员，请前台重启后在 15 分钟内私聊 /pair 完成配对。")
 			}
@@ -307,6 +323,7 @@ func (w *setupWizard) editStaticAdmin(path string, before []byte, cfg *config.Co
 	if err := section.save(path, before); err != nil {
 		return err
 	}
+	w.saved = true
 	fmt.Fprintln(w.out, "✓ 静态管理员名单已保存。请先运行 check，再由现有管理员 /reload 或重启，用私聊 /whoami 核对。")
 	return nil
 }

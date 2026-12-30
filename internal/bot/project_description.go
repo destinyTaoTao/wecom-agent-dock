@@ -227,8 +227,13 @@ func (b *Bot) handleProjectDescription(ctx context.Context, msg *wecom.IncomingM
 		return "仅管理员可维护本机项目摘要。"
 	}
 	alias, correction := splitFirstToken(strings.TrimSpace(arg))
-	if alias == "" {
-		return "用法：/project describe <repo> [补充说明]。校验通过后直接保存，供本机所有未绑定项目的群检索。请勿填写敏感信息。"
+	switch strings.ToLower(alias) {
+	case "list":
+		return b.listDescriptions(msg, correction)
+	case "clear":
+		return b.clearDescription(ctx, msg, correction)
+	case "help", "":
+		return "用法：/project describe <repo> [补充说明]。校验通过后直接保存，供本机所有未绑定项目的群检索。请勿填写敏感信息。查看用 /project describe list，删除用 /project describe clear <repo>。"
 	}
 	cfg := b.config()
 	p, roots, err := b.descriptionTarget(cfg, alias)

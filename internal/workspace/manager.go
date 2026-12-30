@@ -648,7 +648,7 @@ func (m *Manager) CommitFAQ(chatID string, entry *FAQEntry, commit func(string) 
 		if q := strings.TrimSpace(entry.Question); q != "" {
 			note.WriteString("- 问题：" + truncateRunes(singleLine(q), 200) + "\n")
 		}
-		note.WriteString(strings.TrimSpace(entry.Conclusion) + "\n")
+		note.WriteString(escapeFAQHeadings(strings.TrimSpace(entry.Conclusion)) + "\n")
 		return strings.TrimRight(before, "\r\n") + "\n" + note.String(), nil
 	}, commit)
 }

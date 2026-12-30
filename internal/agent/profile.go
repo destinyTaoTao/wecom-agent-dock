@@ -40,6 +40,9 @@ func (e *Engine) ParseSelectionFor(text string, prior Selection) (Selection, err
 		return Selection{}, errors.New("未识别引擎，请发 /agent list 查看本机可用引擎")
 	}
 	s := Selection{Agent: adapter.Name()}
+	if len(fields) >= 2 && (strings.EqualFold(fields[1], "list") || strings.EqualFold(fields[1], "help")) {
+		return Selection{}, fmt.Errorf("查询请发 /agent list 或 /model。未切换 %s。要使用同名模型，请先核对引擎，再发 /model set %s", s.Agent, fields[1])
+	}
 	if s.Agent == prior.Agent {
 		if len(fields) < 2 {
 			s.Model = prior.Model

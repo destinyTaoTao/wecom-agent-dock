@@ -93,14 +93,9 @@ func readBotSection(raw []byte, key string) (*botSection, error) {
 	if s.list == nil {
 		return nil, errEditYAML
 	}
-	// An omitted admin list and a plain YAML null both mean no static
-	// administrators. A scalar's column is not a list indentation level.
-	if key == "admins" && s.list.Kind == yaml.ScalarNode && s.list.ShortTag() == "!!null" {
-		// A block sequence cannot carry the scalar's end-of-line comment.
-		field := s.doc.Content[0].Content[0]
-		if field.LineComment == "" {
-			field.LineComment, s.list.LineComment = s.list.LineComment, ""
-		}
+	// A missing or null list is empty. A scalar's column is not a list
+	// indentation level.
+	if key != "bots" && s.list.Kind == yaml.ScalarNode && s.list.ShortTag() == "!!null" {
 		s.list.Kind, s.list.Tag, s.list.Value, s.list.Column = yaml.SequenceNode, "!!seq", "", 0
 	}
 	if s.list.Kind != yaml.SequenceNode {
@@ -110,7 +105,7 @@ func readBotSection(raw []byte, key string) (*botSection, error) {
 		s.indent = s.list.Column - 1
 	}
 	for _, n := range s.list.Content {
-		if key == "bots" && n.Kind != yaml.MappingNode || key == "admins" && n.Kind != yaml.ScalarNode {
+		if key == "bots" && n.Kind != yaml.MappingNode || key != "bots" && n.Kind != yaml.ScalarNode {
 			return nil, errEditYAML
 		}
 	}
@@ -129,13 +124,24 @@ func plainBotYAML(n *yaml.Node) bool {
 	return true
 }
 
-func (s *botSection) save(path string, before []byte) error {
-	// An empty list is emitted inline as []. Its comment must follow the
-	// brackets, otherwise the encoder puts [] after the key's comment.
-	if len(s.list.Content) == 0 && s.list.LineComment == "" {
-		field := s.doc.Content[0].Content[0]
-		s.list.LineComment, field.LineComment = field.LineComment, ""
+// A comment belongs on the key for a block list, but after the brackets
+// for an empty list encoded inline. This includes nested allow_from lists.
+func placeListComments(node *yaml.Node) {
+	for i, child := range node.Content {
+		if node.Kind == yaml.MappingNode && i%2 == 1 && child.Kind == yaml.SequenceNode {
+			field := node.Content[i-1]
+			if len(child.Content) == 0 && child.LineComment == "" {
+				child.LineComment, field.LineComment = field.LineComment, ""
+			} else if len(child.Content) > 0 && child.Style == 0 && field.LineComment == "" {
+				field.LineComment, child.LineComment = child.LineComment, ""
+			}
+		}
+		placeListComments(child)
 	}
+}
+
+func (s *botSection) save(path string, before []byte) error {
+	placeListComments(s.doc)
 	var part bytes.Buffer
 	enc := yaml.NewEncoder(&part)
 	enc.SetIndent(s.indent)

@@ -455,7 +455,7 @@ func (s *Store) ListGroups() ([]*Group, error) {
                COALESCE((SELECT projects FROM group_options WHERE chat_id=groups.chat_id),'[]'),
                COALESCE((SELECT default_env FROM group_options WHERE chat_id=groups.chat_id),''),
                COALESCE((SELECT effort FROM group_options WHERE chat_id=groups.chat_id),'')
-        FROM groups ORDER BY updated_at DESC`)
+        FROM groups ORDER BY updated_at DESC, chat_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -1081,6 +1081,19 @@ func percentileInt64(values []int64, pct int) int64 {
 }
 
 // --- KV State (e.g. dynamic admins) ---
+
+// ReadEnabledGroupCount excludes private conversations (see ReplyContext.conversationID).
+// Opening the management screen must never create or migrate a database.
+func ReadEnabledGroupCount(dbPath string) (int, error) {
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath)+"&mode=ro")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var n int
+	err = db.QueryRow("SELECT COUNT(*) FROM groups WHERE enabled=1 AND substr(chat_id,1,4) <> '~dm~'").Scan(&n)
+	return n, err
+}
 
 // ReadKV opens an existing database without running setup or migrations.
 // In particular, a running instance may have uncheckpointed WAL entries.

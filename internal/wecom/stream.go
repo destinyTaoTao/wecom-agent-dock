@@ -13,6 +13,14 @@ import (
 	"unicode/utf8"
 )
 
+// ErrAckRejected is an explicit negative server response, never a timeout
+// or a missing ACK. Only a definite refusal permits a second delivery path.
+var ErrAckRejected = errors.New("wecom ack rejected")
+
+func CanSendProactively(err error) bool {
+	return errors.Is(err, ErrReconnected) || errors.Is(err, ErrReconnectTimeout) || errors.Is(err, ErrAckRejected)
+}
+
 // Transport is the minimal interface StreamResponder needs, making it trivially testable.
 type Transport interface {
 	ReplyStreamFrame(ctx context.Context, rctx ReplyContext, streamID, content string, finish, attachFeedback bool) error
@@ -304,7 +312,7 @@ func (s *StreamResponder) sendProgressNow() {
 	if s.done || s.detached {
 		return
 	}
-	if errors.Is(err, ErrReconnected) {
+	if errors.Is(err, ErrReconnected) || errors.Is(err, ErrAckRejected) {
 		s.detached = true
 		s.streamClosed = true
 		return
@@ -453,7 +461,7 @@ func (s *StreamResponder) FinishAnswer(parent context.Context, content string, r
 		out = prependMention(s.cfg.MentionPrefix, out)
 	}
 	if err := s.transport.ReplyStreamFrame(ctx, s.rctx, s.streamID, out, true, attachFB); err != nil {
-		if (errors.Is(err, ErrReconnected) || errors.Is(err, ErrReconnectTimeout)) && parent.Err() == nil {
+		if CanSendProactively(err) && parent.Err() == nil {
 			s.mu.Lock()
 			s.detached = true
 			s.streamClosed = true

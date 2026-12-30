@@ -77,7 +77,7 @@ func TestFeedbackAndReviewAreScopedAndRequireApproval(t *testing.T) {
 	if in := a.calls[2].PromptInput; !strings.Contains(in.FAQMD, "ORD7821") || !in.ContextChanged {
 		t.Fatal("approved knowledge did not enter next turn")
 	}
-	send("17", "owner", "/faq clear")
+	send("17", "owner", "/faq clear confirm")
 	send("18", "owner", "/pin 回答 token=sample-private-token-7 test@example.com")
 	if got := b.ws.ReadFAQ("g"); strings.Contains(got, "sample-private") || strings.Contains(got, "test@example") {
 		t.Fatal("private fields persisted to FAQ")

@@ -687,14 +687,19 @@ func TestInlineResetAndChineseShortcuts(t *testing.T) {
 	if !strings.Contains(tr.latest(), "`qa`") {
 		t.Fatalf("expected qa role switch, got %q", tr.latest())
 	}
-	// Member status hides raw local host paths while admin sees them.
+	// Both versions of group status are visible to the entire room. Require
+	// an explicit administrator directory query to display the local path.
 	dispatch(b, tr, "7", "member", "状态")
 	if strings.Contains(tr.latest(), b.cfg.ProjectRoot) {
 		t.Fatalf("member status leaked local host path: %q", tr.latest())
 	}
 	dispatch(b, tr, "8", "owner", "状态")
+	if strings.Contains(tr.latest(), b.cfg.ProjectRoot) || !strings.Contains(tr.latest(), groupRef("g")) {
+		t.Fatalf("admin group status must use a display reference, got %q", tr.latest())
+	}
+	dispatch(b, tr, "9", "owner", "/dir")
 	if !strings.Contains(tr.latest(), b.cfg.ProjectRoot) {
-		t.Fatalf("admin status missing workdir: %q", tr.latest())
+		t.Fatalf("explicit admin directory query missing workdir: %q", tr.latest())
 	}
 }
 

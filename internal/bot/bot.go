@@ -748,6 +748,9 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	longTurn := false
 	forceFresh := false
 	cmd, ok := parseCommand(msg.Text)
+	if msg.MentionOnly && isGroup {
+		cmd, ok = parsedCmd{name: "/mention"}, true
+	}
 	switch cmd.name {
 	case "/last", "/continue", "/agent", "/model", "/effort":
 		if msg.HasMedia() || msg.HasQuote || msg.QuoteText != "" || msg.FromVoice {
@@ -810,6 +813,8 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			})
 			defer stopWatching()
 		}
+		progress := beginCommandProgress(commandCtx, tr, msg, cmd, isAdmin)
+		defer progress.close()
 		reply := b.handleCommand(commandCtx, msg, cmd, isAdmin)
 		msg.Admitted()
 		// Administrative commands may echo FAQ or context. Keep credential
@@ -825,11 +830,13 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		if !b.allowBotUser(msg.BotName, msg.UserID) {
 			reply = "🔒 当前机器人已不再向你的账号开放，请联系运行机器的管理员。"
 		}
-		b.quickReply(ctx, tr, msg.ReplyCtx, reply)
+		if !progress.finish(ctx, reply) {
+			b.quickReply(ctx, tr, msg.ReplyCtx, reply)
+		}
 		handled = true
 		// Directory candidates and group membership lists belong only in the reply.
 		var preview string
-		if cmd.name != "/member" && cmd.name != "/allow" && cmd.name != "/deny" && cmd.name != "/unblock" {
+		if cmd.name != "/member" && cmd.name != "/groups" && cmd.name != "/allow" && cmd.name != "/deny" && cmd.name != "/unblock" {
 			preview = truncateForLog(b.replyText(reply, false), 300)
 		}
 		b.recordAudit(&store.AuditLog{
@@ -1102,7 +1109,7 @@ func (b *Bot) quickReply(ctx context.Context, tr wecom.Transport, rctx wecom.Rep
 	}
 	id := fmt.Sprintf("cmd_%d", time.Now().UnixNano())
 	if err := tr.ReplyStreamFrame(c, rctx, id, content, true, false); err != nil {
-		if (errors.Is(err, wecom.ErrReconnected) || errors.Is(err, wecom.ErrReconnectTimeout)) && c.Err() == nil {
+		if wecom.CanSendProactively(err) && c.Err() == nil {
 			_, _, err = tr.SendMarkdownConfirmed(c, rctx, content, "")
 		}
 		if err != nil {

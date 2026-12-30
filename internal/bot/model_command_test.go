@@ -127,7 +127,7 @@ func TestModelQueriesAndRepeatedSelectionPreserveOverrides(t *testing.T) {
 	admin("/init")
 	admin("/agent claude vendor/route low")
 	before, _ := b.store.GetGroup("draft")
-	for _, cmd := range []string{"/model list", "/model HELP", "/effort list", "/effort help", "/agent help", "/agent claude", "/claude"} {
+	for _, cmd := range []string{"/model list", "/model HELP", "/effort list", "/effort help", "/agent help", "/agent claude", "/claude", "/agent claude help", "/claude LIST", "/agent claude list high"} {
 		got := admin(cmd)
 		if !strings.Contains(got, "claude") || strings.Contains(got, "切换为") {
 			t.Fatalf("%s unexpectedly changed group or failed: %s", cmd, got)
@@ -145,6 +145,7 @@ func TestModelQueriesAndRepeatedSelectionPreserveOverrides(t *testing.T) {
 		{"/model set list", "list", "low"},
 		{"/model set help", "help", "low"},
 		{"/model set --help", "help", "low"},
+		{"/model set default", "default", "low"},
 		{"/agent claude other", "other", "low"},
 		{"/agent claude default", "", "low"},
 		{"/agent claude other default", "other", ""},
@@ -153,6 +154,100 @@ func TestModelQueriesAndRepeatedSelectionPreserveOverrides(t *testing.T) {
 		g, err := b.store.GetGroup("draft")
 		if err != nil || g.Model != tc.model || g.Effort != tc.effort {
 			t.Fatalf("wrong selection after %s: %s", tc.cmd, got)
+		}
+	}
+}
+
+func TestModelSourceOnlyChangePreservesTaskAndThread(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	started, release := make(chan struct{}), make(chan struct{})
+	b, a, tr := newScenarioHarness(t, func(ctx context.Context, req agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+		if req.PromptInput.Question == "active" {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+			}
+		}
+		return &agent.TurnResult{ThreadID: "thread-123", Answer: "answer"}, nil
+	}, func(c *config.Config) {
+		c.GroupMode = "native-full"
+		c.Agents.Claude.Model = "vendor/route"
+		c.Agents.Claude.Effort = "high"
+	})
+	send := chatCommandSender(t, b, tr)
+	send("group", "admin1", "/init")
+	g, _ := b.store.GetGroup("room")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMsg(b, tr, "room", "group", "reader", "active", "active", "")
+	}()
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(6 * time.Second):
+			t.Fatal("turn did not reach expected state")
+		}
+	}
+	wait(started)
+	got := send("group", "admin1", "/agent claude")
+	close(release)
+	wait(done)
+	if !strings.Contains(got, "会话未变") {
+		t.Error(got)
+	}
+	for i, cmd := range []string{"/model vendor/route", "/model default", "/agent claude vendor/route high", "/agent default", "/init\nagent: claude"} {
+		got := send("group", "admin1", cmd)
+		current, err := b.store.GetGroup("room")
+		if err != nil || current.Epoch != g.Epoch || !strings.Contains(got, "会话未变") {
+			t.Errorf("equivalent selection %s: %v, %q", cmd, err, got)
+		}
+		send("group", "reader", fmt.Sprintf("follow %d", i))
+		calls := a.snapshotCalls()
+		if len(calls) != i+2 || calls[i+1].ThreadID != "thread-123" {
+			t.Errorf("equivalent selection %s dropped active task or thread", cmd)
+		}
+	}
+	send("group", "admin1", "/effort low")
+	send("group", "reader", "after change")
+	calls := a.snapshotCalls()
+	if calls[len(calls)-1].ThreadID != "" || calls[len(calls)-1].Effort != "low" {
+		t.Fatal("different effort must still start a fresh thread")
+	}
+}
+
+func TestModelFailureHintFollowsActualSource(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	for _, test := range []struct{ err, cmd, id string }{
+		{"model not found", "/model", "vendor/demo"},
+		{"unsupported effort", "/effort", "high"},
+	} {
+		for _, source := range []string{"cli", "gateway", "override"} {
+			t.Run(test.cmd+"-"+source, func(t *testing.T) {
+				b, _, tr := newScenarioHarness(t, func(context.Context, agent.TurnRequest, agent.EventFunc) (*agent.TurnResult, error) {
+					return nil, errors.New(test.err + " private-diagnostic")
+				}, func(c *config.Config) {
+					c.GroupMode = "native-full"
+					if source == "gateway" {
+						c.Agents.Claude.Model = "vendor/demo"
+						c.Agents.Claude.Effort = "high"
+					}
+				})
+				send := chatCommandSender(t, b, tr)
+				send("group", "admin1", "/init")
+				if source == "override" {
+					send("group", "admin1", test.cmd+" "+test.id)
+				}
+				got := send("group", "reader", "test")
+				want := map[string]string{"cli": "CLI", "gateway": "6 → 2", "override": test.cmd + " default"}[source]
+				if !strings.Contains(got, want) || !strings.Contains(got, test.cmd) || strings.Contains(got, "private-diagnostic") ||
+					(source == "gateway" && !strings.Contains(got, "/reload")) || (source != "override" && strings.Contains(got, test.cmd+" default")) {
+					t.Fatal(got)
+				}
+			})
 		}
 	}
 }

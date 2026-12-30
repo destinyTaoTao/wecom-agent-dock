@@ -280,3 +280,45 @@ func TestAuthContactFallbackAndPendingToolRequireSelection(t *testing.T) {
 		t.Fatal("unambiguous remaining tool was lost")
 	}
 }
+
+func TestMemberSearchGrantIsScopedAndRecheckedBeforeContactQR(t *testing.T) {
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) { c.Access.WeComCLI = "wecom-cli" })
+	defer b.grants.reset()
+	doc := wecom.ParseCLIAuthorization(strings.Replace(authFixture, "contact", "doc", 1))
+	for _, bot := range []string{"main", "other"} {
+		b.grants.remember(bot, map[string]*wecom.CLIAuthorization{"doc": doc})
+	}
+	lookups, verified := 0, 0
+	b.grants.verify = func(context.Context, string, *wecom.CLIAuthorization) bool { verified++; return false }
+	b.positions.lookup = func(context.Context, string, string, string) (string, error) { lookups++; return "", nil }
+	b.positions.search = func(context.Context, string, string) ([]byte, error) {
+		return nil, wecom.ParseCLIAuthorization(authFixture)
+	}
+	sendMsg(b, tr, "admin1", "single", "admin1", "find", "/member find Demo", "")
+	msg := &wecom.IncomingMessage{BotName: "main", UserID: "admin1", ChatType: "single"}
+	auth := func(arg string) string { return b.handleAuthorization(t.Context(), msg, arg, true) }
+	if got := auth(""); !strings.Contains(got, "/auth contact\n/auth doc") || verified != 0 || lookups != 0 {
+		t.Fatalf("pending search must not select document automatically: %q", got)
+	}
+	msg.BotName = "other"
+	if got := auth(""); !strings.Contains(got, "无法确认") || verified != 1 {
+		t.Fatalf("search grant leaked across bots: %q", got)
+	}
+	msg.BotName = "main"
+	if got := auth("contact"); !strings.Contains(got, "查询正常") || lookups != 1 {
+		t.Fatalf("must re-check current contact permission: %q", got)
+	}
+	if got := auth(""); !strings.Contains(got, "无法确认") || verified != 2 || len(a.snapshotCalls()) != 0 {
+		t.Fatalf("resolved search still blocked the pending grant: %q", got)
+	}
+	sendMsg(b, tr, "admin1", "single", "admin1", "again", "/member find Demo", "")
+	b.positions.search = func(context.Context, string, string) ([]byte, error) { return []byte(`{"users":[]}`), nil }
+	sendMsg(b, tr, "admin1", "single", "admin1", "success", "/member find Demo", "")
+	if got := auth(""); !strings.Contains(got, "无法确认") || verified != 3 {
+		t.Fatalf("successful lookup left stale grant: %q", got)
+	}
+	b.noteSearchGrant(b.config(), msg.BotName, time.Now().Add(-time.Second))
+	if got := auth(""); !strings.Contains(got, "无法确认") || verified != 4 {
+		t.Fatalf("expired search grant still blocked tool selection: %q", got)
+	}
+}

@@ -133,14 +133,14 @@ func (w *setupWizard) managePairing(path, op string, cfg *config.Config) error {
 			return errors.New("该 UserID 没有配对记录。")
 		}
 		if slices.ContainsFunc(cfg.Admins, match) {
-			fmt.Fprintln(w.out, "此人仍有静态管理员权限。如需彻底撤权，还要用第 5 项移除静态配置。")
+			fmt.Fprintln(w.out, "此人仍有静态管理员权限。如需彻底撤权，还要用管理中心 5 → 2 移除静态配置。")
 		}
 		next = slices.DeleteFunc(slices.Clone(ids), match)
 		fmt.Fprintf(w.out, "将撤销配对管理员 #%d（%s）的配对权限。\n", slices.IndexFunc(ids, match)+1, adminHint(id))
 		word = "revoke"
 	case "9":
 		if len(cfg.Admins) > 0 {
-			return errors.New("存在静态管理员。请先核对并用第 5 项移除全部静态管理员，再重新开启配对。")
+			return errors.New("存在静态管理员。请先核对并用管理中心 5 → 2 移除全部静态管理员，再重新开启配对。")
 		}
 		if len(ids) == 0 {
 			fmt.Fprintln(w.out, "当前没有管理员。请在前台启动，订阅成功后 15 分钟内私聊发送 /pair 六位码。")

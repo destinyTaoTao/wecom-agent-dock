@@ -103,10 +103,15 @@ func (w *setupWizard) profileSummary(cfg *config.Config) {
 }
 
 func modelSetting(key, s string) (string, error) {
-	if strings.EqualFold(s, "default") || s == "默认" {
+	name, field, _ := strings.Cut(strings.TrimPrefix(key, "agents."), ".")
+	if id, ok := strings.CutPrefix(s, "id "); field == "model" && ok {
+		s = strings.TrimSpace(id)
+		if s == "" {
+			return "", errors.New("请在 id 后填写完整的模型 ID。")
+		}
+	} else if strings.EqualFold(s, "default") || s == "默认" {
 		s = ""
 	}
-	name, field, _ := strings.Cut(strings.TrimPrefix(key, "agents."), ".")
 	if field == "effort" {
 		s = strings.ToLower(s)
 		return s, config.ValidateModel(name, "", s)
@@ -136,10 +141,12 @@ func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.M
 		label = "模型 provider/model 或 provider/model#variant（按供应商选择变体，无独立思考强度）"
 	}
 	if field == "model" && len(hints.Models) > 0 {
-		fmt.Fprintln(w.out, "本机设置中的模型仅供参考。输入 1 或 #1 选择第一项，也可直接填模型 ID。纯数字 ID 如 1 请填 id 1。")
+		fmt.Fprintln(w.out, "本机设置中的模型仅供参考。输入 1 或 #1 选择第一项，也可直接填模型 ID。纯数字 ID 或同名模型请填 id 1 或 id default。")
 		for i, hint := range hints.Models {
 			fmt.Fprintf(w.out, "  #%d  %s  · %s\n", i+1, hint, hints.Sources[hint])
 		}
+	} else if field == "model" && name != "opencode" {
+		fmt.Fprintln(w.out, "如模型 ID 本身是 default，请输入 id default。")
 	}
 	current := currentSetting(c, key).(string)
 	display := w.modelLabel(c, key)
@@ -158,18 +165,14 @@ func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.M
 		if s == "" {
 			return current, nil
 		}
-		if field == "model" {
-			id, literal := strings.CutPrefix(s, "id ")
+		if field == "model" && (strings.HasPrefix(s, "#") || len(hints.Models) > 0 && strings.Trim(s, "0123456789") == "") {
 			n, err := strconv.Atoi(strings.TrimPrefix(s, "#"))
-			switch {
-			case literal:
-				s = strings.TrimSpace(id)
-			case err == nil && n >= 1 && n <= len(hints.Models):
-				s = hints.Models[n-1]
-			case strings.HasPrefix(s, "#"):
-				fmt.Fprintln(w.out, "请填写上面列出的 #序号 或完整的模型 ID。")
+			if err != nil || n < 1 || n > len(hints.Models) {
+				fmt.Fprintln(w.out, "候选序号无效。请输入列表中的序号，纯数字模型 ID 请用 id 加空格和数字。")
 				continue
 			}
+			// A selected ID is always literal, even if the route is called default.
+			s = "id " + hints.Models[n-1]
 		}
 		if field == "effort" {
 			if n, err := strconv.Atoi(s); err == nil && n > 0 && n <= len(levels) {

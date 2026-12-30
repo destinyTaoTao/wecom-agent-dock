@@ -29,7 +29,7 @@ func (s *structuredInitSpec) addProjectList(list string, template bool) {
 			s.invalid = initExpressionHelp
 			return
 		}
-		s.projects = append(s.projects, initProjectEntry{alias: alias, branch: branch})
+		s.projects = append(s.projects, initProjectEntry{alias: alias, branch: branch, positional: !at && branch != ""})
 	}
 }
 

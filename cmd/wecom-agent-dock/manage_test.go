@@ -167,12 +167,12 @@ func TestManagementFocusedBotMenus(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ choice, wrong, show, hide string }{
-		{"4", "8", "2 更新凭据", "8 撤销配对"},
-		{"5", "2", "8 撤销配对", "2 更新凭据"},
+		{"4", "8", "2 更新凭据", "4 撤销配对"},
+		{"5", "8", "4 撤销配对", "2 更新凭据"},
 	} {
-		w, out := newTestWizard(t, tc.wrong+"\n")
+		w, out := newTestWizard(t, tc.wrong+"\n\n")
 		err := w.botMenu(path, tc.choice)
-		if err == nil || !strings.Contains(err.Error(), "当前菜单") || !strings.Contains(out.String(), tc.show) || strings.Contains(out.String(), tc.hide) {
+		if err != nil || !strings.Contains(out.String(), "当前菜单") || !strings.Contains(out.String(), "未修改配置。") || !strings.Contains(out.String(), tc.show) || strings.Contains(out.String(), tc.hide) {
 			t.Fatalf("%s: %s %v", tc.choice, out.String(), err)
 		}
 	}

@@ -628,14 +628,14 @@ func (b *Bot) executeTurn(
 	var previous turnRoute
 	sortedRelated := slices.Clone(extraDirs)
 	sort.Strings(sortedRelated)
-	// Keep the previous exact-scope fingerprint first so an existing thread
-	// can be upgraded in place without trusting a change of permissions.
-	fingerprint := func(scope ...any) string {
-		data, _ := json.Marshal(append(scope, g.Model, profile.Model, profile.Effort, profile.Variant, access.role, access.raw))
+	// Reuse depends on the resolved route and access, not whether a model
+	// came from the room or the adapter. Keep the old slot empty for new turns.
+	fingerprint := func(legacyOverride string, scope ...any) string {
+		data, _ := json.Marshal(append(scope, legacyOverride, profile.Model, profile.Effort, profile.Variant, access.role, access.raw))
 		return fmt.Sprintf("%x", sha256.Sum256(data))
 	}
-	workspaceKey := fingerprint(answerScope, workDir, sortedRelated)
-	meta := sessionMetadata{Access: fingerprint(permissions...)}
+	workspaceKey := fingerprint("", answerScope, workDir, sortedRelated)
+	meta := sessionMetadata{Access: fingerprint("", permissions...)}
 	if scopedDiscovery {
 		meta.Discovery = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(sortedRelated, "\x00"))))
 	}
@@ -649,6 +649,15 @@ func (b *Bot) executeTurn(
 		var last sessionMetadata
 		if raw != "" && json.Unmarshal([]byte(raw), &last) != nil {
 			last = sessionMetadata{}
+		}
+		// Up through 0.15.2 a pinned ID occurred twice in the fingerprint.
+		// Accept only the same resolved model, workspace and permission inputs.
+		if profile.Model != "" && last.Access == fingerprint(profile.Model, permissions...) {
+			last.Access = meta.Access
+			legacyKey := fingerprint(profile.Model, answerScope, workDir, sortedRelated)
+			if suffix, ok := strings.CutPrefix(storedHash, legacyKey+":"); ok {
+				storedHash = workspaceKey + ":" + suffix
+			}
 		}
 		// Only ordinary questions can follow a rebind. Recovery, elevated
 		// sessions and changes to automatic read access require an exact match.
@@ -939,7 +948,7 @@ func (b *Bot) executeTurn(
 				audit.Status = "partial"
 			}
 			reply = "❌ 本次排查未完成，请先核实工具执行状态。"
-			if hint := agent.FailureHint(runErr); hint != "" {
+			if hint := agent.FailureHintFor(runErr, groupSelection(g), profile); hint != "" {
 				reply += "\n" + hint
 			} else if isAdmin && (msg.ChatType != "group" || adminElevated) {
 				reply += " " + audit.ErrorMsg

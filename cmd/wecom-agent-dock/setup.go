@@ -36,6 +36,7 @@ type setupWizard struct {
 	navigating      bool
 	editStep        int
 	section         string
+	saved           bool
 }
 
 var errWizardBack = errors.New("返回上一步")
@@ -120,7 +121,29 @@ func (w *setupWizard) chooseDefault(label string, choices []string, fallback str
 	}
 }
 
+// A trial installation gets its own empty, persistent working directory.
+// Never pass the empty string to discovery here, since that enables auto-scan.
+const trialRoot = "none"
+
+func newTrialRoot(data string) (string, error) {
+	invalid := errors.New("无法在用户主目录创建独立试用目录，请手动指定已有空目录。")
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return "", invalid
+	}
+	dir, err := os.MkdirTemp(home, "wecom-agent-trial-")
+	if err != nil {
+		return "", invalid
+	}
+	if _, ok := projectInput(dir, data); !ok || restrictSetupDir(dir) != nil {
+		_ = os.Remove(dir)
+		return "", invalid
+	}
+	return dir, nil
+}
+
 func (w *setupWizard) chooseRoot(data, current string) (string, error) {
+	fmt.Fprintln(w.out, "输入 none 暂不接入项目，保存时将在用户主目录新建独立空目录，不自动扫描常用目录。")
 	for {
 		if current == "" {
 			fmt.Fprint(w.out, "代码根目录（可拖入文件夹，回车自动扫描常用开发目录） ")
@@ -133,6 +156,9 @@ func (w *setupWizard) chooseRoot(data, current string) (string, error) {
 		}
 		if s == "" {
 			return current, nil
+		}
+		if s == trialRoot {
+			return trialRoot, nil
 		}
 		if s == "auto" {
 			return "", nil
@@ -563,6 +589,13 @@ func (w *setupWizard) save(ctx context.Context, path string, cfg *config.Config)
 	}()
 	if err = restrictSetupDir(cfg.DataDir); err != nil {
 		return err
+	}
+	if cfg.ProjectRoot == trialRoot {
+		cfg.ProjectRoot, err = newTrialRoot(cfg.DataDir)
+		if err != nil {
+			return err
+		}
+		created = append(created, cfg.ProjectRoot)
 	}
 	db := filepath.Join(cfg.DataDir, "bot.db")
 	f, err := os.OpenFile(db, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)

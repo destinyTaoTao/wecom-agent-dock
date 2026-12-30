@@ -14,6 +14,7 @@ import (
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
 
@@ -220,7 +221,7 @@ func (b *Bot) member(ctx context.Context, cfg *config.Config, msg *wecom.Incomin
 	return memberAccess{role, source, cfg.Access.ShowOriginal(role, msg.ChatType == "group", cfg.GroupAllowsOriginal())}
 }
 
-func memberKey(id string) string { return "member_role:" + id }
+func memberKey(id string) string { return store.MemberRolePrefix + id }
 
 const memberIDHint = "请让对方私聊机器人发送 `/whoami`，复制 UserID 后直接填写，不要用昵称或 @ 选人。"
 
@@ -258,16 +259,23 @@ func (b *Bot) bindMember(ctx context.Context, msg *wecom.IncomingMessage, arg st
 	if !admin || !b.IsAdmin(msg.UserID) || msg.ChatType != "single" || msg.FromVoice || msg.HasQuote || msg.QuoteText != "" || msg.HasMedia() {
 		return "仅管理员可在私聊中直接输入文字查询成员或设置角色。"
 	}
-	if action, keyword := splitFirstToken(arg); strings.EqualFold(action, "find") {
-		return b.findMembers(ctx, msg.UserID, keyword)
+	action, keyword := splitFirstToken(arg)
+	if strings.EqualFold(action, "find") {
+		return b.findMembers(ctx, msg, keyword)
+	}
+	if strings.EqualFold(action, "list") {
+		return b.memberRoles(ctx, msg, keyword)
 	}
 	args := strings.Fields(arg)
-	if len(args) != 2 || (!config.ValidMemberRole(args[1]) && args[1] != "clear") {
-		return "用 /member find <姓名或关键词> 查通讯录。/member <userid> dev|qa|pm|member|clear 仅设置本地后备角色。" + memberIDHint
+	if len(args) != 1 && (len(args) != 2 || (!config.ValidMemberRole(args[1]) && args[1] != "clear")) {
+		return "用 /member list 查看本地后备角色，/member <userid> 查看生效角色及来源，/member find <姓名或关键词> 查通讯录。/member <userid> dev|qa|pm|member|clear 仅设置本地后备角色。账号叫 list 或 find 时请加 id: 前缀。" + memberIDHint
 	}
 	id, mention := parseMemberTarget(args[0])
 	if id == "" || mention {
 		return "未修改成员角色。" + memberIDHint
+	}
+	if len(args) == 1 {
+		return b.memberRole(ctx, msg, id)
 	}
 	if b.IsAdmin(id) {
 		return "管理员身份由配置或配对决定，不能通过成员角色修改。"

@@ -47,11 +47,7 @@ func TestGroupMentionInCallback(t *testing.T) {
 			}
 			c.handleMsgCallback(Frame{Body: raw})
 			c.wg.Wait()
-			if tc.want == "" {
-				if message != nil {
-					t.Fatalf("bare mention dispatched %q", message.Text)
-				}
-			} else if message == nil || message.Text != tc.want {
+			if message == nil || message.Text != tc.want || message.MentionOnly != (tc.want == "") {
 				t.Fatalf("callback got %+v, want text %q", message, tc.want)
 			}
 		})
@@ -71,7 +67,7 @@ func TestGroupMentionPreservesMixedMessageAndPrivateText(t *testing.T) {
 	}
 	body.Mixed.MsgItem = body.Mixed.MsgItem[:2]
 	m = c.buildIncomingMessage(&body, ReplyContext{})
-	if m == nil || m.Text != "" || !m.HasMedia() {
+	if m == nil || m.Text != "" || !m.HasMedia() || m.MentionOnly {
 		t.Fatalf("mention and image should be media-only: %+v", m)
 	}
 	body.Mixed.MsgItem = []MixedItem{
@@ -86,6 +82,21 @@ func TestGroupMentionPreservesMixedMessageAndPrivateText(t *testing.T) {
 	m = c.buildIncomingMessage(&body, ReplyContext{})
 	if m == nil || m.Text != body.Text.Content {
 		t.Fatalf("private text changed: %+v", m)
+	}
+}
+
+func TestBareMentionDoesNotTurnEmptyMessagesIntoCommands(t *testing.T) {
+	c := NewClient(ClientOptions{Name: "测试 助手", BotID: "bot123"})
+	for _, s := range []string{"", " \u2005", "\u200b\r\n"} {
+		body := MsgCallbackBody{ChatType: "group", MsgType: "text", Text: TextPayload{Content: s}}
+		if m := c.buildIncomingMessage(&body, ReplyContext{}); m != nil {
+			t.Fatalf("empty message dispatched: %+v", m)
+		}
+	}
+	body := MsgCallbackBody{ChatType: "group", MsgType: "text", Text: TextPayload{Content: "@测试 助手\u2005"}}
+	body.Quote = &QuoteBlock{MsgType: "text", Text: &TextPayload{Content: "原始问题"}}
+	if m := c.buildIncomingMessage(&body, ReplyContext{}); m == nil || m.MentionOnly || m.QuoteText != "原始问题" {
+		t.Fatalf("lost quoted content: %+v", m)
 	}
 }
 

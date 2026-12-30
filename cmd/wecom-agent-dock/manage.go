@@ -38,23 +38,136 @@ func instanceID(path, data string) string {
 }
 
 func managementStatus(path string, cfg *config.Config) string {
+	return probeStatus(context.Background(), path, cfg).summary
+}
+
+type managerSnapshot struct {
+	summary        string
+	running, ready bool
+	active, queued int
+}
+
+func waitForStartup(ctx context.Context, path string, cfg *config.Config, interval time.Duration) managerSnapshot {
+	for {
+		s := probeStatus(ctx, path, cfg)
+		if s.ready || cfg.Observability.HealthAddr == "" {
+			return s
+		}
+		select {
+		case <-ctx.Done():
+			return s
+		case <-time.After(interval):
+		}
+	}
+}
+
+// Scheduled startup is asynchronous. Verify the executable, config and data
+// identity and all expected bot subscriptions, not just the health port.
+func showStartup(path string) {
+	cfg, err := config.LoadPolicy(path)
+	if err != nil {
+		fmt.Println("读取本机配置失败，请在管理中心选 9 自检。")
+		return
+	}
+	fmt.Println("正在确认本机实例和企微订阅…")
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	s := waitForStartup(ctx, path, cfg, 500*time.Millisecond)
+	fmt.Println(s.summary)
+	fmt.Println("管理员   ", managementAdmins(cfg))
+	if !s.ready {
+		fmt.Println("尚未确认全部机器人在线。请在管理中心按回车刷新，选 11 查看连接提示。")
+	}
+}
+
+func (w *setupWizard) power(path, choice, state string, run func(action, state string) error) error {
+	cfg, readErr := config.LoadPolicy(path)
+	var snapshot managerSnapshot
+	if readErr == nil {
+		snapshot = probeStatus(context.Background(), path, cfg)
+		if choice == "1" && snapshot.running {
+			fmt.Fprintln(w.out, "当前实例已经运行，无需重复启动。")
+			return nil
+		}
+	}
+	if choice != "2" && state == loginEnabled {
+		if readErr != nil {
+			if !errors.Is(readErr, os.ErrNotExist) {
+				return errors.New("请先选 9 核对配置。")
+			}
+			state = ""
+		} else if len(cfg.Admins) == 0 {
+			paired, err := localPairedAdmins(cfg)
+			if err != nil {
+				return err
+			}
+			if len(paired) == 0 {
+				fmt.Fprint(w.out, "当前没有管理员，后台任务无法显示配对码。输入 Y 改为前台启动并配对，回车取消。登录自启设置保留。 ")
+				answer, err := w.line()
+				if err != nil || !strings.EqualFold(answer, "y") {
+					return err
+				}
+				state = ""
+			}
+		}
+	}
+	var answer string
+	if choice == "2" || choice == "3" {
+		if snapshot.running {
+			fmt.Fprintf(w.out, "当前执行 %d，排队 %d。", snapshot.active, snapshot.queued)
+		} else {
+			fmt.Fprint(w.out, "未确认实时任务数。")
+		}
+		fmt.Fprint(w.out, "停止将中断执行和排队中的请求。确认请输入 Y，直接回车取消。 ")
+		var err error
+		answer, err = w.line()
+		if err != nil {
+			return err
+		}
+	}
+	return managePower(choice, answer, func(action string) error { return run(action, state) })
+}
+
+func (w *setupWizard) afterSave(path, state string, run func(action, state string) error) error {
+	for {
+		fmt.Fprint(w.out, "输入 1 立即自检，2 自检并确认重启，回车返回管理中心。 ")
+		choice, err := w.line()
+		if err != nil {
+			return err
+		}
+		switch choice {
+		case "", "q", "back":
+			return nil
+		case "1":
+			return run("check", state)
+		case "2":
+			return w.power(path, "3", state, run)
+		}
+	}
+}
+
+func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSnapshot {
 	const unknown = "未确认运行状态，请检查本机状态端口或查看第 11 项。"
 	addr := cfg.Observability.HealthAddr
 	if addr == "" {
-		return "已关闭状态端口，请查看第 11 项。"
+		return managerSnapshot{summary: "已关闭状态端口，请查看第 11 项。"}
 	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
-		return unknown
+		return managerSnapshot{summary: unknown}
 	}
 	if host == "localhost" {
 		addr = net.JoinHostPort("127.0.0.1", port)
 	}
 	client := http.Client{Timeout: 1500 * time.Millisecond, Transport: &http.Transport{DisableKeepAlives: true},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Get("http://" + addr + "/status")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/status", nil)
 	if err != nil {
-		return unknown
+		return managerSnapshot{summary: unknown}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return managerSnapshot{summary: unknown}
 	}
 	defer resp.Body.Close()
 	var state struct {
@@ -68,7 +181,7 @@ func managementStatus(path string, cfg *config.Config) string {
 		}
 	}
 	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&state) != nil || state.Instance != instanceID(path, cfg.DataDir) || len(state.Bots) == 0 {
-		return "未确认当前实例，状态端口返回了其他安装或旧版数据。"
+		return managerSnapshot{summary: "未确认当前实例，状态端口返回了其他安装或旧版数据。"}
 	}
 	online := 0
 	for _, v := range state.Bots {
@@ -78,8 +191,8 @@ func managementStatus(path string, cfg *config.Config) string {
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, "运行中 · 企微在线 %d/%d · 执行 %d · 排队 %d", online, len(state.Bots), state.Scheduler.Active, state.Scheduler.Queued)
+	changed := len(cfg.Bots) != len(state.Bots)
 	if len(cfg.Bots) > 0 {
-		changed := len(cfg.Bots) != len(state.Bots)
 		for i, bot := range cfg.Bots {
 			up, ok := state.Bots[bot.Name]
 			label := "在线"
@@ -110,7 +223,7 @@ func managementStatus(path string, cfg *config.Config) string {
 			}
 		}
 	}
-	return out.String()
+	return managerSnapshot{summary: out.String(), running: true, ready: !changed && online == len(state.Bots), active: state.Scheduler.Active, queued: state.Scheduler.Queued}
 }
 
 func managementAdmins(cfg *config.Config) string {
@@ -120,7 +233,7 @@ func managementAdmins(cfg *config.Config) string {
 		if ids, err := parsePairedIDs(store.ReadKV(path, pairedAdminsKey)); err == nil {
 			count += fmt.Sprintf(" · 配对 %d 人", len(ids))
 			if len(ids)+len(cfg.Admins) == 0 {
-				return count + "\n待处理    请在前台启动，订阅成功后 15 分钟内私聊 /pair 配对，或选 5 添加管理员。"
+				return count + "\n待处理    选 1 前台启动（已在后台运行请先选 2 停止），订阅成功后 15 分钟内私聊 /pair 配对，或选 5 添加管理员。"
 			}
 			return count
 		}
@@ -235,17 +348,22 @@ func managePower(choice, answer string, run func(string) error) error {
 }
 
 func cmdManage(args []string) int {
+	exe, err := os.Executable()
+	if err != nil || os.Chdir(filepath.Dir(exe)) != nil {
+		return 1
+	}
+	path := filepath.Join(filepath.Dir(exe), "config.yaml")
+	if len(args) == 1 && args[0] == "-wait-ready" {
+		showStartup(path)
+		return 0
+	}
 	input, e := os.Stdin.Stat()
 	output, o := os.Stdout.Stat()
 	if len(args) != 0 || e != nil || o != nil || input.Mode()&os.ModeCharDevice == 0 || output.Mode()&os.ModeCharDevice == 0 {
 		fmt.Fprintln(os.Stderr, "请在本机终端双击 manage.cmd 或 manage.command。自定义配置请使用带 -config 的子命令。")
 		return 2
 	}
-	exe, err := os.Executable()
-	if err != nil || os.Chdir(filepath.Dir(exe)) != nil {
-		return 1
-	}
-	path := filepath.Join(filepath.Dir(exe), "config.yaml")
+	run := func(action, state string) error { return runManagerAction(exe, path, action, state) }
 	w := setupWizard{in: bufio.NewScanner(os.Stdin), out: os.Stdout}
 	w.secret = w.hiddenLine
 	for {
@@ -266,41 +384,39 @@ func cmdManage(args []string) int {
 				fmt.Printf(" · 思考强度 %s", w.modelLabel(cfg, key+"effort"))
 			}
 			fmt.Println("\n管理员   ", managementAdmins(cfg))
+			db := filepath.Join(cfg.DataDir, "bot.db")
+			if info, err := os.Lstat(db); err == nil && info.Mode().IsRegular() {
+				if count, err := store.ReadEnabledGroupCount(db); err == nil {
+					fmt.Printf("群聊      已启用 %d 个群\n", count)
+				}
+			}
 		}
 		fmt.Print(`
   1 启动或首次安装    2 停止              3 重启
   4 机器人与凭据      5 管理员与配对      6 Agent、模型和思考强度
   7 权限和项目目录    8 企微工具授权      9 本机自检
- 10 登录自启         11 连接与错误摘要    0 退出
+ 10 登录自启         11 连接与错误摘要   12 近 7 天统计
+ 13 扫描本机项目      0 退出
 输入序号，回车刷新。 `)
 		choice, e := w.line()
 		if e != nil || choice == "0" || choice == "q" {
 			return 0
 		}
+		w.saved = false
+		w.section = ""
 		switch choice {
 		case "":
 			continue
-		case "1", "2", "3", "9", "10":
-			answer := ""
-			if choice == "2" || choice == "3" {
-				fmt.Print("停止将中断执行和排队中的请求。确认请输入 Y，直接回车取消。 ")
-				answer, e = w.line()
-				if e != nil {
-					return 1
-				}
-			}
-			run := func(action string) error { return runManagerAction(exe, path, action, state) }
-			if choice == "9" {
-				e = run("check")
-			} else if choice == "10" {
-				e = run("autostart")
-			} else {
-				e = managePower(choice, answer, run)
-			}
+		case "1", "2", "3":
+			e = w.power(path, choice, state, run)
+		case "9", "10", "12", "13":
+			e = run(map[string]string{"9": "check", "10": "autostart", "12": "stats", "13": "projects"}[choice], state)
 		case "4", "5":
 			e = w.botMenu(path, choice)
-		case "6", "7", "8":
-			w.section = map[string]string{"6": "agent", "7": "access", "8": "wecom"}[choice]
+		case "8":
+			e = w.settings(path, "wecom", nil)
+		case "6", "7":
+			w.section = map[string]string{"6": "agent", "7": "access"}[choice]
 			e = w.settings(path, "configure", nil)
 		case "11":
 			if cfg == nil {
@@ -309,7 +425,10 @@ func cmdManage(args []string) int {
 				fmt.Println(recentDiagnostics(cfg))
 			}
 		default:
-			fmt.Println("请输入 0 到 11 的序号。")
+			fmt.Println("请输入 0 到 13 的序号。")
+		}
+		if e == nil && w.saved {
+			e = w.afterSave(path, state, run)
 		}
 		if e != nil {
 			fmt.Println("操作未完成。", e)
@@ -348,10 +467,10 @@ func runManagerAction(exe, path, action, state string) error {
 	ctx := context.Background()
 	var cmd *exec.Cmd
 	switch action {
-	case "check":
-		cmd = exec.Command(exe, "check", "-config", path)
+	case "check", "stats", "projects":
+		cmd = exec.Command(exe, action, "-config", path)
 	case "autostart":
-		cmd = managerScript(ctx, "manage.ps1", []string{"-Action", "Autostart"}, "autostart.command")
+		cmd = managerScript(ctx, "manage.ps1", []string{"-Action", "Autostart", "-NoPause"}, "autostart.command", "--no-pause")
 	case "stop":
 		cmd = managerScript(ctx, "stop.ps1", []string{"-ConfigPath", path, "-NoPause"}, "scripts/stop.sh", "--config", path)
 	case "start":
@@ -381,5 +500,11 @@ func runManagerAction(exe, path, action, state string) error {
 			return err
 		}
 	}
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if action == "start" {
+		showStartup(path)
+	}
+	return nil
 }

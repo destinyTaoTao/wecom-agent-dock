@@ -252,6 +252,14 @@ esac
 	for _, tc := range managementCases {
 		invoke(tc.entry, tc.answer, tc.call, tc.exit)
 	}
+	// A successful install must verify readiness once. No launchctl is used.
+	if err := os.WriteFile(filepath.Join(root, "scripts/install-autostart.sh"), []byte(strings.Replace(fake, "exit 18", "exit 0", 1)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, project), []byte("#!/bin/sh\n[ \"$*\" = 'manage -wait-ready' ] && printf ready >> calls\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	invoke("autostart", "1", "installready", 0)
 	if err := os.WriteFile(filepath.Join(root, project), []byte("#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = manage ] && echo menu\n"), 0700); err != nil {
 		t.Fatal(err)
 	}

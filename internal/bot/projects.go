@@ -266,6 +266,8 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	if len(parts) > 0 {
 		cmd, term := splitFirstToken(arg)
 		switch strings.ToLower(cmd) {
+		case "remove", "移除", "clear", "清空":
+			return b.removeProject(ctx, msg, term, strings.EqualFold(cmd, "clear") || cmd == "清空")
 		case "describe":
 			return b.handleProjectDescription(ctx, msg, term)
 		case "scan", "扫描", "刷新":
@@ -275,26 +277,20 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 		}
 	}
 	if len(parts) == 0 || arg == "列表" || arg == "list" {
-		room := b.room(msg.ChatID)
-		room.mu.Lock()
-		g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
-		room.mu.Unlock()
+		g, err := b.store.GetGroup(msg.ChatID)
 		if err != nil {
 			return "读取项目失败"
 		}
 		var list []string
-		if g.RepoOriginPath != "" && g.WorktreePath == "" {
-			name := g.RepoAlias
-			if name == "" {
-				name = filepath.Base(g.RepoOriginPath)
+		for i, p := range boundProjects(b.config(), g) {
+			switch {
+			case p.Branch != "":
+				list = append(list, p.Alias+" @ "+p.Branch)
+			case i == 0:
+				list = append(list, p.Alias+"（本地目录）")
+			default:
+				list = append(list, p.Alias+"（关联目录）")
 			}
-			list = append(list, name+"（本地目录）")
-		}
-		for _, extra := range g.RelatedDirs {
-			list = append(list, filepath.Base(extra)+"（关联目录）")
-		}
-		for _, p := range projects(g) {
-			list = append(list, p.Alias+" @ "+p.Branch)
 		}
 		if len(list) == 0 {
 			return "尚未绑定项目。用 /project scan 发现本机仓库。"
@@ -304,7 +300,7 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	if arg == "同步" || arg == "sync" {
 		return b.handleSyncCommand(ctx, msg)
 	}
-	const usage = "用法：/project add <repo> <branch> 或 /project add <repo>@<branch>。查看绑定用 /project list，更新分支用 /sync。"
+	const usage = "用法：/project add <repo> <branch> 或 /project add <repo>@<branch>。查看绑定用 /project list，更新分支用 /sync。移除一项用 /project remove <repo@branch>，清空前发 /project clear。查项目用 /project scan，摘要用 /project describe list。"
 	cmd, binding := splitFirstToken(arg)
 	if cmd != "添加" && !strings.EqualFold(cmd, "add") {
 		return usage
@@ -358,14 +354,18 @@ func (b *Bot) handleProject(ctx context.Context, msg *wecom.IncomingMessage, arg
 	} else {
 		g.Projects = append(g.Projects, store.Project{Alias: alias, Repo: repo, Branch: branch, Dir: dir})
 	}
-	g.LastSyncAt = 0
+	// The first snapshot is current. Adding another branch does not
+	// refresh existing snapshots, so keep their last common sync time.
+	if len(projects(g)) == 1 {
+		g.LastSyncAt = time.Now().Unix()
+	}
 	if err = b.replaceWorkspace(g); err != nil {
 		room.mu.Unlock()
 		return "保存绑定失败：" + err.Error()
 	}
 	room.mu.Unlock()
 	reply := fmt.Sprintf("已绑定 %s @ %s (%s)。%s\n%s", alias, branch, info.Commit, workspaceSwitchNotice(msg.ChatType), contextSettings(contextRevision(cfg, g, "")))
-	if !g.Enabled {
+	if msg.ChatType == "group" && !g.Enabled {
 		reply += "\n发 /on 开启成员提问。"
 	}
 	return reply

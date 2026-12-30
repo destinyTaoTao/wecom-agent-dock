@@ -167,6 +167,7 @@ func dmOptions(cfg *config.Config) []string {
 
 func (w *setupWizard) chooseDM(cfg *config.Config) (string, error) {
 	fmt.Fprintln(w.out, "admin_only 仅管理员，open 允许所有可见成员私聊。普通成员私聊仍受限。")
+	fmt.Fprintln(w.out, "仅开放给指定成员时，请先在管理中心 7 → 4 添加私聊白名单，再到 7 → 3 选择 allowlist。")
 	return w.chooseDefault("私聊策略", dmOptions(cfg), cfg.DMPolicy)
 }
 
@@ -211,6 +212,8 @@ func (w *setupWizard) summary(path string, cfg *config.Config) {
 	root := cfg.ProjectRoot
 	if root == "" {
 		root = "自动发现常用开发目录"
+	} else if root == trialRoot {
+		root = "暂不接入项目（新建独立试用目录，不影响已有绑定和手动别名）"
 	}
 	ttl := fmt.Sprintf("每 %d 分钟按需刷新", cfg.Sync.TTLMinutes)
 	if cfg.Sync.TTLMinutes == 0 {
@@ -357,18 +360,35 @@ func cmdSettings(args []string, input io.Reader, out io.Writer) int {
 func (w *setupWizard) settingsMenu() {
 	switch w.section {
 	case "agent":
-		fmt.Fprintln(w.out, "\nAgent 与模型  1 默认 Agent   9 模型和思考强度   12 受控 Claude 读取本机模型与认证设置")
+		fmt.Fprintln(w.out, "\nAgent 与模型  1 默认 Agent   2 模型和思考强度   3 受控 Claude 读取本机模型与认证设置")
 	case "access":
-		fmt.Fprintln(w.out, "\n访问权限  3 群权限   4 项目目录   6 私聊策略   11 机器人和管理员（单独保存）")
+		fmt.Fprintln(w.out, "\n访问权限  1 群权限   2 项目目录   3 私聊策略   4 私聊白名单（单独保存）")
 	case "wecom":
-		fmt.Fprintln(w.out, "\n企业微信  10 企微工具授权   11 机器人、凭据和管理员（单独保存）")
+		fmt.Fprintln(w.out, "\n企业微信  1 企微工具授权   2 机器人、凭据和管理员（单独保存）")
 	default:
-		fmt.Fprintln(w.out, "\n常用设置    1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录\n高级设置    5 分支刷新间隔   6 私聊策略   7 普通执行超时   8 排队超时\n模型与企微  9 模型和思考强度   10 企微工具授权   11 机器人和管理员（单独保存）\n            12 受控 Claude 读取本机模型与认证设置")
+		fmt.Fprintln(w.out, "\n常用设置    1 默认 Agent   2 开发/测试/产品视角   3 群权限   4 项目目录\n高级设置    5 分支刷新间隔   6 私聊策略   7 普通执行超时   8 排队超时\n模型与企微  9 模型和思考强度   10 企微工具授权   11 机器人和管理员（单独保存）\n            12 受控 Claude 读取本机模型与认证设置   13 私聊白名单（单独保存）")
 	}
 	if w.section != "" {
 		fmt.Fprintln(w.out, "输入 all 查看全部设置。")
 	}
 	fmt.Fprint(w.out, "输入序号或设置键，编辑时 back 返回，回车结束选择，q 取消。 ")
+}
+
+// Keep full configure and config set semantics independent of focused numbering.
+func (w *setupWizard) settingsKey() (string, error) {
+	w.settingsMenu()
+	key, err := w.line()
+	n, e := strconv.Atoi(key)
+	if err != nil || e != nil || w.section == "" {
+		return key, err
+	}
+	local := map[string][]string{
+		"agent": {"1", "9", "12"}, "access": {"3", "4", "6", "13"}, "wecom": {"10", "11"},
+	}[w.section]
+	if n < 1 || n > len(local) {
+		return "invalid", nil
+	}
+	return local[n-1], nil
 }
 
 func (w *setupWizard) settings(path, action string, args []string) error {
@@ -394,19 +414,36 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		pending := make(map[string]any)
 		if action == "set" {
 			pending[args[0]], err = settingValue(next, args[0], strings.TrimSpace(args[1]))
+		} else if action == "wecom" {
+			w.navigating = true
+			value, e := w.promptWeComCLI(next.Access.WeComCLI)
+			w.navigating = false
+			if errors.Is(e, errWizardBack) {
+				return nil
+			}
+			if e != nil {
+				return e
+			}
+			if value == prior.Access.WeComCLI {
+				return nil
+			}
+			pending["access.wecom_cli"] = value
 		} else {
-			w.settingsMenu()
-			key, readErr := w.line()
+			key, readErr := w.settingsKey()
 			if readErr != nil {
 				return readErr
 			}
 			if key == "q" {
 				return errors.New("已取消，未保存配置。")
 			}
+			if key == "back" && w.section != "" && len(changes) == 0 {
+				return nil
+			}
 			if key == "all" || key == "back" {
 				w.section = ""
 				continue
 			}
+
 			if key == "" {
 				if len(changes) > 0 {
 					if err := w.checkAgentSettings(prior, next, before); err != nil {
@@ -428,10 +465,13 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 				key = settingKeys[n-1]
 			}
 			switch key {
-			case "11", "bots":
+			case "11", "bots", "13":
 				if len(changes) > 0 {
-					fmt.Fprintln(w.out, "机器人和管理员需单独保存。请先回车确认当前修改，或输入 q 取消，再重新打开 configure 选择 11。")
+					fmt.Fprintln(w.out, "名单、机器人和管理员需单独保存。请先回车确认当前修改，或输入 q 取消。")
 					continue
+				}
+				if key == "13" {
+					return w.editDMUsers(path, before, prior)
 				}
 				return w.manageBots(path)
 			case "9":
@@ -485,12 +525,18 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 			return errors.New("新设置未通过检查，请核对配置。")
 		}
 		w.noteModelReferences(data)
-		if action == "set" {
+		if action == "set" || action == "wecom" {
 			if err := w.checkAgentSettings(prior, next, before); err != nil {
 				return fmt.Errorf("%w 未保存。", err)
 			}
 			w.reviewSettings(path, next, prior)
-			if err := w.confirm(next, prior); err != nil {
+			if action == "wecom" {
+				if err := w.confirmEdit(next, prior); errors.Is(err, errWizardBack) {
+					continue
+				} else if err != nil {
+					return err
+				}
+			} else if err := w.confirm(next, prior); err != nil {
 				return err
 			}
 			break
@@ -505,9 +551,21 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		fmt.Fprintln(w.out, "未修改配置。")
 		return nil
 	}
+	trial := changes["project_root"] == trialRoot
+	if trial {
+		next.ProjectRoot, err = newTrialRoot(next.DataDir)
+		if err != nil {
+			return err
+		}
+		changes["project_root"] = next.ProjectRoot
+	}
 	if err := editConfigFile(path, before, changes); err != nil {
+		if trial {
+			_ = os.Remove(next.ProjectRoot)
+		}
 		return err
 	}
+	w.saved = true
 	fmt.Fprintln(w.out, "\n✓ 已保存配置文件")
 	w.summary(path, next)
 	fmt.Fprintln(w.out, "请运行 check。运行中的机器人由管理员发送 /reload，并用 /status 核实。权限变更可能取消在途请求。")
@@ -555,11 +613,17 @@ func settingValue(cfg *config.Config, key, s string) (any, error) {
 		if slices.Contains(dmOptions(cfg), s) {
 			return s, nil
 		}
+		if s == "allowlist" {
+			return nil, errors.New("请先在管理中心 7 → 4 或 configure 第 13 项添加私聊白名单。")
+		}
 	case "sync.ttl_minutes":
 		return parseTTL(s)
 	case "concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds":
 		return parseTimeout(s)
 	case "project_root":
+		if s == trialRoot {
+			return trialRoot, nil
+		}
 		if s == "auto" {
 			return "", nil
 		}
@@ -580,7 +644,7 @@ func (w *setupWizard) promptSetting(cfg *config.Config, key string) (any, error)
 	case "default_agent":
 		available := w.availableAgents(cfg)
 		if len(available) == 0 {
-			fmt.Fprintln(w.out, "未发现兼容引擎。请选 3 调整群权限或选 6 调整私聊策略，也可安装所需 CLI 后选 1 重新检测。")
+			fmt.Fprintln(w.out, "未发现兼容引擎。请在管理中心 7 调整群权限或私聊策略，也可安装所需 CLI 后重新检测。")
 			return cfg.DefaultAgent, nil
 		}
 		name, err := w.chooseAgent(available, cfg.DefaultAgent)

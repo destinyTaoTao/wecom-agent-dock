@@ -84,6 +84,21 @@ if ($false)`
 	for _, tc := range managementCases {
 		invoke(tc.entry, tc.answer, tc.call, tc.exit)
 	}
+	// Simulate a successful task start and substitute just the readiness probe.
+	if err := os.WriteFile(filepath.Join(root, "scripts/install-autostart.ps1"), []byte(strings.Replace(stub, "exit 18", "exit 0", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const ready = `if (($args -join ' ') -ne 'manage -wait-ready') { exit 24 }
+[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'calls'), 'ready')
+exit 0`
+	if err := os.WriteFile(filepath.Join(root, "ready.ps1"), []byte(ready), 0600); err != nil {
+		t.Fatal(err)
+	}
+	script = strings.Replace(script, "'wecom-agent-dock.exe') manage", "'ready.ps1') manage", 1)
+	if err := os.WriteFile(name, []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	invoke("autostart", "1", "installready", 0)
 }
 
 func TestWindowsManagementClassifiesNonRunCommands(t *testing.T) {

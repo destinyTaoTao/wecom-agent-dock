@@ -21,11 +21,16 @@ case "$choice" in
             status=1
         else
             /bin/sh ./scripts/install-autostart.sh --config "$config" --label "$label" --start-now || status=$?
+            if [ "$status" -eq 0 ]; then
+                ./wecom-agent-dock manage -wait-ready || status=$?
+            fi
         fi
         ;;
     2) /bin/sh ./scripts/install-autostart.sh --config "$config" --label "$label" --uninstall || status=$? ;;
     *) exit 0 ;;
 esac
-printf '按回车键退出。'
-IFS= read -r answer || :
+if [ "${1:-}" != "--no-pause" ]; then
+    printf '按回车键退出。'
+    IFS= read -r answer || :
+fi
 exit "$status"

@@ -197,16 +197,28 @@ func TestConfigureProfilesPreservesSettingsAndReferences(t *testing.T) {
 }
 
 func TestModelCandidateNumberAndLiteralID(t *testing.T) {
-	hints := agent.ModelHints{Models: []string{"vendor/demo"}}
+	hints := agent.ModelHints{Models: []string{"vendor/demo", "default"}}
 	for _, tc := range []struct{ input, want string }{
 		{"1", "vendor/demo"}, {"#1", "vendor/demo"}, {"id 1", "1"},
-		{"42", "42"}, {"vendor/1", "vendor/1"},
+		{"id 42", "42"}, {"vendor/1", "vendor/1"},
+		{"2", "default"}, {"#2", "default"}, {"id default", "default"}, {"default", ""},
 	} {
 		w, _ := newTestWizard(t, wizardLines(tc.input))
 		got, err := w.readModelField(config.DefaultConfig(), "agents.codex.model", hints, nil)
 		if err != nil || got != tc.want {
 			t.Errorf("%s: got %q, %v", tc.input, got, err)
 		}
+	}
+	for _, invalid := range []string{"0", "3", "42", "#3", strings.Repeat("9", 36), "id sk-test", "id https://example.invalid"} {
+		w, out := newTestWizard(t, wizardLines(invalid, "1"))
+		got, err := w.readModelField(config.DefaultConfig(), "agents.codex.model", hints, nil)
+		if err != nil || got != "vendor/demo" || strings.Count(out.String(), "回车保留") != 2 {
+			t.Fatalf("%q should prompt again: got %q err %v", invalid, got, err)
+		}
+	}
+	w, _ := newTestWizard(t, wizardLines("42"))
+	if got, err := w.readModelField(config.DefaultConfig(), "agents.codex.model", agent.ModelHints{}, nil); err != nil || got != "42" {
+		t.Fatal("without a list, numeric model IDs should remain literal")
 	}
 	if got, err := modelSetting("agents.codex.model", "1"); err != nil || got != "1" {
 		t.Fatal("noninteractive edits must preserve numeric IDs")

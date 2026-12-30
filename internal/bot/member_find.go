@@ -15,7 +15,7 @@ import (
 // and multi-line Markdown. A keyword is one JSON string, never shell input.
 var directoryName = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._·'（）()-]{0,63}$`)
 
-func (b *Bot) findMembers(parent context.Context, actor, keyword string) string {
+func (b *Bot) findMembers(parent context.Context, msg *wecom.IncomingMessage, keyword string) string {
 	if !directoryName.MatchString(keyword) {
 		return "用法 /member find <姓名或关键词>，请输入 1 至 64 个字符的单行关键词。"
 	}
@@ -37,17 +37,21 @@ func (b *Bot) findMembers(parent context.Context, actor, keyword string) string 
 	if ctx.Err() != nil {
 		return "通讯录查询已超时或取消，请稍后重试。"
 	}
-	if b.config() != cfg || !b.IsAdmin(actor) {
+	if b.config() != cfg || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
 		return "配置或管理员权限已变更，未展示查询结果。"
 	}
 	var grant *wecom.CLIAuthorization
 	if errors.As(err, &grant) {
+		if grant.Valid() {
+			b.noteSearchGrant(cfg, msg.BotName, grant.ExpiresAt())
+		}
 		return "企微通讯录需要授权。请在私聊发送 /auth contact，完成本机扫码后再查询。"
 	}
 	users, parseErr := directoryUsers(raw)
 	if err != nil || parseErr != nil || users == nil {
 		return "通讯录查询失败，请检查本机企微 CLI 登录和网络。可在私聊发送 /auth contact 检查权限。"
 	}
+	b.noteSearchGrant(cfg, msg.BotName, time.Time{})
 	if len(users) == 0 {
 		return "未查到匹配成员，请换一个关键词。" + memberIDHint
 	}

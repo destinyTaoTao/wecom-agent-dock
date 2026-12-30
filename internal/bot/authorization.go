@@ -28,9 +28,12 @@ type pendingGrant struct {
 type grantState struct {
 	mu      sync.Mutex
 	pending map[grantKey]pendingGrant
-	cancel  context.CancelFunc
-	display func(context.Context, []byte, chan<- bool)
-	verify  func(context.Context, string, *wecom.CLIAuthorization) bool
+	// /member find uses a fresh local probe for /auth contact. Remember only
+	// the denial's deadline, never the keyword, result or authorization URL.
+	searchUntil map[string]time.Time
+	cancel      context.CancelFunc
+	display     func(context.Context, []byte, chan<- bool)
+	verify      func(context.Context, string, *wecom.CLIAuthorization) bool
 }
 
 func (g *grantState) reset() {
@@ -40,8 +43,28 @@ func (g *grantState) reset() {
 		p.expiry.Stop()
 	}
 	g.pending = nil
+	g.searchUntil = nil
 	if g.cancel != nil {
 		g.cancel()
+	}
+}
+
+func (b *Bot) noteSearchGrant(cfg *config.Config, bot string, until time.Time) {
+	g := &b.grants
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if b.config() != cfg {
+		return
+	}
+	if until.IsZero() {
+		delete(g.searchUntil, bot)
+		return
+	}
+	if g.searchUntil == nil {
+		g.searchUntil = make(map[string]time.Time)
+	}
+	if until.After(g.searchUntil[bot]) {
+		g.searchUntil[bot] = until
 	}
 }
 
@@ -114,7 +137,7 @@ func (g *grantState) selectService(bot, service string, contact bool) (grantKey,
 				options = append(options, k.service)
 			}
 		}
-		options = grantServices(options, contact)
+		options = grantServices(options, contact || time.Now().Before(g.searchUntil[bot]))
 		if len(options) > 1 {
 			return grantKey{}, "有多项待授权，请在请求产生后 5 分钟内选择一项发送。\n/auth " + strings.Join(options, "\n/auth ")
 		}
@@ -173,7 +196,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 	cfg := b.config()
 	bin := cfg.Access.WeComCLI
 	if bin == "" {
-		return "尚未配置 access.wecom_cli，未发起授权。请在本机管理中心选 8，再选 configure 第 10 项配置企微工具。保存后重载或重启。"
+		return "尚未配置 access.wecom_cli，未发起授权。请在本机管理中心选 8 配置企微工具，或使用 configure 第 10 项。保存后重载或重启。"
 	}
 	g := &b.grants
 	g.mu.Lock()
@@ -228,6 +251,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 		}
 		_, err := lookup(check, bin, msg.UserID, msg.UserID)
 		if err == nil {
+			b.noteSearchGrant(cfg, msg.BotName, time.Time{})
 			b.positions.mu.Lock()
 			if b.positions.cfg == cfg {
 				b.positions.needsGrant = false
@@ -272,7 +296,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 	case ok := <-ready:
 		if ok && b.config() == cfg && b.IsAdmin(msg.UserID) {
 			g.forget(key, pending.grant)
-			return "已在运行机器人的电脑上显示企微 " + service + " 授权二维码。请用企业微信扫码并核对权限。不会自动重做原操作。"
+			return "已在运行机器人的电脑上显示企微 " + service + " 授权二维码。请用企业微信扫码并核对权限。不会自动重做原操作。若未扫码就关窗，请先核实执行状态，再重新查询。"
 		}
 	case <-ctx.Done():
 	case <-time.After(6 * time.Second):

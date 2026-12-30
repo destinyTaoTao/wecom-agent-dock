@@ -113,16 +113,16 @@ func (b *BotConfig) loadCredentials(dir string) error {
 		return nil
 	}
 	if b.BotID != "" || b.BotSecret != "" {
-		return errors.New("choose credentials_file or inline bot_id/bot_secret, not both")
+		return errors.New("credentials_file 与内联 bot_id/bot_secret 只能选一种")
 	}
 	f, err := os.Open(b.CredentialsPath(dir))
 	if err != nil {
-		return errors.New("cannot open credentials_file")
+		return errors.New("无法打开 credentials_file，请核对文件路径和权限")
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, 65537))
 	if err != nil || len(raw) > 65536 {
-		return errors.New("cannot read credentials_file (64 KiB max)")
+		return errors.New("无法读取 credentials_file，文件上限 64 KiB")
 	}
 	var pair struct {
 		ID     string `yaml:"bot_id"`
@@ -131,7 +131,7 @@ func (b *BotConfig) loadCredentials(dir string) error {
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if dec.Decode(&pair) != nil || dec.Decode(&struct{}{}) != io.EOF || strings.TrimSpace(pair.ID) == "" || strings.TrimSpace(pair.Secret) == "" {
-		return errors.New("credentials_file must contain exactly bot_id and bot_secret")
+		return errors.New("credentials_file 请仅填写非空 bot_id 和 bot_secret")
 	}
 	b.BotID, b.BotSecret = pair.ID, pair.Secret
 	return nil

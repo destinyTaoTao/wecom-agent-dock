@@ -13,7 +13,7 @@ import (
 )
 
 func TestListChangesPreserveOtherTurns(t *testing.T) {
-	for _, revoke := range []string{"/allow alice", "/deny bob"} {
+	for _, revoke := range []string{"/allow alice", "/deny bob", "/allow remove bob"} {
 		t.Run(revoke, func(t *testing.T) {
 			testcli.Isolate(t, t.TempDir())
 			ready := make(chan string, 4)
@@ -34,6 +34,10 @@ func TestListChangesPreserveOtherTurns(t *testing.T) {
 			send := chatCommandSender(t, b, tr)
 			admin := func(s string) string { return send("group", "admin1", s) }
 			admin("/init")
+			if revoke == "/allow remove bob" {
+				admin("/allow alice")
+				admin("/allow bob")
+			}
 			admin("/deny carol")
 			start := func(who, question string) <-chan string {
 				done := make(chan string, 1)

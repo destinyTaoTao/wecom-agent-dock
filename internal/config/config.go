@@ -302,7 +302,7 @@ func Load(path string) (*Config, error) {
 	cfg.LoadedFiles = FileRevisions{Config: revision, Credentials: cfg.credentialRevision(filepath.Dir(path))}
 	for i := range cfg.Bots {
 		if err := cfg.Bots[i].loadCredentials(filepath.Dir(path)); err != nil {
-			return nil, fmt.Errorf("config: bots[%d]: %w", i, err)
+			return nil, fmt.Errorf("机器人 #%d 的凭据异常，%w。请在管理中心选 4 → 2 核对或恢复凭据", i+1, err)
 		}
 	}
 	return cfg, nil
@@ -337,7 +337,7 @@ func Parse(raw []byte) (*Config, error) {
 	}
 	for i, bot := range cfg.Bots {
 		if strings.TrimSpace(bot.DefaultAgent) != "" && NormalizeAgent(bot.DefaultAgent) == "" {
-			return nil, fmt.Errorf("config: bots[%d] has unknown default_agent", i)
+			return nil, fmt.Errorf("机器人 #%d 的 default_agent 无效，请核对引擎名称", i+1)
 		}
 	}
 	cfg.ApplyDefaults()
@@ -736,7 +736,7 @@ func (c *Config) validateForRun(pendingRepair map[int]bool) error {
 		}
 	}
 	if len(c.Bots) == 0 {
-		return errors.New("config: at least one bot entry is required under 'bots'")
+		return errors.New("配置中 bots 至少需要一个机器人")
 	}
 	for name, description := range c.ReadOnlySkills {
 		if !filepath.IsLocal(name) || strings.Trim(name, "abcdefghijklmnopqrstuvwxyz0123456789_-") != "" || strings.TrimSpace(description) == "" {
@@ -769,23 +769,23 @@ func (c *Config) validateForRun(pendingRepair map[int]bool) error {
 	seenID := make(map[string]bool, len(c.Bots))
 	for i, b := range c.Bots {
 		if b.WSURL != "" && !validEndpoint(b.WSURL, "ws") {
-			return fmt.Errorf("config: bots[%d].ws_url 需要 WSS 长连接地址，仅回环地址可使用 WS", i)
+			return fmt.Errorf("机器人 #%d 的 ws_url 需要 WSS 长连接地址，仅回环地址可使用 WS", i+1)
 		}
 		if seenName[b.Name] {
-			return errors.New("config: duplicate bot name")
+			return fmt.Errorf("机器人 #%d 的显示名重复，请在管理中心选 4 → 1 修改", i+1)
 		}
 		seenName[b.Name] = true
 		if pendingRepair[i] {
 			continue
 		}
 		if strings.TrimSpace(b.BotID) == "" || envPattern.MatchString(b.BotID) {
-			return fmt.Errorf("config: bots[%d] (%s) missing bot_id", i, b.Name)
+			return fmt.Errorf("机器人 #%d 未填写 bot_id 或环境变量未生效，请核对配置来源", i+1)
 		}
 		if strings.TrimSpace(b.BotSecret) == "" || envPattern.MatchString(b.BotSecret) {
-			return fmt.Errorf("config: bots[%d] (%s) missing bot_secret", i, b.Name)
+			return fmt.Errorf("机器人 #%d 未填写 bot_secret 或环境变量未生效，请核对配置来源", i+1)
 		}
 		if seenID[b.BotID] {
-			return fmt.Errorf("config: duplicate bot_id at bots[%d]", i)
+			return fmt.Errorf("机器人 #%d 的 bot_id 重复，请在管理中心选 4 → 2 核对凭据", i+1)
 		}
 		seenID[b.BotID] = true
 	}

@@ -164,23 +164,24 @@ type MediaAttachment struct {
 }
 
 type IncomingMessage struct {
-	media      []mediaRef
-	release    func()
-	BotName    string
-	BotID      string
-	MsgID      string
-	ChatID     string // internal conversation key; use ReplyCtx for delivery
-	ChatType   string // "single" or "group"
-	UserID     string
-	Text       string
-	RawText    string
-	QuoteText  string
-	HasQuote   bool
-	FromVoice  bool
-	CreateTime int64
-	Images     []MediaAttachment
-	Files      []MediaAttachment
-	ReplyCtx   ReplyContext
+	media       []mediaRef
+	release     func()
+	BotName     string
+	BotID       string
+	MsgID       string
+	ChatID      string // internal conversation key; use ReplyCtx for delivery
+	ChatType    string // "single" or "group"
+	UserID      string
+	Text        string
+	RawText     string
+	MentionOnly bool // group text containing only the bot mention
+	QuoteText   string
+	HasQuote    bool
+	FromVoice   bool
+	CreateTime  int64
+	Images      []MediaAttachment
+	Files       []MediaAttachment
+	ReplyCtx    ReplyContext
 }
 
 type FeedbackEvent struct {

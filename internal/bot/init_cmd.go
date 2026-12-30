@@ -16,9 +16,10 @@ import (
 )
 
 type initProjectEntry struct {
-	alias  string
-	repo   string
-	branch string
+	alias      string
+	repo       string
+	branch     string
+	positional bool
 }
 
 type structuredInitSpec struct {
@@ -298,6 +299,9 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	branchCount := 0
 	seen := make(projectBranches)
 	for _, p := range spec.projects {
+		if p.positional && (environmentNote(p.branch) || environmentKey(cfg, p.branch) != "") {
+			return fmt.Sprintf("无法确定 `%[2]s` 是分支还是环境，未修改群配置。分支请写 `projects: %[1]s@%[2]s`，环境请写 `projects: %[1]s` 并另起一行写 `env: %[2]s`。", p.alias, p.branch)
+		}
 		if p.branch != "" {
 			if !validInitBranch(p.branch) {
 				return "❌ 分支名不明确或格式有误，请使用 repo@branch。未修改群配置。"
@@ -324,6 +328,8 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		update.prior.Env != "" && seen.keepsRepositories(update.prior.Projects) {
 		spec.envRaw = update.prior.Env
 	}
+	profileOnly := update == nil && spec.agentRaw != "" && len(spec.projects) == 0 && spec.roleRaw == "" &&
+		spec.envRaw == "" && spec.iteration == "" && spec.requirements == "" && len(spec.documents) == 0 && spec.background == ""
 	var detectedEnv string
 	if spec.envRaw != "" {
 		el := strings.ToLower(strings.TrimSpace(spec.envRaw))
@@ -455,6 +461,13 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		reply := b.handleToggleCommand(msg, true)
 		room.mu.Unlock()
 		return reply + " 原有项目和背景已保留。"
+	}
+	// Editing just the engine in an open room must not clear the bindings,
+	// reset the environment or rewrite CONTEXT.md.
+	if profileOnly && g.Enabled {
+		reply := b.commitSelection(cfg, msg, g, selection)
+		room.mu.Unlock()
+		return reply + " 原有项目、背景和环境已保留。"
 	}
 	previous := projects(g)
 	prior := contextRevision(cfg, g, b.ws.ReadContext(msg.ChatID))
