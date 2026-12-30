@@ -211,6 +211,45 @@ func TestModelAdminDMProbeUsesActualPermissions(t *testing.T) {
 	}
 }
 
+func TestCheckScopesSeparatesAdminMemberAndGroup(t *testing.T) {
+	home := t.TempDir()
+	testcli.Isolate(t, home)
+	cfg := config.DefaultConfig()
+	cfg.Agents = fixtureAgents(t, home)
+	cfg.Agents.Codex.SandboxMode, cfg.Agents.Claude.PermissionMode = "read-only", "dontAsk"
+	cfg.GroupMode = "native-full"
+	eng := NewEngine(cfg.Agents, PoolOptions{})
+	defer eng.Close()
+	for _, policy := range []string{"admin_only", "open"} {
+		cfg.DMPolicy = policy
+		checks := eng.CheckScopes(t.Context(), cfg)
+		if len(checks) != 3 {
+			t.Fatal("missing adapter")
+		}
+		for _, c := range checks {
+			name := c.Group.Name
+			if c.Group.Available != (name != "opencode") || c.AdminDM.Available != (name == "opencode") {
+				t.Fatalf("wrong native or DM probe for %s: %+v", name, c)
+			}
+			if c.MemberDM == nil != (policy == "admin_only") || c.MemberDM != nil && c.MemberDM.Available {
+				t.Fatalf("wrong member DM probe for %s", name)
+			}
+			if c.ReadyForDefault() != (name != "opencode" && policy == "admin_only") {
+				t.Fatalf("incorrect default eligibility: %+v", c)
+			}
+			if name == "codex" && !strings.Contains(c.AdminDM.Hint(), "--config") ||
+				name == "claude" && !strings.Contains(c.AdminDM.Hint(), "--permission-mode") ||
+				name == "opencode" && !strings.Contains(c.Group.Hint(), "不支持") {
+				t.Fatalf("missing role-specific explanation: %+v", c)
+			}
+		}
+	}
+	st := CheckBinaryVersion(t.Context(), "uninstalled", filepath.Join(home, "absent-secret.exe"))
+	if !strings.Contains(st.Hint(), "PATH") || strings.Contains(st.Hint(), "absent-secret") {
+		t.Fatal("missing CLI explanation leaked a local path or lost the recovery step")
+	}
+}
+
 func TestDraftCLIIsolation(t *testing.T) {
 	home := t.TempDir()
 	testcli.Isolate(t, home)

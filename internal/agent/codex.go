@@ -64,7 +64,7 @@ func (a *CodexAdapter) Check(ctx context.Context) CheckStatus {
 
 func (a *CodexAdapter) checkScoped(ctx context.Context, st CheckStatus) CheckStatus {
 	cfg := a.getConfig()
-	common := profileFlags(cfg.Model, cfg.Effort, "--config", "--strict-config", "--ignore-rules", "--disable", "--json")
+	common := profileFlags(cfg.Model, cfg.Effort, "--config", "--strict-config", "--ignore-rules", "--disable", "--json", "--skip-git-repo-check")
 	st = checkFlags(ctx, st, "exec", append(common, "--no-subagents")...)
 	return checkFlags(ctx, st, "exec resume", common...)
 }

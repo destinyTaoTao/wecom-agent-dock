@@ -120,6 +120,43 @@ func TestModelIndependentOverridesAndDraft(t *testing.T) {
 	}
 }
 
+func TestModelQueriesAndRepeatedSelectionPreserveOverrides(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, a, send := draftHarness(t, nil, func(agent.TurnRequest) string { return "ok" })
+	admin := func(cmd string) string { return send("admin1", cmd) }
+	admin("/init")
+	admin("/agent claude vendor/route low")
+	before, _ := b.store.GetGroup("draft")
+	for _, cmd := range []string{"/model list", "/model HELP", "/effort list", "/effort help", "/agent help", "/agent claude", "/claude"} {
+		got := admin(cmd)
+		if !strings.Contains(got, "claude") || strings.Contains(got, "切换为") {
+			t.Fatalf("%s unexpectedly changed group or failed: %s", cmd, got)
+		}
+		g, err := b.store.GetGroup("draft")
+		if err != nil || g.Epoch != before.Epoch || g.Model != "vendor/route" || g.Effort != "low" {
+			t.Fatalf("query modified the selection: %s", cmd)
+		}
+	}
+	send("member", "验证当前模型")
+	if calls := a.snapshotCalls(); len(calls) != 1 || calls[0].Model != "vendor/route" || calls[0].Effort != "low" {
+		t.Fatal("query changed the dispatched model")
+	}
+	for _, tc := range []struct{ cmd, model, effort string }{
+		{"/model set list", "list", "low"},
+		{"/model set help", "help", "low"},
+		{"/model set --help", "help", "low"},
+		{"/agent claude other", "other", "low"},
+		{"/agent claude default", "", "low"},
+		{"/agent claude other default", "other", ""},
+	} {
+		got := admin(tc.cmd)
+		g, err := b.store.GetGroup("draft")
+		if err != nil || g.Model != tc.model || g.Effort != tc.effort {
+			t.Fatalf("wrong selection after %s: %s", tc.cmd, got)
+		}
+	}
+}
+
 func TestModelFailureSafeGuidance(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	for _, tc := range []struct{ err, want string }{

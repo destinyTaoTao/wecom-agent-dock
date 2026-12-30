@@ -217,6 +217,33 @@ func TestWizardShortConfirmationDoesNotExtendToOtherPermissionChanges(t *testing
 	}
 }
 
+func TestWizardRetryAfterInstallingAgent(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	w, out := newTestWizard(t, wizardLines("", "retry", "", "", "", "", "", t.TempDir(), "", "pair", "sample-id", "sample-secret", "y"))
+	attempts := 0
+	w.detect = func(_ context.Context, cfg *config.Config) []agent.CheckStatus {
+		attempts++
+		return []agent.CheckStatus{{Name: "codex", Available: attempts > 1, Error: "private-cli-error"}}
+	}
+	if err := w.run(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil || cfg.GroupMode != "native-full" || len(cfg.Admins) != 0 || strings.Contains(out.String(), "private-cli-error") {
+		t.Fatal("retry changed mode, exposed diagnostics or disabled pairing")
+	}
+	for _, s := range []string{"codex --version", "claude --version", "opencode --version", "https://", "完整昵称"} {
+		if !strings.Contains(out.String(), s) {
+			t.Errorf("missing guidance: %s", s)
+		}
+	}
+	w, _ = newTestWizard(t, wizardLines("id:pair"))
+	if ids, err := w.setupAdmin(nil); err != nil || len(ids) != 1 || ids[0] != "pair" {
+		t.Fatal("literal user ID was not accepted")
+	}
+}
+
 func TestWizardOpenCodeOnlyRetriesInControlledMode(t *testing.T) {
 	home := t.TempDir()
 	testcli.Isolate(t, home)

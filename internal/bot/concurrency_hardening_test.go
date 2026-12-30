@@ -383,6 +383,9 @@ logging:
 	if !strings.Contains(summary, "OpenCode：`anthropic/claude-sonnet`") {
 		t.Fatalf("ReloadConfig summary missing OpenCode model: %q", summary)
 	}
+	if got := b.StatusSnapshot(); got["restart_required"] != false || got["loaded_files"] != b.config().LoadedFiles {
+		t.Fatal("hot reload did not update management status")
+	}
 	if strings.Contains(summary, "需重启生效") {
 		t.Fatalf("hot-only reload should not emit restart warning: %q", summary)
 	}
@@ -453,6 +456,9 @@ logging:
 	}
 	if strings.Contains(summary2, "max_warm_sessions") || strings.Contains(summary2, "warm_idle_minutes") {
 		t.Fatalf("warm pool options should hot-reload without restart note:\n%s", summary2)
+	}
+	if b.StatusSnapshot()["restart_required"] != true {
+		t.Fatal("restart-only changes must remain visible in management")
 	}
 	curCfg := b.config()
 	if curCfg.Concurrency.MaxWarmSessions != 8 || curCfg.Concurrency.WarmIdleMinutes != 30 {

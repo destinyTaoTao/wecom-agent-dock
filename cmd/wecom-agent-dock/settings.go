@@ -42,7 +42,7 @@ func (w *setupWizard) availableAgents(cfg *config.Config) []string {
 		case cfg.NativeGroupMode() != "" && !eng.Capabilities(check.Name).SupportsNativeGroup:
 			fmt.Fprintf(w.out, "  -  %s  不支持原生群\n", check.Name)
 		case !check.Available:
-			fmt.Fprintf(w.out, "  -  %s  未安装或缺少必要参数\n", check.Name)
+			fmt.Fprintf(w.out, "  -  %s  %s\n", check.Name, check.Hint())
 		default:
 			available = append(available, check.Name)
 			fmt.Fprintf(w.out, "  %d. %s  可用\n", len(available), check.Name)
@@ -253,6 +253,15 @@ func (w *setupWizard) summary(path string, cfg *config.Config) {
 }
 
 func (w *setupWizard) confirm(cfg, prior *config.Config) error {
+	err := w.confirmSave(cfg, prior, false)
+	if errors.Is(err, errWizardBack) {
+		return errors.New("已取消，未保存配置。")
+	}
+	return err
+}
+
+func (w *setupWizard) confirmEdit(cfg, prior *config.Config) error {
+	fmt.Fprintln(w.out, "输入 back 返回编辑，回车取消。")
 	return w.confirmSave(cfg, prior, false)
 }
 
@@ -296,10 +305,13 @@ func (w *setupWizard) confirmSave(cfg, prior *config.Config, firstSetup bool) er
 		if word != "" && s == word || (word == "" || initialFull) && slices.Contains([]string{"y", "yes", "是", "确认"}, strings.ToLower(s)) {
 			return nil
 		}
-		if !firstSetup || slices.Contains([]string{"", "n", "no", "q", "cancel", "否", "取消"}, strings.ToLower(s)) {
+		if strings.EqualFold(s, "back") {
+			return errWizardBack
+		}
+		if slices.Contains([]string{"", "n", "no", "q", "cancel", "否", "取消"}, strings.ToLower(s)) {
 			return errors.New("已取消，未保存配置。")
 		}
-		fmt.Fprintln(w.out, "未识别确认输入，已保留本轮设置。输入 1 到 4 修改对应步骤，回车取消。")
+		fmt.Fprintln(w.out, "未识别确认输入，已保留本轮设置。请按提示重新确认，回车取消。")
 	}
 }
 
@@ -402,6 +414,13 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 						fmt.Fprintln(w.out, "尚未保存，已保留本轮修改。请继续调整或输入 q 取消。")
 						continue
 					}
+					w.reviewSettings(path, next, prior)
+					if err := w.confirmEdit(next, prior); errors.Is(err, errWizardBack) {
+						fmt.Fprintln(w.out, "已保留本轮修改，请继续调整。")
+						continue
+					} else if err != nil {
+						return err
+					}
 				}
 				break
 			}
@@ -470,6 +489,10 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 			if err := w.checkAgentSettings(prior, next, before); err != nil {
 				return fmt.Errorf("%w 未保存。", err)
 			}
+			w.reviewSettings(path, next, prior)
+			if err := w.confirm(next, prior); err != nil {
+				return err
+			}
 			break
 		}
 		if previous.GroupMode != next.GroupMode || previous.DMPolicy != next.DMPolicy {
@@ -481,14 +504,6 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 	if len(changes) == 0 {
 		fmt.Fprintln(w.out, "未修改配置。")
 		return nil
-	}
-	fmt.Fprintln(w.out, "\n请核对修改后的设置")
-	w.summary(path, next)
-	if next.Agents.Claude.UseModelSettings && !prior.Agents.Claude.UseModelSettings {
-		fmt.Fprintln(w.out, "启用后，受控 Claude 会在运行时读取 ~/.claude/settings.json 中允许的模型、服务地址和认证环境变量。请核实服务与账号，密钥不会写入机器人配置。")
-	}
-	if err := w.confirm(next, prior); err != nil {
-		return err
 	}
 	if err := editConfigFile(path, before, changes); err != nil {
 		return err
@@ -503,6 +518,14 @@ func (w *setupWizard) settings(path, action string, args []string) error {
 		fmt.Fprintln(w.out, "已有绑定保留。运行 projects 重新扫描，或重载后发送 /project scan。")
 	}
 	return nil
+}
+
+func (w *setupWizard) reviewSettings(path string, next, prior *config.Config) {
+	fmt.Fprintln(w.out, "\n请核对修改后的设置")
+	w.summary(path, next)
+	if next.Agents.Claude.UseModelSettings && !prior.Agents.Claude.UseModelSettings {
+		fmt.Fprintln(w.out, "启用后，受控 Claude 会在运行时读取 ~/.claude/settings.json 中允许的模型、服务地址和认证环境变量。请核实服务与账号，密钥不会写入机器人配置。")
+	}
 }
 
 func settingValue(cfg *config.Config, key, s string) (any, error) {

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -260,47 +261,62 @@ func cmdCheck(args []string) int {
 	if mode := cfg.NativeGroupMode(); mode != "" {
 		fmt.Println("[WARN]", mode.Notice())
 	}
-	checks := eng.CheckForConfig(context.Background(), cfg)
-	available := map[string]bool{}
-	for _, c := range checks {
-		caps := eng.Capabilities(c.Name)
-		warmLabel := "one-shot"
-		if mode := cfg.NativeGroupMode(); mode != "" {
-			if caps.SupportsNativeGroup {
-				warmLabel = "native"
-			} else {
-				warmLabel = "DM only"
-			}
-		} else if caps.PersistentSession {
-			warmLabel = "warm-pool"
-		}
-		if c.Available {
-			available[c.Name] = true
-			fmt.Printf("[OK]   Agent %-8s [%-9s] %s  (%s)\n", c.Name, warmLabel, c.Version, c.Resolved)
-		} else {
-			fmt.Printf("[MISS] Agent %-8s 不可用: %s\n", c.Name, c.Error)
-		}
-	}
-	for _, warn := range append(agent.ScopedWarnings(cfg, available), agent.QueryWarnings(cfg)...) {
+	checks := eng.CheckScopes(context.Background(), cfg)
+	defaults, scoped := reportAgentChecks(os.Stdout, checks, cfg.NativeGroupMode() != "")
+	for _, warn := range append(agent.ScopedWarnings(cfg, scoped), agent.QueryWarnings(cfg)...) {
 		fmt.Println("[WARN]", warn)
 	}
-	if warn := windowsCodexIsolationWarning(runtime.GOOS, cfg, available); warn != "" {
+	if warn := windowsCodexIsolationWarning(runtime.GOOS, cfg, scoped); warn != "" {
 		fmt.Println(warn)
 	}
 
 	fmt.Println(strings.Repeat("-", 56))
-	if len(available) == 0 {
-		fmt.Println("结果：未检测到可用 Agent CLI，请至少安装 codex / claude / opencode 之一。")
-		return 1
-	}
 	for i, bc := range cfg.Bots {
-		if !available[bc.DefaultAgent] {
-			fmt.Printf("[FAIL] bots[%d] 默认引擎 %s 不可用。请安装或修改 default_agent。\n", i, bc.DefaultAgent)
+		if !defaults[bc.DefaultAgent] {
+			fmt.Printf("[FAIL] 机器人 #%d 的默认引擎 %s 不满足群聊或已开放的成员私聊要求。请按上方提示检查 CLI 或修改默认引擎。\n", i+1, bc.DefaultAgent)
 			return 1
 		}
 	}
-	fmt.Printf("结果：%d/%d 个 Agent CLI 通过本机检查。尚未验证企微连接、模型登录和外部工具权限。\n", len(available), len(checks))
+	fmt.Printf("结果：默认引擎通过本机检查，%d/%d 个引擎可设为默认。尚未验证企微连接、模型登录和外部工具权限。\n", len(defaults), len(checks))
 	return 0
+}
+
+// A wrapper may print arbitrary text, including configuration, to --version.
+// Keep only a recognizable version number in the interactive report.
+var cliVersion = regexp.MustCompile(`(?i)^(?:codex-cli |claude |opencode )?v?([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?:\s|$)`)
+
+func reportAgentChecks(out io.Writer, checks []agent.ScopeChecks, native bool) (defaults, scoped map[string]bool) {
+	defaults, scoped = map[string]bool{}, map[string]bool{}
+	for _, c := range checks {
+		name := c.Group.Name
+		member := "未开放"
+		if c.MemberDM != nil {
+			member = c.MemberDM.Hint()
+		}
+		memberOK := c.MemberDM != nil && c.MemberDM.Available
+		if !native && c.Group.Available || memberOK {
+			scoped[name] = true
+		}
+		if c.ReadyForDefault() {
+			defaults[name] = true
+		}
+		label := "[MISS]"
+		if c.Group.Available || c.AdminDM.Available || memberOK {
+			label = "[OK]"
+		}
+		release := ""
+		for _, raw := range []string{c.Group.Version, c.AdminDM.Version} {
+			if v := cliVersion.FindStringSubmatch(raw); v != nil {
+				release = v[1]
+				break
+			}
+		}
+		fmt.Fprintf(out, "%-6s Agent %-8s %-9s 群聊 %s · 管理员私聊 %s · 成员私聊 %s\n", label, name, release, c.Group.Hint(), c.AdminDM.Hint(), member)
+		if c.Group.Available && !c.AdminDM.Available {
+			fmt.Fprintln(out, "[WARN] 该引擎暂不可用于管理员私聊问答，/pair、/whoami 等管理命令仍可用。")
+		}
+	}
+	return defaults, scoped
 }
 
 func checkAdmission(out io.Writer, cfg *config.Config, paired []string) {

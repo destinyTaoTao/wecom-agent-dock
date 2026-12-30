@@ -25,6 +25,7 @@ func checkFlags(ctx context.Context, st CheckStatus, command string, flags ...st
 	if err != nil {
 		st.Available = false
 		st.Error = "无法读取 " + strings.Join(args, " ") + "，请检查 CLI 安装与版本。"
+		st.hint = st.Error
 		return st
 	}
 	return checkHelpText(st, command, text, flags...)
@@ -40,6 +41,7 @@ func checkHelpText(st CheckStatus, command, text string, flags ...string) CheckS
 		if !slices.Contains(words, flag) {
 			st.Available = false
 			st.Error = "CLI 帮助中缺少 " + strings.TrimSpace(command+" "+flag) + "，请核对版本。"
+			st.hint = st.Error
 			break
 		}
 	}
@@ -115,7 +117,7 @@ func (a *ClaudeAdapter) checkNative(ctx context.Context, mode config.NativeMode,
 	cfg := a.getConfig()
 	st := CheckBinaryVersion(ctx, a.Name(), cfg.Binary)
 	if scopedDM {
-		st = a.checkScoped(ctx, st)
+		st = a.checkScoped(ctx, st, false, true)
 	}
 	flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--resume", "--include-partial-messages", "--output-format", "--verbose")
 	if mode == config.NativeFull {

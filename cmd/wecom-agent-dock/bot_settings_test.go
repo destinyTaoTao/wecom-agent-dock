@@ -260,6 +260,73 @@ func TestBotSettingsEntryPoints(t *testing.T) {
 	}
 }
 
+func TestBotSettingsAdminPreviewAndBack(t *testing.T) {
+	path, file := botFixture(t)
+	before := bytes.Replace(botRead(t, path), []byte("# shared"), []byte(
+		"  - name: wildcard\r\n    allow_from: ['*']\r\n    bot_id: second-id\r\n    bot_secret: second-token\r\n"+
+			"  - name: open\r\n    bot_id: third-id\r\n    bot_secret: third-token\r\n# shared"), 1)
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	creds := botRead(t, file)
+	w, out := newTestWizard(t, wizardLines("4", "preview-only", "back", "user", "y"))
+	if err := w.manageBots(path); err != nil {
+		t.Fatal(err)
+	}
+	first, last, ok := strings.Cut(out.String(), "确认保存")
+	if !ok || !strings.Contains(first, "准入 2/3") || !strings.Contains(first, "#1 受 allow_from 限制") ||
+		!strings.Contains(first, "#2 可用") || !strings.Contains(first, "#3 可用") || !strings.Contains(last, "准入 3/3") {
+		t.Fatal("preview should reflect the selected user and each bot before consent")
+	}
+	cfg, err := config.Load(path)
+	if err != nil || !slices.Equal(cfg.Admins, []string{"private-owner", "user"}) || !slices.Equal(cfg.Bots[0].AllowFrom, []string{"user"}) ||
+		!bytes.Equal(creds, botRead(t, file)) || strings.Contains(out.String(), "preview-only") || strings.Contains(out.String(), "second-token") {
+		t.Fatal("admin retry exposed data, changed credentials or expanded access")
+	}
+}
+
+func TestBotSettingsAdminNoAdmission(t *testing.T) {
+	path, _ := botFixture(t)
+	before := botRead(t, path)
+	w, out := newTestWizard(t, wizardLines("4", "private-user", "n"))
+	if err := w.manageBots(path); err == nil || !bytes.Equal(before, botRead(t, path)) {
+		t.Fatal("cancelled admin change was applied")
+	}
+	s, _, _ := strings.Cut(out.String(), "确认保存")
+	if !strings.Contains(s, "准入 0/1") || !strings.Contains(s, "无法通过任何机器人") || strings.Contains(s, "private-user") {
+		t.Fatal("missing actionable warning before saving an unreachable administrator")
+	}
+}
+
+func TestBotSettingsCredentialBackKeepsDraftUntilIDChanges(t *testing.T) {
+	path, _ := botFixture(t)
+	cfg := manageFixture(t, path, "3", "second", "fake-new-id", "draft-secret", "back", "", "", "fake-new-secret", "y")
+	if len(cfg.Bots) != 2 || cfg.Bots[1].BotID != "fake-new-id" || cfg.Bots[1].BotSecret != "fake-new-secret" || cfg.Bots[1].Name != "second" {
+		t.Fatal("addition lost the draft or published an unconfirmed bot")
+	}
+	if dirs, err := os.ReadDir(filepath.Join(filepath.Dir(path), "secrets")); err != nil || len(dirs) != 1 {
+		t.Fatal("created extra files while returning to the draft")
+	}
+	old := botRead(t, cfg.Bots[1].CredentialsFile)
+	w, out := newTestWizard(t, wizardLines("2", "2", "draft-id", "draft-secret", "back", "replacement", "", "new-secret", "n"))
+	if err := w.manageBots(path); err == nil || !strings.Contains(out.String(), "Bot Secret 不能为空") ||
+		strings.Contains(out.String(), "draft-") || !bytes.Equal(old, botRead(t, cfg.Bots[1].CredentialsFile)) {
+		t.Fatal("rotation reused a secret after an identity change or persisted a cancelled draft")
+	}
+}
+
+func TestBotSettingsMixedLines(t *testing.T) {
+	path, _ := botFixture(t)
+	raw := append(botRead(t, path), []byte("# extra line\n")...)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, _ := newTestWizard(t, wizardLines("2"))
+	if !errors.Is(w.manageBots(path), errMixedLineEndings) || !bytes.Equal(raw, botRead(t, path)) {
+		t.Fatal("mixed line endings require an actionable error without modifying configuration")
+	}
+}
+
 func TestBotSettingsRejectSharedCredential(t *testing.T) {
 	for _, tc := range []string{"hardlink", "shared", "locked"} {
 		t.Run(tc, func(t *testing.T) {

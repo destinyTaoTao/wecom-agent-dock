@@ -16,7 +16,7 @@
 
 ### 1. 准备账号
 
-1. 用将来运行机器人的系统账号安装并登录一种 Agent CLI，在终端先问一个简单问题。指定分支或查看提交历史时还需要 Git。
+1. 用将来运行机器人的系统账号安装并登录 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)、[Claude Code](https://code.claude.com/docs/zh-CN/quickstart) 或 [OpenCode v2](https://opencode.ai/docs/)，在终端先问一个简单问题。指定分支或查看提交历史时还需要 Git。
 2. 在企业微信进入 **工作台 → 智能机器人 → 创建机器人 → 手动创建 → API 模式创建**，选择 **使用长连接**。将可见范围限制到试用成员，保存 Bot ID 和 Secret。[创建步骤](docs/GETTING_STARTED.md#企业微信与-cli)
 3. 在电脑上新建一个空文件夹，作为首次试用的代码目录。请把凭据留在本机，勿发到聊天中。
 
@@ -37,7 +37,9 @@
 > [!WARNING]
 > **同一实例的所有群共用群权限。** `native-full` 请求跳过 CLI 审批和 Codex 沙箱，获准提问的成员可能以运行账号的权限写入本机和远端。请只向完全信任的成员开放。代码目录不能限制原生工具。
 
-选择已登录的 Agent。模型和思考强度留空就沿用 CLI 默认值，也能输入 `#序号` 选择本机候选模型或手填第三方模型 ID。视角选 `dev`，代码目录选刚才的空文件夹，留空会自动扫描常用开发目录。填写 Bot ID 和 Secret，管理员 UserID 不清楚可以留空。
+- 选择已登录的 Agent。没检测到时可按向导中的链接安装，输入 `retry` 重试，或用 `back` 重选权限。
+- 模型和思考强度回车沿用 CLI 默认值。输入 `1` 或 `#1` 选第一个本机候选，也能手填第三方模型 ID。纯数字 ID 如 `1` 请填 `id 1`。
+- 视角选 `dev`，代码目录选刚才的空文件夹，留空会自动扫描常用开发目录。机器人显示名建议填企微中的完整昵称，保留空格。填入 Bot ID 和 Secret，不清楚管理员 UserID 可以留空。
 
 输入 `back` 返回上一项，核对时输入 `1` 到 `4` 可以直接改对应步骤。沿用仅管理员私聊，核对权限后输入 `y` 保存，回车取消。确认词输错可重试。启动后保持窗口打开。[查看五步向导](docs/GETTING_STARTED.md#安装向导)
 
@@ -52,7 +54,7 @@
 | 谁能在群里提问 | 管理员怎么开群 |
 | --- | --- |
 | 个人或全员可信的小群 | 发送 `/init`。未设置群名单时，通过机器人准入的群成员都能提问 |
-| 只开放给指定成员 | 先让成员私聊 `/whoami` 核对 UserID。针对每位成员发 `/allow userid`，用 `/allow list` 核对名单，最后发 `/init`。名单只限制提问，群内答案对全群可见 |
+| 只开放给指定成员 | 先让成员私聊 `/whoami` 核对 UserID。把 `/allow <UserID>` 中的 `<UserID>` 换成对方的账号，逐人添加，用 `/allow list` 核对名单，最后发 `/init`。名单只限制提问，群内答案对全群可见 |
 
 看到“初始化完成”后，请同一位有权限的成员分别 @ 机器人发送下面两条消息。
 
@@ -72,7 +74,7 @@
 
 ### 设置好以后
 
-日常双击 **`manage.cmd` 或 `manage.command`** 打开本机管理中心。按回车刷新状态，`3` 自检后重启，`6` 调模型，`7` → `4` 改项目目录。某个机器人离线时，选 `11` 对照编号查原因，凭据有误可在 `4` → `2` 更新。[管理中心与更新](docs/GETTING_STARTED.md#运行目录和更新)
+日常双击 **`manage.cmd` 或 `manage.command`** 打开本机管理中心，按回车刷新状态、管理员人数和待处理提示。`6` → `9` 调模型，`7` → `4` 改项目目录。选 `9` 分别检查群聊和两类私聊的 CLI 支持情况。普通设置可由管理员发 `/reload`，需重启时等任务归零后选 `3`。某个机器人离线时，选 `11` 对照编号查原因，凭据有误可在 `4` → `2` 更新。[管理中心与更新](docs/GETTING_STARTED.md#运行目录和更新)
 
 习惯用终端时，在解压目录运行 `.\wecom-agent-dock.exe configure`（macOS 用 `./wecom-agent-dock configure`）。**下表序号属于 `configure` 菜单。**
 
@@ -102,6 +104,8 @@
 /project add payments@dev
 /project list
 ```
+
+分支用 `@` 指定，环境用 `env` 指定。例如 `/init orders@uat` 绑定分支，`/init orders env uat` 则使用本地目录并指定环境。遇到 `/init orders uat` 这样的歧义写法，机器人会提示你选一种，不改群设置。单发 `/init` 会保留此前设置的环境、名单、视角和引擎。
 
 看到订单的两个分支和支付的一个分支后，由同一成员依次提问。
 
@@ -133,11 +137,11 @@
 | --- | --- |
 | 追问、换话题 | 直接追问。`/new 帮我看支付回调` 或 `/新问题 帮我看支付回调` 另起话题并立即提问，单发 `/new` 或 `/reset` 只重置自己的会话 |
 | 看状态和权限 | `/help` 查看常用命令，管理员用 `/help all` 展开。`/status` 可能展示工作目录，`/whoami` 会展示身份标识 |
-| 管理员确认谁能提问 | `/allow list` 查看本群名单。第一次 `/allow userid` 会限制名单外的普通成员提问。仅解禁用 `/unblock userid`。清空名单先发 `/allow all` 核对影响，再按提示确认 |
+| 管理员确认谁能提问 | `/allow list` 查看名单。首次使用 `/allow <UserID>` 会开启白名单。恢复白名单成员用 `/allow <UserID>`，只解除黑名单用 `/unblock <UserID>`。清空名单先发 `/allow all` 核对影响 |
 | 长任务、取消 | `/long 对比两个分支并列出回归用例`、`/stop` |
 | 补发、续查 | 单独发文字 `/last` 取回最近保存的答案，收到续接提示时单发 `/continue` 或 `继续` |
 | 查群资料 | `/doc` 看文档，`/faq` 看已核实的结论 |
-| 管理员调整群设置 | `/agent list` 看可用引擎，`/agent claude` 切换引擎，`/model` 和 `/effort` 查模型和强度，`/role qa` 改为测试视角，`/env` 查看默认环境 |
+| 管理员调整群设置 | `/agent list`、`/model list`、`/effort list` 只查询。`/agent claude` 切换引擎，重选同一引擎保留模型和强度。`/role qa` 改为测试视角，`/status` 查看群视角和本人视角，`/env` 查看默认环境 |
 
 **`/model` 只改当前引擎的模型。** 先发 `/agent list` 核对引擎。使用 Claude Code 时先发 `/agent claude`，再发 `/model sonnet`。使用 Codex 时可发 `/agent codex`，再用 `/model` 加本机可用的模型 ID。单改强度发 `/effort high`。指定模型或强度会固定当前引擎，`/agent default` 恢复全部跟随。[模型与思考强度](docs/GETTING_STARTED.md#模型与思考强度) · [企微工具扫码](docs/GETTING_STARTED.md#通讯录和扫码)
 

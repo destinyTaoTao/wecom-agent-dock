@@ -66,12 +66,19 @@ func (a *ClaudeAdapter) Capabilities() Capabilities {
 }
 
 func (a *ClaudeAdapter) Check(ctx context.Context) CheckStatus {
-	return a.checkScoped(ctx, CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary))
+	return a.checkScoped(ctx, CheckBinaryVersion(ctx, a.Name(), a.getConfig().Binary), false, true)
 }
 
-func (a *ClaudeAdapter) checkScoped(ctx context.Context, st CheckStatus) CheckStatus {
+func (a *ClaudeAdapter) checkScoped(ctx context.Context, st CheckStatus, trusted, restricted bool) CheckStatus {
 	cfg := a.getConfig()
-	flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--tools", "--strict-mcp-config", "--setting-sources", "--restricted", "--disable-slash-commands", "--permission-prompts", "--exclude-dynamic-system-prompt-sections")
+	flags := profileFlags(cfg.Model, cfg.Effort, "--effort", "--tools", "--strict-mcp-config", "--permission-mode", "--permission-prompts",
+		"--exclude-dynamic-system-prompt-sections", "--resume", "--output-format", "--include-partial-messages", "--verbose", "--no-chrome")
+	if trusted {
+		flags = append(flags, "--setting-sources", "--settings")
+	}
+	if restricted {
+		flags = append(flags, "--restricted", "--disable-slash-commands")
+	}
 	return checkFlags(ctx, st, "", flags...)
 }
 

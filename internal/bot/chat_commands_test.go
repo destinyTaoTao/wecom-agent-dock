@@ -170,6 +170,60 @@ func TestChatAuthHelpTracksConfiguration(t *testing.T) {
 	}
 }
 
+func TestChatStatusMatchesPersonalPerspectiveAndPermissions(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) { c.GroupMode = "native-full" })
+	send := chatCommandSender(t, b, tr)
+	send("group", "admin1", "/init\n视角：dev\n背景："+strings.Repeat("核对退款流程。", 120))
+	send("single", "admin1", "/member alice qa")
+	got := send("group", "alice", "/status")
+	if !strings.Contains(got, "群默认视角：`dev`") || !strings.Contains(got, "你的当前视角：`qa`") ||
+		!strings.Contains(got, "截断") || strings.Contains(got, "/context show") {
+		t.Errorf("incorrect member status: %s", got)
+	}
+	if got := send("group", "admin1", "/status"); !strings.Contains(got, "/context show") || !strings.Contains(got, "你的当前视角：`dev`") {
+		t.Errorf("incorrect admin status: %s", got)
+	}
+	send("group", "alice", "核对订单")
+	if calls := a.snapshotCalls(); len(calls) != 1 || calls[0].PromptInput.Role != "qa" {
+		t.Fatal("member status differs from prompt")
+	}
+}
+
+func TestChatRestoreGuidanceReflectsFinalAdmission(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, _, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+		c.Bots[0].AllowFrom = []string{"admin1", "alice", "bob", "all", "list"}
+	})
+	send := chatCommandSender(t, b, tr)
+	admin := func(text string) string { return send("group", "admin1", text) }
+	admin("/init")
+	check := func(cmd, want string) {
+		t.Helper()
+		if reply := admin(cmd); !strings.Contains(reply, want) {
+			t.Errorf("%s should say %q: %s", cmd, want, reply)
+		}
+	}
+	check("/deny alice", "/unblock alice")
+	check("/unblock alice", "现在可以提问")
+	check("/unblock other", "allow_from")
+	admin("/allow alice")
+	admin("/allow bob")
+	check("/deny alice", "/allow alice")
+	check("/deny alice", "/allow alice")
+	check("/unblock alice", "仍不能提问")
+	check("/unblock alice", "/allow alice")
+	if got := send("group", "alice", "测试"); !strings.Contains(got, "未向你开放") {
+		t.Fatal(got)
+	}
+	check("/deny id:all", "/allow id:all")
+	check("/deny id:list", "/allow id:list")
+	admin("/off")
+	check("/unblock alice", "/allow alice")
+	admin("/allow all confirm")
+	check("/unblock alice", "/on")
+}
+
 func TestChatUnblockAndOpeningScope(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	b, _, tr := newScenarioHarness(t, nil, func(c *config.Config) {

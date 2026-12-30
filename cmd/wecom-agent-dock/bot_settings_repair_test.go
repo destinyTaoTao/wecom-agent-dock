@@ -122,3 +122,113 @@ func TestCredentialRepairPathBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialRepairSeveralMissing(t *testing.T) {
+	path, first := botFixture(t)
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(filepath.Dir(path), "second.yaml")
+	before := bytes.Replace(botRead(t, path), []byte("# shared"), []byte(
+		"  - name: other\r\n    credentials_file: second.yaml\r\n"+
+			"  - name: online\r\n    bot_id: used-id\r\n    bot_secret: existing-token\r\n# shared"), 1)
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		index, id string
+		wantOK    bool
+	}{
+		{"2", "used-id", false},
+		{"2", "new-bot", true},
+		{"1", "new-bot", false},
+		{"1", "new-owner", true},
+	} {
+		w, out := newTestWizard(t, wizardLines("2", "#"+tc.index, tc.id, "new-secret", "y"))
+		err := w.manageBots(path)
+		if (err == nil) != tc.wantOK {
+			t.Fatalf("repair #%s want success=%v: %v", tc.index, tc.wantOK, err)
+		}
+		if !bytes.Equal(before, botRead(t, path)) || strings.Contains(out.String(), "new-secret") || strings.Contains(out.String(), tc.id) {
+			t.Fatal("recovery changed configuration or exposed credentials")
+		}
+		if tc.index == "2" && tc.wantOK {
+			if !strings.Contains(out.String(), "仍缺少 #1") || !strings.Contains(out.String(), "4 → 2") || strings.Contains(out.String(), "运行 check 后重启") {
+				t.Fatal("partial repair needs an accurate next step")
+			}
+			if _, err := config.Load(path); err == nil {
+				t.Fatal("runtime accepted an incomplete configuration")
+			}
+		}
+		if !tc.wantOK {
+			name := first
+			if tc.index == "2" {
+				name = second
+			}
+			if _, err := os.Lstat(name); !os.IsNotExist(err) {
+				t.Fatal("duplicate identity left a new credential")
+			}
+		}
+	}
+	cfg, err := config.Load(path)
+	if err != nil || cfg.ValidateForRun() != nil || cfg.Bots[0].BotID != "new-owner" || cfg.Bots[1].BotID != "new-bot" {
+		t.Fatal("restored credentials were not usable")
+	}
+}
+
+func TestCredentialRepairSiblingAppeared(t *testing.T) {
+	path, first := botFixture(t)
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	second := filepath.Join(filepath.Dir(path), "second.yaml")
+	before := bytes.Replace(botRead(t, path), []byte("# shared"), []byte(
+		"  - name: other\r\n    credentials_file: second.yaml\r\n# shared"), 1)
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	incoming := []byte("bot_id: sibling\nbot_secret: sibling-secret\n")
+	w, _ := newTestWizard(t, wizardLines("2", "1", "restored", "new-secret", "y"))
+	w.secret = func() (string, error) {
+		w.secret = w.line
+		if err := os.WriteFile(second, incoming, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return w.line()
+	}
+	if err := w.manageBots(path); err == nil || !bytes.Equal(incoming, botRead(t, second)) || !bytes.Equal(before, botRead(t, path)) {
+		t.Fatal("failed to notice changed sibling or touched an unrelated file")
+	}
+	if _, err := os.Lstat(first); !os.IsNotExist(err) {
+		t.Fatal("unexpected state left a partial repair behind")
+	}
+}
+
+func TestCredentialRepairRejectsAmbiguousOrInvalidSibling(t *testing.T) {
+	for _, other := range []string{
+		"credentials_file: ./primary.yaml",
+		"credentials_file: second.yaml\r\n    bot_id: conflict",
+		"credentials_file: second.yaml\r\n    ws_url: http://example.invalid",
+		"credentials_file: malformed.yaml",
+	} {
+		path, first := botFixture(t)
+		if err := os.Remove(first); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(filepath.Dir(path), "malformed.yaml"), []byte("bot_id: broken"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		before := bytes.Replace(botRead(t, path), []byte("# shared"), []byte(
+			"  - name: other\r\n    "+other+"\r\n  - name: missing\r\n    credentials_file: third.yaml\r\n# shared"), 1)
+		if err := os.WriteFile(path, before, 0600); err != nil {
+			t.Fatal(err)
+		}
+		w, _ := newTestWizard(t, wizardLines("2", "1", "new-id", "new-secret", "y"))
+		if err := w.manageBots(path); err == nil {
+			t.Fatal("accepted ambiguous or malformed sibling")
+		}
+		if _, err := os.Lstat(first); !os.IsNotExist(err) {
+			t.Fatal("left an invalid credential in place")
+		}
+	}
+}

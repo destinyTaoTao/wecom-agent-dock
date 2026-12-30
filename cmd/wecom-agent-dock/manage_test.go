@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
 
 func TestManageStatusBindsConfig(t *testing.T) {
@@ -40,6 +42,82 @@ func TestManageStatusBindsConfig(t *testing.T) {
 	cfg.Observability.HealthAddr = "example.invalid:80"
 	if !strings.Contains(managementStatus(path, cfg), "未确认") {
 		t.Fatal("unexpected endpoint")
+	}
+}
+
+func TestManageShowsOnlyPendingActions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cred := filepath.Join(dir, "sample.yaml")
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(cred, "bot_id: demo-id\nbot_secret: old-secret\n")
+	raw := "data_dir: " + filepath.ToSlash(dir) + "\nbots:\n  - name: main\n    credentials_file: sample.yaml\n"
+	write(path, raw)
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(restart bool, want, avoid string) {
+		t.Helper()
+		live, err := config.Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"instance": instanceID(path, dir), "bots": map[string]bool{"main": true},
+				"loaded_files": loaded.LoadedFiles, "restart_required": restart,
+			})
+		}))
+		defer s.Close()
+		live.Observability.HealthAddr = strings.TrimPrefix(s.URL, "http://")
+		got := managementStatus(path, live)
+		if !strings.Contains(got, want) || strings.Contains(got, avoid) || strings.Contains(got, "secret") || strings.Contains(got, "vendor/") {
+			t.Fatalf("incorrect action: %s", got)
+		}
+	}
+	check(false, "在线 1/1", "待处理")
+	write(path, raw+"agents:\n  codex:\n    model: vendor/other\n")
+	check(false, "/reload", "需重启")
+	loaded, err = config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(false, "在线 1/1", "待处理")
+	check(true, "需重启", "/reload")
+	write(cred, "bot_id: demo-id\nbot_secret: replacement-secret\n")
+	check(false, "凭据文件", "/reload")
+}
+
+func TestManagementAdminCountsAreReadOnly(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	path := filepath.Join(cfg.DataDir, "bot.db")
+	if !strings.Contains(managementAdmins(cfg), "未确认") {
+		t.Fatal("missing database must not be reported as zero")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("dashboard created a database")
+	}
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if !strings.Contains(managementAdmins(cfg), "/pair") {
+		t.Fatal("missing pairing guidance")
+	}
+	cfg.Admins = []string{"private-id"}
+	if err := db.SetKV(pairedAdminsKey, `["private-id2"]`); err != nil {
+		t.Fatal(err)
+	}
+	if got := managementAdmins(cfg); got != "静态 1 人 · 配对 1 人" {
+		t.Fatal("unexpected admin counts or disclosure")
 	}
 }
 

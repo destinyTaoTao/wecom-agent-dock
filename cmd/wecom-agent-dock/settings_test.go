@@ -87,6 +87,43 @@ func TestSettingsShowAndChange(t *testing.T) {
 	}
 }
 
+func TestConfigureReviewRetainsDraft(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	raw := []byte("default_role: dev # keep\nsync:\n  ttl_minutes: 5\nbots:\n  - name: main\n    bot_id: sample-id\n    bot_secret: sample-secret\n")
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{"2\nqa\n\nyy\n\n", "2\nqa\n\nback\nq\n"} {
+		w, _ := newTestWizard(t, input)
+		if err := w.settings(path, "configure", nil); err == nil || !bytes.Equal(botRead(t, path), raw) {
+			t.Fatal("canceled draft was saved")
+		}
+	}
+	w, out := newTestWizard(t, wizardLines("2", "qa", "", "yy", "back", "5", "18", "", "y"))
+	if err := w.settings(path, "configure", nil); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.LoadPolicy(path)
+	if err != nil || c.DefaultRole != "qa" || c.Sync.TTLMinutes != 18 || !strings.Contains(out.String(), "未识别确认输入") || !bytes.Contains(botRead(t, path), []byte("# keep")) {
+		t.Fatal("review lost edits or comment")
+	}
+}
+
+func TestSettingsExplainMixedLineEndings(t *testing.T) {
+	for _, eol := range []string{"\r\n", "\n", "\n# mixed\r\n"} {
+		input := []byte("default_role: dev" + eol + "admins: []" + eol)
+		_, err := editConfigYAML(input, map[string]any{"default_role": "qa"})
+		if strings.Contains(eol, "mixed") {
+			if err == nil || !strings.Contains(err.Error(), "CRLF") || !strings.Contains(err.Error(), "LF") {
+				t.Fatalf("no actionable line ending hint: %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestConfigurePermissionAndAgent(t *testing.T) {
 	home := t.TempDir()
 	testcli.Isolate(t, home)

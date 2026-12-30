@@ -39,6 +39,7 @@ type Bot struct {
 	credentialFilter   *replyCredentials
 	cfg                *config.Config
 	cfgPath            string
+	restartRequired    bool              // guarded by cfgMu, includes changes not applied by /reload
 	knownMCPBearerEnvs map[string]string // normalized env var name -> canonical name (names only, never values)
 	projectIndex       projectCatalog
 	store              *store.Store
@@ -269,6 +270,7 @@ func (b *Bot) reloadConfig(actor, botName string) (string, error) {
 	b.recordMCPBearerEnvsLocked(b.cfg.ReadOnlyMCPBearerEnvVars())
 	b.recordMCPBearerEnvsLocked(fresh.ReadOnlyMCPBearerEnvVars())
 	b.cfg = fresh
+	b.restartRequired = len(notes) > 0
 	b.liveBots = nextLiveBots
 	checks := make([]*activeAccess, 0, len(b.accessChecks))
 	for check := range b.accessChecks {
@@ -538,16 +540,20 @@ func (b *Bot) Healthy() bool {
 
 // StatusSnapshot returns structured runtime metrics for the loopback /status endpoint.
 func (b *Bot) StatusSnapshot() map[string]any {
-	cfg := b.config()
+	b.cfgMu.RLock()
+	cfg, restart := b.cfg, b.restartRequired
+	b.cfgMu.RUnlock()
 	bots := make(map[string]bool, len(b.clients))
 	for _, c := range b.clients {
 		bots[c.Name()] = c.Connected()
 	}
 	snap := b.sched.Stats("")
 	out := map[string]any{
-		"bots":          bots,
-		"default_agent": cfg.DefaultAgent,
-		"group_mode":    cfg.GroupMode,
+		"bots":             bots,
+		"loaded_files":     cfg.LoadedFiles,
+		"restart_required": restart,
+		"default_agent":    cfg.DefaultAgent,
+		"group_mode":       cfg.GroupMode,
 		"scheduler": map[string]int{
 			"active_global": snap.ActiveGlobal,
 			"queued_global": snap.QueuedGlobal,

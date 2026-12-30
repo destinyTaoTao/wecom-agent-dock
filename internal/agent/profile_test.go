@@ -40,6 +40,25 @@ func TestRegisteredAgentIsSelectable(t *testing.T) {
 	}
 }
 
+func TestSelectionPreservesOnlyFieldsOfSameAdapter(t *testing.T) {
+	e := NewEngine(config.DefaultConfig().Agents, PoolOptions{})
+	defer e.Close()
+	before := Selection{Agent: "claude", Model: "vendor/special", Effort: "max"}
+	for cmd, want := range map[string]Selection{
+		"claude":                     before,
+		"claude other":               {Agent: "claude", Model: "other", Effort: "max"},
+		"claude default":             {Agent: "claude", Effort: "max"},
+		"claude default default":     {Agent: "claude"},
+		"codex":                      {Agent: "codex"},
+		"opencode vendor/route#fast": {Agent: "opencode", Model: "vendor/route#fast"},
+		"default":                    {},
+	} {
+		if got, err := e.ParseSelectionFor(cmd, before); err != nil || got != want {
+			t.Errorf("%s: got %+v %v", cmd, got, err)
+		}
+	}
+}
+
 func TestCheckConfiguredProfileFlags(t *testing.T) {
 	st := CheckStatus{Available: true}
 	base := profileFlags("", "", "--effort", "--tools")

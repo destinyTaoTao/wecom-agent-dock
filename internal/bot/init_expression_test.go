@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,10 +9,125 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/testcli"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 )
+
+func TestInitDisambiguatesEnvironmentAndBranch(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+	orders := initTestGitRepo(t, "main", "main")
+	runGitCmd(t, orders, "branch", "uat")
+	runGitCmd(t, orders, "branch", "dev")
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+		c.GroupMode = "native-full"
+		c.Repos = map[string]string{"orders": orders}
+	})
+	send := chatCommandSender(t, b, tr)
+	admin := func(text string) string { return send("group", "admin1", text) }
+	if reply := admin("/help all"); !strings.Contains(reply, "/init orders@main") || strings.Contains(reply, "/init orders main") {
+		t.Errorf("ambiguous help: %s", reply)
+	}
+	if got := admin("/init orders@main env SIT8"); !strings.Contains(got, "初始化完成") {
+		t.Fatal(got)
+	}
+	before, _ := b.store.GetGroup("room")
+	text := b.ws.ReadContext("room")
+	for _, arg := range []string{"uat", "dev", "SIT3", "uat SIT3", "dev\n核对订单"} {
+		name, _ := splitFirstToken(arg)
+		got := admin("/init orders " + arg)
+		if !strings.Contains(got, "/init orders@"+name) || !strings.Contains(got, "/init orders env "+name) || !strings.Contains(got, "未修改") {
+			t.Errorf("missing disambiguation for %s: %s", name, got)
+		}
+		after, err := b.store.GetGroup("room")
+		if err != nil || !reflect.DeepEqual(before, after) || b.ws.ReadContext("room") != text {
+			t.Errorf("ambiguous %s replaced group settings: %v", name, err)
+		}
+	}
+	for _, tc := range []struct{ cmd, branch, env string }{
+		{"/init orders@uat", "uat", ""},
+		{"/init orders env uat", "", "uat"},
+		{"/init orders@dev", "dev", ""},
+		{"/init orders env dev", "", "sit6"},
+	} {
+		reply := admin(tc.cmd)
+		g, err := b.store.GetGroup("room")
+		if err != nil || g == nil || g.RepoAlias != "orders" || g.Branch != tc.branch || g.DefaultEnv != tc.env || !strings.Contains(reply, "初始化完成") {
+			t.Errorf("wrong binding after %s: %s (%v)", tc.cmd, reply, err)
+		}
+	}
+	if len(a.snapshotCalls()) != 0 {
+		t.Fatal("deterministic binding called agent")
+	}
+}
+
+func TestInitDetectsConcurrentProfileEdit(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, a, tr := newScenarioHarness(t, nil)
+	send := chatCommandSender(t, b, tr)
+	send("group", "admin1", "/init")
+	send("group", "admin1", "/agent claude vendor/demo low")
+	probe := gatedModelCheck{a, make(chan struct{}), make(chan struct{})}
+	b.engine.Register(probe)
+	b.engine.Register(&scenarioAdapter{name: "codex"})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	msg := &wecom.IncomingMessage{BotName: "main", ChatType: "group", ChatID: "room", UserID: "admin1"}
+	done := make(chan string, 1)
+	go func() { done <- b.handleInitCommand(ctx, msg, "引擎：claude\n背景：过时的设置") }()
+	select {
+	case <-probe.started:
+	case <-ctx.Done():
+		t.Fatal("profile check did not start")
+	}
+	send("group", "admin1", "/agent codex")
+	close(probe.resume)
+	select {
+	case got := <-done:
+		if !strings.Contains(got, "变化") {
+			t.Fatal(got)
+		}
+	case <-ctx.Done():
+		t.Fatal("initialization did not return")
+	}
+	g, err := b.store.GetGroup("room")
+	if err != nil || g == nil || g.Agent != "codex" || g.Model != "" || strings.Contains(b.ws.ReadContext("room"), "过时的设置") {
+		t.Fatal("stale init overwrote current selection")
+	}
+}
+
+func TestInitPreservesPreconfiguredSettingsAndSameAgentProfile(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, _, tr := newScenarioHarness(t, nil, func(c *config.Config) { c.GroupMode = "native-full" })
+	send := chatCommandSender(t, b, tr)
+	admin := func(text string) string { return send("group", "admin1", text) }
+	for _, cmd := range []string{"/env SIT8", "/role qa", "/model vendor/demo", "/effort low", "/allow alice", "/deny bob"} {
+		admin(cmd)
+	}
+	got := admin("/init")
+	g, err := b.store.GetGroup("room")
+	if err != nil || g == nil || !g.Enabled || g.DefaultEnv != "sit8" || g.Role != "qa" || g.Model != "vendor/demo" || g.Effort != "low" ||
+		!g.Allowlist || !slices.Equal(g.AllowedUsers, []string{"alice"}) || !slices.Equal(g.BlockedUsers, []string{"bob"}) ||
+		!strings.Contains(got, "SIT8") || !strings.Contains(strings.ToUpper(b.ws.ReadContext("room")), "SIT8") {
+		t.Errorf("bare init changed preconfigured settings: %s (%v)", got, err)
+	}
+	for _, tc := range []struct{ raw, model, effort string }{
+		{"claude", "vendor/demo", "low"},
+		{"claude default", "", "low"},
+		{"claude other/route default", "other/route", ""},
+		{"default", "", ""},
+	} {
+		reply := admin("/init\n引擎：" + tc.raw + "\n背景：验收")
+		g, err := b.store.GetGroup("room")
+		if err != nil || g == nil || g.Model != tc.model || g.Effort != tc.effort || !strings.Contains(reply, "初始化完成") {
+			t.Errorf("wrong profile after %q: %s (%v)", tc.raw, reply, err)
+		}
+	}
+}
 
 func TestInitMultiBranchFormsApplyDirectly(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())

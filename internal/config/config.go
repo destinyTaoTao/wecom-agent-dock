@@ -54,6 +54,7 @@ type ReadOnlyServer struct {
 	Scopes        []string `yaml:"scopes"` // optional environment/context keywords (empty = always mounted in restricted mode)
 }
 type Config struct {
+	LoadedFiles                 FileRevisions             `yaml:"-" json:"-"`
 	RepoPatterns                []string                  `yaml:"repo_patterns"`
 	Access                      AccessConfig              `yaml:"access"`
 	TrustedLarkTables           string                    `yaml:"trusted_lark_tables"`
@@ -293,10 +294,12 @@ func LoadPolicy(path string) (*Config, error) {
 }
 
 func Load(path string) (*Config, error) {
+	revision := fileRevision(path)
 	cfg, err := LoadPolicy(path)
 	if err != nil {
 		return nil, err
 	}
+	cfg.LoadedFiles = FileRevisions{Config: revision, Credentials: cfg.credentialRevision(filepath.Dir(path))}
 	for i := range cfg.Bots {
 		if err := cfg.Bots[i].loadCredentials(filepath.Dir(path)); err != nil {
 			return nil, fmt.Errorf("config: bots[%d]: %w", i, err)
@@ -662,6 +665,10 @@ func ScopeIndex(haystackLower, tokenLower string) int {
 }
 
 func (c *Config) ValidateForRun() error {
+	return c.validateForRun(nil)
+}
+
+func (c *Config) validateForRun(pendingRepair map[int]bool) error {
 	if err := c.Agents.validateModels(); err != nil {
 		return err
 	}
@@ -764,16 +771,19 @@ func (c *Config) ValidateForRun() error {
 		if b.WSURL != "" && !validEndpoint(b.WSURL, "ws") {
 			return fmt.Errorf("config: bots[%d].ws_url 需要 WSS 长连接地址，仅回环地址可使用 WS", i)
 		}
+		if seenName[b.Name] {
+			return errors.New("config: duplicate bot name")
+		}
+		seenName[b.Name] = true
+		if pendingRepair[i] {
+			continue
+		}
 		if strings.TrimSpace(b.BotID) == "" || envPattern.MatchString(b.BotID) {
 			return fmt.Errorf("config: bots[%d] (%s) missing bot_id", i, b.Name)
 		}
 		if strings.TrimSpace(b.BotSecret) == "" || envPattern.MatchString(b.BotSecret) {
 			return fmt.Errorf("config: bots[%d] (%s) missing bot_secret", i, b.Name)
 		}
-		if seenName[b.Name] {
-			return errors.New("config: duplicate bot name")
-		}
-		seenName[b.Name] = true
 		if seenID[b.BotID] {
 			return fmt.Errorf("config: duplicate bot_id at bots[%d]", i)
 		}

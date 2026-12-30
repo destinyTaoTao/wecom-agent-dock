@@ -639,10 +639,7 @@ func (b *Bot) executeTurn(
 	if scopedDiscovery {
 		meta.Discovery = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(sortedRelated, "\x00"))))
 	}
-	role := g.Role
-	if access.role == "dev" || access.role == "qa" || access.role == "pm" {
-		role = access.role
-	}
+	role := access.perspective(g.Role)
 	refsHash := fmt.Sprintf("%x", sha256.Sum256([]byte(g.RepoAlias+refs+"\x00"+strings.Join(projectNames, "\x00")+"\x00"+strings.Join(projectSummaries, "\x00"))))[:16]
 	curBaseHash := workspaceKey + ":" + role + ":" + ctxBundle.Hash
 	curHash := curBaseHash + ":" + refsHash

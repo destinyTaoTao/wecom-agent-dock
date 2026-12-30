@@ -119,6 +119,17 @@ type CheckStatus struct {
 	Resolved  string `json:"resolved,omitempty"`
 	Version   string `json:"version,omitempty"`
 	Error     string `json:"error,omitempty"`
+	hint      string // Only trusted, adapter-owned explanations. Never include CLI output.
+}
+
+func (s CheckStatus) Hint() string {
+	if s.Available {
+		return "可用"
+	}
+	if s.hint != "" {
+		return s.hint
+	}
+	return "不可用，请核对 CLI 安装与版本"
 }
 
 type PoolStats struct {

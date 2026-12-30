@@ -41,6 +41,7 @@ func CheckBinaryVersion(ctx context.Context, name, binary string) CheckStatus {
 	st := CheckStatus{Name: name, Binary: binary}
 	exe, prefix, err := ResolveCommand(binary)
 	if err != nil {
+		st.hint = "未安装或无法定位，请检查 PATH 和程序路径"
 		st.Error = err.Error()
 		return st
 	}
@@ -59,6 +60,7 @@ func CheckBinaryVersion(ctx context.Context, name, binary string) CheckStatus {
 	err = subprocess.Run(cctx, cmd)
 	out := sanitizeDiagnosticText(buf.String(), 512)
 	if err != nil {
+		st.hint = "无法执行 --version，请检查 CLI 安装和权限"
 		st.Error = out
 		if st.Error == "" {
 			st.Error = err.Error()

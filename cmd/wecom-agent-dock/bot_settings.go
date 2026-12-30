@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,15 @@ func (w *setupWizard) manageBots(path string) error {
 
 // Keep the same operation numbers in the focused and full menus.
 func (w *setupWizard) botMenu(path, choice string) error {
+	for {
+		err := w.editBot(path, choice)
+		if !errors.Is(err, errWizardBack) {
+			return err
+		}
+	}
+}
+
+func (w *setupWizard) editBot(path, choice string) error {
 	before, err := os.ReadFile(path)
 	if err != nil {
 		return errors.New("无法读取配置，首次安装请运行 setup。")
@@ -29,16 +39,27 @@ func (w *setupWizard) botMenu(path, choice string) error {
 		return errors.New("未找到有效的机器人配置，请先用 check 核对。")
 	}
 	section, err := readBotSection(before, "bots")
-	if err != nil || len(section.list.Content) != len(cfg.Bots) {
+	if err != nil {
+		return err
+	}
+	if len(section.list.Content) != len(cfg.Bots) {
 		return errEditYAML
 	}
 	fmt.Fprintf(w.out, "本机机器人管理 · %s\n所有机器人共享管理员、群模式 %s 和数据目录。静态管理员 %d 人，配对管理员单独保存。\n", path, cfg.GroupMode, len(cfg.Admins))
+	var missing []int
 	for i, entry := range section.list.Content {
 		label := cfg.Bots[i].Name
 		if name := botField(entry, "name"); name != nil && strings.Contains(name.Value, "${") {
 			label = "由环境变量指定"
 		}
-		fmt.Fprintf(w.out, "  #%d  %q · %s\n", i+1, label, credentialSource(entry))
+		source := credentialSource(entry)
+		if file := cfg.Bots[i].CredentialsFile; file != "" && !strings.Contains(file, "${") {
+			if _, e := os.Lstat(cfg.Bots[i].CredentialsPath(filepath.Dir(path))); errors.Is(e, os.ErrNotExist) {
+				source += "缺失"
+				missing = append(missing, i)
+			}
+		}
+		fmt.Fprintf(w.out, "  #%d  %q · %s\n", i+1, label, source)
 	}
 	if choice != "5" {
 		fmt.Fprintln(w.out, "1 修改本机显示名   2 更新凭据   3 新增机器人   6 移除机器人")
@@ -71,12 +92,12 @@ func (w *setupWizard) botMenu(path, choice string) error {
 	index := 0
 	if op != "3" && len(cfg.Bots) > 1 {
 		for {
-			fmt.Fprint(w.out, "选择机器人编号，回车取消。 ")
+			fmt.Fprint(w.out, "选择机器人编号（如 1 或 #1），回车取消。 ")
 			s, err := w.line()
 			if err != nil || s == "" || s == "q" {
 				return err
 			}
-			n, err := strconv.Atoi(s)
+			n, err := strconv.Atoi(strings.TrimPrefix(s, "#"))
 			if err == nil && n > 0 && n <= len(cfg.Bots) {
 				index = n - 1
 				break
@@ -91,7 +112,7 @@ func (w *setupWizard) botMenu(path, choice string) error {
 		if field != nil && strings.Contains(field.Value, "${") {
 			return errors.New("显示名引用了环境变量，请在运行账号下更新原变量并重启。")
 		}
-		name, err := w.uniqueBotName(cfg, index)
+		name, err := w.uniqueBotName(cfg, index, cfg.Bots[index].Name)
 		if err != nil {
 			return err
 		}
@@ -112,7 +133,14 @@ func (w *setupWizard) botMenu(path, choice string) error {
 		case "内联字段":
 			return errors.New("请在本机配置的对应 bots 条目中修改 bot_id 和 bot_secret 并重启。也可删除两项后改用独立的 credentials_file。")
 		}
-		err = w.rotateBotCredentials(path, before, cfg, index)
+		pending := slices.DeleteFunc(missing, func(i int) bool { return i == index })
+		if err := w.rotateBotCredentials(path, before, cfg, index, pending); err != nil {
+			return err
+		}
+		if len(pending) > 0 {
+			fmt.Fprintf(w.out, "已重建 #%d 的凭据。仍缺少 %s 的凭据。请继续在管理中心选 4 → 2，按编号逐个恢复。全部完成并通过 check 后再重启。\n", index+1, botNumbers(pending))
+			return nil
+		}
 	case "3":
 		err = w.addBot(path, before, cfg, section)
 	case "6":
@@ -123,7 +151,7 @@ func (w *setupWizard) botMenu(path, choice string) error {
 		fmt.Fprintf(w.out, "仅移除 #%d 的配置条目（含内联字段），重启后停止该连接。独立凭据文件和历史记录会保留。\n", index+1)
 	}
 	if op == "1" || op == "6" {
-		if err := w.confirm(cfg, cfg); err != nil {
+		if err := w.confirmEdit(cfg, cfg); err != nil {
 			return err
 		}
 		err = section.save(path, before)
@@ -135,11 +163,7 @@ func (w *setupWizard) botMenu(path, choice string) error {
 	return nil
 }
 
-func (w *setupWizard) uniqueBotName(cfg *config.Config, index int) (string, error) {
-	fallback := fmt.Sprintf("bot-%d", len(cfg.Bots)+1)
-	if index >= 0 {
-		fallback = cfg.Bots[index].Name
-	}
+func (w *setupWizard) uniqueBotName(cfg *config.Config, index int, fallback string) (string, error) {
 	for {
 		name, err := w.readBotName(fallback)
 		if err != nil {
@@ -158,6 +182,49 @@ func (w *setupWizard) uniqueBotName(cfg *config.Config, index int) (string, erro
 	}
 }
 
+// Keep only freshly entered credentials when revisiting the draft. An ID
+// change invalidates the matching secret, even before anything is saved.
+func (w *setupWizard) credentialDraft(cfg *config.Config, add bool, oldID string) (draft config.BotConfig, err error) {
+	if add {
+		draft.Name = fmt.Sprintf("bot-%d", len(cfg.Bots)+1)
+	}
+	for {
+		if add {
+			draft.Name, err = w.uniqueBotName(cfg, -1, draft.Name)
+			if err != nil {
+				return draft, err
+			}
+		}
+		previous := draft.BotID
+		draft.BotID, err = w.credentialInput("Bot ID", previous)
+		if err != nil {
+			return draft, err
+		}
+		if previous != draft.BotID {
+			draft.BotSecret = ""
+		}
+		draft.BotSecret, err = w.credentialInput("Bot Secret", draft.BotSecret)
+		if err != nil {
+			return draft, err
+		}
+		prior := cfg
+		if add {
+			fmt.Fprintf(w.out, "将新增 %q，使用全局引擎 %s、%s 群模式和 %s 私聊策略。新机器人未设 allow_from，不继承其他机器人的名单。请先限制企微可见范围。\n", draft.Name, cfg.DefaultAgent, cfg.GroupMode, cfg.DMPolicy)
+			prior = nil
+		} else {
+			fmt.Fprintln(w.out, "只更新本机凭据，不修改企微后台，需重启生效。")
+			if oldID != draft.BotID {
+				fmt.Fprintf(w.out, "Bot ID 已变化或无法核对。新身份将沿用本实例的群数据、全局管理员、原 allow_from 准入设置、%s 群模式和 %s 私聊策略。跨组织请取消，改用独立实例和数据目录。\n", cfg.GroupMode, cfg.DMPolicy)
+				prior = nil
+			}
+		}
+		err = w.confirmEdit(cfg, prior)
+		if !errors.Is(err, errWizardBack) {
+			return draft, err
+		}
+	}
+}
+
 func credentialSource(entry *yaml.Node) string {
 	if file := botField(entry, "credentials_file"); file != nil && file.Value != "" {
 		return "独立凭据文件"
@@ -168,6 +235,23 @@ func credentialSource(entry *yaml.Node) string {
 		}
 	}
 	return "内联字段"
+}
+
+func (w *setupWizard) previewAdminAdmission(cfg *config.Config, id string) {
+	var details strings.Builder
+	allowed := 0
+	for i, b := range cfg.Bots {
+		if len(b.AllowFrom) == 0 || slices.Contains(b.AllowFrom, "*") || slices.Contains(b.AllowFrom, id) {
+			allowed++
+			fmt.Fprintf(&details, "  #%d 可用\n", i+1)
+		} else {
+			fmt.Fprintf(&details, "  #%d 受 allow_from 限制\n", i+1)
+		}
+	}
+	fmt.Fprintf(w.out, "机器人准入 %d/%d（按本机配置，仍需企微可见）\n%s", allowed, len(cfg.Bots), details.String())
+	if allowed == 0 {
+		fmt.Fprintln(w.out, "⚠ 该用户目前无法通过任何机器人管理本实例。请核对 UserID 和对应机器人的 allow_from。保存不会修改准入名单。")
+	}
 }
 
 func (w *setupWizard) editStaticAdmin(path string, before []byte, cfg *config.Config, add bool) error {
@@ -193,8 +277,8 @@ func (w *setupWizard) editStaticAdmin(path string, before []byte, cfg *config.Co
 			if i >= 0 {
 				return errors.New("该用户已在静态管理员名单中，未修改。")
 			}
-			section.list.Content = append(section.list.Content, botString(id))
-			fmt.Fprintln(w.out, "将授予该用户所有机器人的管理员权限，请核对刚才输入的 UserID。")
+			fmt.Fprintln(w.out, "将授予该用户实例管理员权限，请核对刚才输入的 UserID。")
+			w.previewAdminAdmission(cfg, id)
 		} else {
 			if i < 0 {
 				return errors.New("该用户不在静态管理员名单中。此操作不管理配对记录。")
@@ -202,17 +286,23 @@ func (w *setupWizard) editStaticAdmin(path string, before []byte, cfg *config.Co
 			if section.list.Content[i].Value != id || slices.ContainsFunc(cfg.Admins[i+1:], matches) {
 				return errors.New("该项由变量控制或重复配置，请直接核对 admins。")
 			}
-			section.list.Content = slices.Delete(section.list.Content, i, i+1)
-			fmt.Fprintln(w.out, "将移除该用户的静态管理员权限。若该用户也已配对，仍有管理员权限。")
-			if len(section.list.Content) == 0 {
+			fmt.Fprintln(w.out, "将移除该用户的静态管理员权限。若该用户也已配对，仍有管理员权限。彻底撤权还需在管理员菜单第 8 项撤销配对。")
+			if len(section.list.Content) == 1 {
 				fmt.Fprintln(w.out, "静态名单将为空。若无配对管理员，请前台重启后在 15 分钟内私聊 /pair 完成配对。")
 			}
 		}
+		fmt.Fprintln(w.out, "不改动配对记录。保存后需由现有管理员 /reload 或重启，撤权可能取消在途请求。")
+		if err := w.confirmEdit(cfg, cfg); errors.Is(err, errWizardBack) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if add {
+			section.list.Content = append(section.list.Content, botString(id))
+		} else {
+			section.list.Content = slices.Delete(section.list.Content, i, i+1)
+		}
 		break
-	}
-	fmt.Fprintln(w.out, "不改动配对记录。保存后需由现有管理员 /reload 或重启，撤权可能取消在途请求。")
-	if err := w.confirm(cfg, cfg); err != nil {
-		return err
 	}
 	if err := section.save(path, before); err != nil {
 		return err

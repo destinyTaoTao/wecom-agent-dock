@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -67,8 +68,46 @@ func FilterBotEnv(env []string) []string {
 	return out
 }
 
-// A credential file contains literal values. Relative paths are anchored to
-// the selected YAML, even when the launcher has a different working directory.
+// CredentialsPath anchors relative paths to the selected YAML's directory,
+// even when the launcher has a different working directory.
+func (b BotConfig) CredentialsPath(dir string) string {
+	path := ExpandHome(b.CredentialsFile)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	return path
+}
+
+// ValidateCredentialRepair is only for local recovery. The caller supplies the
+// other missing files it saw before prompting. Validate every available ID,
+// endpoint and policy without returning a partial config to runtime callers.
+func (c Config) ValidateCredentialRepair(dir string, missing []int) error {
+	c.Bots = slices.Clone(c.Bots)
+	pending := make(map[int]bool, len(missing))
+	for _, i := range missing {
+		if i < 0 || i >= len(c.Bots) {
+			return errors.New("invalid credential index")
+		}
+		b := c.Bots[i]
+		if b.BotID != "" || b.BotSecret != "" || b.CredentialsFile == "" || strings.Contains(b.CredentialsFile, "${") {
+			return errors.New("invalid credential reference")
+		}
+		if _, err := os.Lstat(b.CredentialsPath(dir)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("credential file changed during repair")
+		}
+		pending[i] = true
+	}
+	for i := range c.Bots {
+		if !pending[i] {
+			if err := c.Bots[i].loadCredentials(dir); err != nil {
+				return err
+			}
+		}
+	}
+	return c.validateForRun(pending)
+}
+
+// A credential file contains literal values.
 func (b *BotConfig) loadCredentials(dir string) error {
 	if b.CredentialsFile == "" {
 		return nil
@@ -76,11 +115,7 @@ func (b *BotConfig) loadCredentials(dir string) error {
 	if b.BotID != "" || b.BotSecret != "" {
 		return errors.New("choose credentials_file or inline bot_id/bot_secret, not both")
 	}
-	path := ExpandHome(b.CredentialsFile)
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
-	}
-	f, err := os.Open(path)
+	f, err := os.Open(b.CredentialsPath(dir))
 	if err != nil {
 		return errors.New("cannot open credentials_file")
 	}

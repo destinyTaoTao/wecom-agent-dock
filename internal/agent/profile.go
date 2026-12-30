@@ -20,6 +20,13 @@ type Selection struct {
 }
 
 func (e *Engine) ParseSelection(text string) (Selection, error) {
+	return e.ParseSelectionFor(text, Selection{})
+}
+
+// ParseSelectionFor preserves omitted fields when reselecting the same
+// adapter. Explicit default clears an override. Never copy model IDs or
+// reasoning levels from one provider to another.
+func (e *Engine) ParseSelectionFor(text string, prior Selection) (Selection, error) {
 	fields := strings.Fields(text)
 	reset := func(s string) bool { return strings.EqualFold(s, "default") || s == "默认" }
 	if len(fields) == 1 && reset(fields[0]) {
@@ -33,6 +40,14 @@ func (e *Engine) ParseSelection(text string) (Selection, error) {
 		return Selection{}, errors.New("未识别引擎，请发 /agent list 查看本机可用引擎")
 	}
 	s := Selection{Agent: adapter.Name()}
+	if s.Agent == prior.Agent {
+		if len(fields) < 2 {
+			s.Model = prior.Model
+		}
+		if len(fields) < 3 {
+			s.Effort = prior.Effort
+		}
+	}
 	if len(fields) == 2 && slices.Contains(config.EffortLevels(s.Agent), strings.ToLower(fields[1])) {
 		return Selection{}, fmt.Errorf("第二项是模型名。如需只改当前引擎的强度，请发 `/effort %s`。切换引擎并指定强度请发 `/agent %s default %s`。如需同名模型请明确填写第三项 default", strings.ToLower(fields[1]), s.Agent, strings.ToLower(fields[1]))
 	}

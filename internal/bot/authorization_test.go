@@ -226,7 +226,7 @@ func TestAuthSelectsPendingServiceAndBot(t *testing.T) {
 	}
 	b.grants.mu.Lock()
 	defer b.grants.mu.Unlock()
-	if k, hint := b.grants.selectService("main", ""); hint != "" || k.service != "meeting" || b.grants.pending[k].grant != meeting {
+	if k, hint := b.grants.selectService("main", "", false); hint != "" || k.service != "meeting" || b.grants.pending[k].grant != meeting {
 		t.Fatal("opening doc should not consume the pending meeting grant")
 	}
 }
@@ -245,5 +245,38 @@ func TestAuthLateTurnDoesNotReplaceNewerService(t *testing.T) {
 	defer g.mu.Unlock()
 	if g.pending[key].grant != newer {
 		t.Fatal("old result or its expiry discarded newer authorization")
+	}
+}
+
+func TestAuthContactFallbackAndPendingToolRequireSelection(t *testing.T) {
+	b, _, _ := newScenarioHarness(t, nil, authConfig)
+	defer b.grants.reset()
+	doc := wecom.ParseCLIAuthorization(strings.Replace(authFixture, "contact", "doc", 1))
+	b.positions.lookup = func(context.Context, string, string, string) (string, error) {
+		return "", wecom.ParseCLIAuthorization(authFixture)
+	}
+	b.positions.role(t.Context(), b.cfg, "reader")
+	notice := b.grantNotice(b.cfg, "main", &agent.TurnResult{Grants: map[string]*wecom.CLIAuthorization{"doc": doc}})
+	options := "/auth contact\n/auth doc"
+	if !strings.Contains(notice, options) {
+		t.Fatal("missing contact fallback in tool notice")
+	}
+	var verified, lookedUp bool
+	b.grants.verify = func(context.Context, string, *wecom.CLIAuthorization) bool { verified = true; return false }
+	b.positions.lookup = func(context.Context, string, string, string) (string, error) { lookedUp = true; return "", nil }
+	msg := &wecom.IncomingMessage{BotName: "main", ChatType: "single", UserID: "admin1"}
+	request := func(arg string) string { return b.handleAuthorization(t.Context(), msg, arg, true) }
+	if s := request(""); !strings.Contains(s, options) || verified || lookedUp {
+		t.Fatal("bare /auth must ask for a service without checking or opening any grant")
+	}
+	b.grants.remember("main", map[string]*wecom.CLIAuthorization{"contact": wecom.ParseCLIAuthorization(authFixture)})
+	if s := request(""); strings.Count(s, "/auth contact") != 1 || verified || lookedUp {
+		t.Fatal("contact service was offered more than once")
+	}
+	if s := request("contact"); !strings.Contains(s, "查询正常") || verified || !lookedUp {
+		t.Fatal("explicit directory check did not clear fallback")
+	}
+	if s := request(""); !verified || !strings.Contains(s, "无法确认") {
+		t.Fatal("unambiguous remaining tool was lost")
 	}
 }

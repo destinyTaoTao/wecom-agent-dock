@@ -23,6 +23,15 @@ type memberAccess struct {
 	raw    bool
 }
 
+func (m memberAccess) perspective(fallback string) string {
+	switch m.role {
+	case "dev", "qa", "pm":
+		return m.role
+	default:
+		return fallback
+	}
+}
+
 type positionEntry struct {
 	role  string
 	until time.Time

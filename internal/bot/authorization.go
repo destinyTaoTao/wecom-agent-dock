@@ -85,30 +85,41 @@ func (b *Bot) grantNotice(cfg *config.Config, bot string, res *agent.TurnResult)
 		return b.contactNotice(cfg)
 	}
 	notice := "\n\n企微工具权限不足。"
-	if b.positions.authRequired(cfg) {
+	contact := b.positions.authRequired(cfg)
+	if contact {
 		notice += "通讯录当前使用后备角色。"
-		if !slices.Contains(services, "contact") {
-			services = append(services, "contact")
-		}
+	}
+	services = grantServices(services, contact)
+	return notice + "请管理员在请求产生后 5 分钟内私聊当前机器人，每条命令单独发送。\n/auth " + strings.Join(services, "\n/auth ")
+}
+
+// Directory lookups can require consent independently of tool grants. Group
+// notices only describe the current turn, while an admin can see all pending
+// requests for this bot in private.
+func grantServices(services []string, contact bool) []string {
+	if contact && !slices.Contains(services, "contact") {
+		services = append(services, "contact")
 	}
 	slices.Sort(services)
-	return notice + "请管理员在请求产生后 5 分钟内私聊当前机器人，每条命令单独发送。\n/auth " + strings.Join(services, "\n/auth ")
+	return services
 }
 
 // Called with g.mu held. Only names from failed local tool calls can
 // select a pending capability. Chat input is never used as a URL.
-func (g *grantState) selectService(bot, service string) (grantKey, string) {
+func (g *grantState) selectService(bot, service string, contact bool) (grantKey, string) {
 	if service == "" {
 		var options []string
 		for k, p := range g.pending {
 			if k.bot == bot && p.grant.Valid() {
-				options = append(options, "/auth "+k.service)
-				service = k.service
+				options = append(options, k.service)
 			}
 		}
+		options = grantServices(options, contact)
 		if len(options) > 1 {
-			slices.Sort(options)
-			return grantKey{}, "有多项待授权，请在请求产生后 5 分钟内选择一项发送。\n" + strings.Join(options, "\n")
+			return grantKey{}, "有多项待授权，请在请求产生后 5 分钟内选择一项发送。\n/auth " + strings.Join(options, "\n/auth ")
+		}
+		if len(options) == 1 {
+			service = options[0]
 		}
 	}
 	if service == "" || service == "通讯录" {
@@ -170,7 +181,7 @@ func (b *Bot) handleAuthorization(parent context.Context, msg *wecom.IncomingMes
 		g.mu.Unlock()
 		return "已有授权检查或扫码窗口，请先完成或关闭。"
 	}
-	key, hint := g.selectService(msg.BotName, arg)
+	key, hint := g.selectService(msg.BotName, arg, b.positions.authRequired(cfg))
 	if hint != "" {
 		g.mu.Unlock()
 		return hint

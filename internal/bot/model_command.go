@@ -28,6 +28,11 @@ func (b *Bot) checkGroupSelection(ctx context.Context, cfg *config.Config, msg *
 	}
 	if msg.ChatType != "group" {
 		cfg = nil
+	} else if cfg.DMPolicy != config.DefaultDMPolicy {
+		// A group override cannot select a CLI for any member's DM.
+		group := *cfg
+		group.DMPolicy = config.DefaultDMPolicy
+		cfg = &group
 	}
 	if cfg.NativeGroupMode() != "" && !b.engine.Capabilities(s.Agent).SupportsNativeGroup {
 		return "该引擎不支持原生群模式。发 /agent list 查看可用引擎。未修改群配置。"
@@ -91,14 +96,14 @@ func (b *Bot) handleModelCommand(ctx context.Context, msg *wecom.IncomingMessage
 		return ctx.Err() == nil && cfg == b.config() && b.IsAdmin(msg.UserID) && b.allowBotUser(msg.BotName, msg.UserID)
 	}
 	arg = strings.TrimSpace(arg)
-	if arg == "" || cmd == "/agent" && strings.EqualFold(arg, "list") {
+	if arg == "" || strings.EqualFold(arg, "list") || strings.EqualFold(arg, "help") {
 		status := "当前 AI 引擎 " + describe(prior)
 		if cmd == "/agent" {
 			choices := b.availableEngines(ctx, cfg, msg)
 			if !valid() {
 				return "配置或权限已变化，请重试。"
 			}
-			return status + "\n" + choices + "\n`/agent <引擎> [模型] [强度]` 切换，`/agent default` 恢复跟随。单独修改用 /model 或 /effort。"
+			return status + "\n" + choices + "\n`/agent <引擎> [模型] [强度]` 切换。同一引擎省略的设置保持不变，`/agent default` 恢复跟随。单独修改用 /model 或 /effort。"
 		}
 		profile := agent.ResolveProfile(cfg.Agents, current, prior.Model, prior.Effort)
 		describeField := func(label, override, effective string) string {
@@ -118,16 +123,22 @@ func (b *Bot) handleModelCommand(ctx context.Context, msg *wecom.IncomingMessage
 			}
 			return describeField("思考强度", prior.Effort, profile.Effort) + "\n可选 " + strings.Join(levels, " / ") + "。`/effort default` 恢复配置强度。"
 		}
-		return describeField("模型", prior.Model, profile.Model) + "\n`/model <模型 ID>` 单独修改，`/model default` 恢复配置模型。请勿发送密钥。"
+		return describeField("模型", prior.Model, profile.Model) + "\n`/model <模型 ID>` 单独修改，`/model default` 恢复配置模型。请勿发送密钥。\n候选模型仅在本机管理中心 6 → 9 查看。模型名为 list 或 help 时请用 `/model set list` 或 `/model set help`。"
 	}
 	next := prior
 	if cmd == "/agent" {
-		next, err = b.engine.ParseSelection(arg)
+		next, err = b.engine.ParseSelectionFor(arg, prior)
 		if err != nil {
 			return "❌ " + err.Error()
 		}
 	} else {
-		if strings.EqualFold(arg, "default") || arg == "默认" {
+		fields := strings.Fields(arg)
+		if cmd == "/model" && strings.EqualFold(fields[0], "set") {
+			if len(fields) != 2 {
+				return "用法 `/model set <模型 ID>`，请勿发送密钥。"
+			}
+			arg = fields[1]
+		} else if strings.EqualFold(arg, "default") || arg == "默认" {
 			arg = ""
 		}
 		// Pin a custom profile to its adapter so a future default switch cannot

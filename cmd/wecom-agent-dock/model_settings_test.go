@@ -115,6 +115,28 @@ func installedCodex(_ context.Context, _ *config.Config) []agent.CheckStatus {
 	return []agent.CheckStatus{{Name: "codex", Available: true}}
 }
 
+func TestAgentChecksShowScopedAvailabilityWithoutCLIDiagnostics(t *testing.T) {
+	bad := agent.CheckStatus{Name: "codex", Error: "private-diagnostic", Resolved: "private-path"}
+	ok := agent.CheckStatus{Name: "codex", Available: true, Version: "codex-cli 0.123.0\nprivate-version"}
+	var out bytes.Buffer
+	defaults, scoped := reportAgentChecks(&out, []agent.ScopeChecks{{Group: ok, AdminDM: bad}}, true)
+	if !defaults["codex"] || scoped["codex"] || !strings.Contains(out.String(), "管理员私聊") ||
+		!strings.Contains(out.String(), "成员私聊 未开放") || !strings.Contains(out.String(), "0.123.0") ||
+		strings.Contains(out.String(), "private-") {
+		t.Fatalf("unexpected report: %s", out.String())
+	}
+	out.Reset()
+	defaults, scoped = reportAgentChecks(&out, []agent.ScopeChecks{{Group: ok, AdminDM: ok, MemberDM: &bad}}, true)
+	if defaults["codex"] || scoped["codex"] || !strings.Contains(out.String(), "成员私聊 不可用") || strings.Contains(out.String(), "private-") {
+		t.Fatalf("missing active policy check: %s", out.String())
+	}
+	out.Reset()
+	defaults, scoped = reportAgentChecks(&out, []agent.ScopeChecks{{Group: ok, AdminDM: ok}}, false)
+	if !defaults["codex"] || !scoped["codex"] {
+		t.Fatal("scoped group was omitted from local credential checks")
+	}
+}
+
 func TestConfigureProfilesPreservesSettingsAndReferences(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	path, raw := editFixture(t)
@@ -171,6 +193,23 @@ func TestConfigureProfilesPreservesSettingsAndReferences(t *testing.T) {
 	if err != nil || cfg.Agents.Codex.Model != "synthetic-private" || cfg.Agents.Codex.Effort != "" ||
 		cfg.Agents.Claude.Model != "" || cfg.Agents.Claude.Effort != "max" || cfg.Access.WeComCLI != "" {
 		t.Fatal("default reset changed the wrong overrides")
+	}
+}
+
+func TestModelCandidateNumberAndLiteralID(t *testing.T) {
+	hints := agent.ModelHints{Models: []string{"vendor/demo"}}
+	for _, tc := range []struct{ input, want string }{
+		{"1", "vendor/demo"}, {"#1", "vendor/demo"}, {"id 1", "1"},
+		{"42", "42"}, {"vendor/1", "vendor/1"},
+	} {
+		w, _ := newTestWizard(t, wizardLines(tc.input))
+		got, err := w.readModelField(config.DefaultConfig(), "agents.codex.model", hints, nil)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: got %q, %v", tc.input, got, err)
+		}
+	}
+	if got, err := modelSetting("agents.codex.model", "1"); err != nil || got != "1" {
+		t.Fatal("noninteractive edits must preserve numeric IDs")
 	}
 }
 

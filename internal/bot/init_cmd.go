@@ -49,7 +49,7 @@ func formatInitTemplateCard(defaultRole string) string {
 		"background: 重点核对重复下单、支付超时和退款规则。\n```\n\n" +
 		"项目写 `repo@branch` 或 `repo`，同仓多分支可写 `orders@main, orders@release/1.0`。环境填已配置的名称或 SIT 编号。\n" +
 		"`docs` 填自己的飞书链接，多个链接分行写。视角可选 `dev`、`pm`、`qa`。\n" +
-		"只开群发 `/init`。重新填模板会替换原有项目、环境和背景。只追加分支发 `/project add orders main`，查看绑定发 `/project list`。"
+		"只开群发 `/init`。重新填模板会替换原有项目、环境和背景。只追加分支发 `/project add orders@main`，查看绑定发 `/project list`。"
 }
 
 func canonicalInitFieldKey(raw string) string {
@@ -272,10 +272,14 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		}
 	}
 
-	var selection agent.Selection
+	var selection, priorSelection agent.Selection
 	if spec.agentRaw != "" {
-		var err error
-		selection, err = b.engine.ParseSelection(spec.agentRaw)
+		g, err := b.store.GetGroup(msg.ChatID)
+		if err != nil {
+			return "读取引擎设置失败，未修改群配置。"
+		}
+		priorSelection = groupSelection(g)
+		selection, err = b.engine.ParseSelectionFor(spec.agentRaw, priorSelection)
 		if err != nil {
 			return "❌ " + err.Error() + "，未修改群配置。"
 		}
@@ -437,6 +441,12 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		room.mu.Unlock()
 		return "初始化失败：" + err.Error()
 	}
+	// The CLI probe and any worktree preparation ran without the room lock.
+	// Do not reapply a profile inherited from an older selection.
+	if spec.agentRaw != "" && groupSelection(g) != priorSelection {
+		room.mu.Unlock()
+		return "引擎设置已变化，未修改群配置。请用 /agent 核对后重试。"
+	}
 	if mode != "" && spec.agentRaw == "" && !b.engine.Capabilities(b.effectiveAgent(g, msg.BotName)).SupportsNativeGroup {
 		room.mu.Unlock()
 		return "当前引擎不支持原生群模式，请用 /agent 切换。未修改群配置。"
@@ -489,7 +499,12 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	if targetRole != "" {
 		g.Role = targetRole
 	}
-	g.DefaultEnv = detectedEnv
+	if spec.bare {
+		// A room can have a default from /env before its first /init.
+		spec.envRaw = g.DefaultEnv
+	} else {
+		g.DefaultEnv = detectedEnv
+	}
 
 	projSummaries := make([]workspace.ProjectSummary, 0, len(bound))
 	for _, bp := range bound {
@@ -581,11 +596,17 @@ func (b *Bot) handleLegacyInit(ctx context.Context, msg *wecom.IncomingMessage, 
 		p := initProjectEntry{alias: fields[0]}
 		start := 1
 		if len(fields) > 1 {
-			if fields[1] == "--" {
+			switch {
+			case fields[1] == "--":
 				start = 2
-			} else if !environmentNote(fields[1]) && environmentKey(cfg, fields[1]) == "" {
+			case !environmentNote(fields[1]) && environmentKey(cfg, fields[1]) == "":
 				p.branch = fields[1]
 				start = 2
+			case numberedEnvironment(fields[1]) != "" && (len(fields) > 2 || more != ""):
+				// Preserve the older "repo SIT3 <notes>" form with actual notes.
+			default:
+				// A positional label could be a branch or an environment.
+				return fmt.Sprintf("无法确定 `%[2]s` 是分支还是环境，未修改群配置。\n绑定分支请发 `/init %[1]s@%[2]s`，指定环境请发 `/init %[1]s env %[2]s`。", p.alias, fields[1])
 			}
 		}
 		spec.projects = []initProjectEntry{p}

@@ -58,7 +58,7 @@ func (a *OpenCodeAdapter) Capabilities() Capabilities {
 func (a *OpenCodeAdapter) Check(ctx context.Context) CheckStatus {
 	cfg := a.getConfig()
 	st := openCodeVersion(ctx, cfg.Binary)
-	flags := []string{"--standalone", "--format"}
+	flags := []string{"--standalone", "--format", "--session"}
 	if cfg.Model != "" {
 		flags = append(flags, "--model")
 	}
@@ -70,6 +70,7 @@ func openCodeVersion(ctx context.Context, binary string) CheckStatus {
 	if st.Available && !openCodeV2(st.Version) {
 		st.Available = false
 		st.Error = "受限会话需要支持 permissions 规则的 OpenCode v2。"
+		st.hint = st.Error
 	}
 	return st
 }

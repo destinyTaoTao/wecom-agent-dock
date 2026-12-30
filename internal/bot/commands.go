@@ -360,7 +360,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 				return "🔒 当前群未对你开放访问权限，请联系管理员。"
 			}
 		}
-		return b.handleStatusCommand(msg, isAdmin)
+		return b.handleStatusCommand(ctx, msg, isAdmin)
 
 	case "/faq":
 		if isGroup && !isAdmin {
@@ -520,7 +520,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	}
 	out.WriteString("\n**项目和引擎**\n")
 	if isGroup {
-		out.WriteString("- `/init` 开群，`/init orders main` 绑定分支，`/init template` 看多项目示例\n")
+		out.WriteString("- `/init` 开群，`/init orders@main` 绑定分支，`/init orders env SIT3` 绑定本地目录并指定环境，`/init template` 看多项目示例\n")
 		out.WriteString("- 多分支可发 `/init 绑定 orders 的 main 和 dev 分支`。换分支可发 `/context 把 orders 的 dev 换成 release`\n")
 		out.WriteString("- 让 AI 整理并开群可发 `/init ai 本群负责退款联调，绑定 orders 的 main 分支`\n")
 		out.WriteString("- `/context 补充验收要求，重复申请只能退款一次` 校验通过后直接保存\n")
@@ -530,7 +530,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("- 先用 `/context history` 查最新编号，`/context rollback 1` 直接恢复上一版\n")
 	}
 	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
-	out.WriteString("- `/project list` 查看绑定，`/project add <repo> <branch>` 追加分支，`/env <name|clear>` 设环境\n")
+	out.WriteString("- `/project list` 查看绑定，`/project add <repo>@<branch>` 追加分支，`/env <name|clear>` 设环境\n")
 	out.WriteString("- `/project describe <repo> [notes]` 整理并直接保存摘要，供本机所有未绑定项目的群检索。请勿填写敏感信息\n")
 	if cfg := b.config(); cfg == nil || cfg.Sync.TTLMinutes > 0 {
 		out.WriteString("- 指定分支到期后随提问自动同步，需立即刷新时发 `/sync`\n")
@@ -538,7 +538,7 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("- 分支自动同步已关闭，发 `/sync` 手动刷新已绑定分支\n")
 	}
 	out.WriteString("- `/agent list` 查本机可用引擎，`/agent <name> [model] [effort]` 切换，`/agent default` 恢复默认\n")
-	out.WriteString("- `/model <ID>` 改模型，`/effort <档位>` 改思考强度。省略参数查看，填 `default` 单独恢复该项\n")
+	out.WriteString("- `/model <ID>` 改模型，`/effort <档位>` 改思考强度。省略参数或填 `list` 查看，填 `default` 单独恢复该项\n")
 	out.WriteString("- `/role dev|pm|qa` 设置当前会话的回答视角，`/role default` 恢复安装默认值\n")
 	if isGroup {
 		out.WriteString("\n**群管理**\n")
@@ -918,7 +918,33 @@ func (b *Bot) handleDirCommand(msg *wecom.IncomingMessage, arg string) (string, 
 	return fmt.Sprintf("✅ 已绑定工作目录：`%s`（关联目录 %d 个）。", dirs[0], len(g.RelatedDirs)) + workspaceSwitchNotice(msg.ChatType), previous
 }
 
-const accessListHint = "首次 `/allow <userid>` 会开启白名单，名单外的普通成员无法提问。仅解除黑名单用 `/unblock <userid>`。`/allow all` 按提示确认后清空黑白名单。"
+const accessListHint = "首次 `/allow <userid>` 会开启白名单，名单外的普通成员无法提问。`/unblock <userid>` 只解除黑名单，恢复白名单成员用 `/allow <userid>`。`/allow all` 按提示确认后清空黑白名单。"
+
+// Report admission for this member, not just the two lists. An unblock
+// never adds someone to a whitelist or widens the bot's own policy.
+func (b *Bot) memberAdmissionHint(g *store.Group, bot, target string) string {
+	id := target
+	if strings.EqualFold(id, "list") || strings.EqualFold(id, "all") {
+		id = "id:" + id
+	}
+	var hint string
+	if !b.allowBotUser(bot, target) {
+		hint = "该账号未通过当前机器人准入，请先在本机核对 `allow_from`。"
+	}
+	switch {
+	case (g.Allowlist || len(g.AllowedUsers) != 0) && !slices.Contains(g.AllowedUsers, target):
+		hint += fmt.Sprintf("该成员不在白名单中，仍不能提问。恢复时请发 `/allow %s`。", id)
+	case slices.Contains(g.BlockedUsers, target):
+		hint += fmt.Sprintf("恢复时用 `/unblock %s` 解除黑名单。", id)
+	}
+	if !g.Enabled {
+		hint += "本群尚未开放提问，请核对名单后发送 `/on`。"
+	}
+	if hint == "" {
+		return "该成员现在可以提问。"
+	}
+	return hint
+}
 
 func formatAccessList(g *store.Group) string {
 	mode := "开放（黑名单除外）"
@@ -994,13 +1020,13 @@ func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, cmd parsedCmd)
 	}
 	if unblock {
 		if !slices.Contains(g.BlockedUsers, target) {
-			return "该账号不在本群黑名单中，未修改。" + b.groupAccessNotice(g, msg.BotName)
+			return "该账号不在本群黑名单中，未修改。" + b.memberAdmissionHint(g, msg.BotName, target)
 		}
 		g.BlockedUsers = removeString(g.BlockedUsers, target)
 		if err := b.saveAccess(g); err != nil {
 			return "保存授权失败：" + err.Error()
 		}
-		return fmt.Sprintf("✅ 已将 `%s` 移出本群黑名单，白名单不变。", target) + b.groupAccessNotice(g, msg.BotName)
+		return fmt.Sprintf("✅ 已将 `%s` 移出本群黑名单，白名单不变。", target) + b.memberAdmissionHint(g, msg.BotName, target)
 	}
 	if allow {
 		first := !g.Allowlist && len(g.AllowedUsers) == 0
@@ -1022,7 +1048,7 @@ func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, cmd parsedCmd)
 		return reply + b.groupAccessNotice(g, msg.BotName)
 	}
 	if slices.Contains(g.BlockedUsers, target) && !slices.Contains(g.AllowedUsers, target) {
-		return fmt.Sprintf("UserID `%s` 已在本群黑名单中。", target)
+		return fmt.Sprintf("UserID `%s` 已在本群黑名单中。", target) + b.memberAdmissionHint(g, msg.BotName, target)
 	}
 	g.AllowedUsers = removeString(g.AllowedUsers, target)
 	if !slices.Contains(g.BlockedUsers, target) {
@@ -1031,7 +1057,7 @@ func (b *Bot) handleAccessListCommand(msg *wecom.IncomingMessage, cmd parsedCmd)
 	if err := b.saveAccess(g); err != nil {
 		return "保存授权失败：" + err.Error()
 	}
-	return fmt.Sprintf("🔒 已禁止 UserID `%s` 在本群提问。恢复时用 `/unblock %s` 解除黑名单。", target, target) + b.groupAccessNotice(g, msg.BotName)
+	return fmt.Sprintf("🔒 已禁止 UserID `%s` 在本群提问。", target) + b.memberAdmissionHint(g, msg.BotName, target)
 }
 
 func (b *Bot) handleResetCommand(msg *wecom.IncomingMessage, arg string, isAdmin bool) string {
@@ -1105,7 +1131,7 @@ func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin 
 	return fmt.Sprintf("⏹️ 已请求停止 `%s` 的 %d 个任务。", target, n)
 }
 
-func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) string {
+func (b *Bot) handleStatusCommand(ctx context.Context, msg *wecom.IncomingMessage, isAdmin bool) string {
 	cfg := b.config()
 	g, _ := b.store.GetGroup(msg.ChatID)
 	snap := b.sched.Stats(msg.ChatID)
@@ -1134,7 +1160,13 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 	}
 	profile := agent.ResolveProfile(cfg.Agents, effAgent, model, effort)
 	model = profile.Label()
-	out.WriteString(fmt.Sprintf("- AI 引擎：`%s`（模型：%s）| 视角：`%s`\n", effAgent, model, role))
+	perspective := b.member(ctx, cfg, msg, isAdmin).perspective(role)
+	fmt.Fprintf(&out, "- AI 引擎：`%s`（模型：%s）\n", effAgent, model)
+	if msg.ChatType == "group" {
+		fmt.Fprintf(&out, "- 群默认视角：`%s` | 你的当前视角：`%s`\n", role, perspective)
+	} else {
+		fmt.Fprintf(&out, "- 你的当前视角：`%s`\n", perspective)
+	}
 	if g != nil && g.DefaultEnv != "" {
 		out.WriteString(fmt.Sprintf("- 默认环境：`%s`\n", strings.ToUpper(g.DefaultEnv)))
 	}
@@ -1211,7 +1243,12 @@ func (b *Bot) handleStatusCommand(msg *wecom.IncomingMessage, isAdmin bool) stri
 	if ctxText := b.ws.ReadContext(msg.ChatID); ctxText != "" {
 		preview := b.contextPreview(contextRevision(cfg, g, ctxText), 600)
 		if r := []rune(preview); len(r) > 600 {
-			preview = string(r[:600]) + "\n…（已截断，完整内容请发 `/context show`）"
+			preview = string(r[:600]) + "\n…（已截断）"
+			if isAdmin && msg.ChatType == "group" {
+				preview += "查看全文请发 `/context show`。"
+			} else if msg.ChatType == "group" {
+				preview += "需要更多背景时请联系群管理员。"
+			}
 		}
 		out.WriteString("\n**群背景摘要**\n" + preview)
 	}

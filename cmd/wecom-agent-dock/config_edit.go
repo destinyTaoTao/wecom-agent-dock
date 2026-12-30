@@ -16,6 +16,7 @@ import (
 )
 
 var errEditYAML = errors.New("仅支持指定配置项和普通 YAML 键值，请核对格式或手动修改")
+var errMixedLineEndings = errors.New("配置混用了不同换行符或包含特殊换行。请在编辑器中将整份文件的行尾统一为 LF 或 CRLF，保存后重试。未修改文件。")
 var errEditChanged = errors.New("配置已变化、正被编辑或不是安全的普通文件，请重新读取后再试")
 var errEditSave = errors.New("无法安全写入配置，请检查目录和文件权限")
 
@@ -49,7 +50,7 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 		eol = "\r\n"
 	}
 	if strings.ContainsAny(strings.ReplaceAll(raw, eol, ""), "\r\n\u0085\u2028\u2029") {
-		return nil, errEditYAML
+		return nil, errMixedLineEndings
 	}
 	lines := strings.Split(raw, eol)
 	var addition string

@@ -145,6 +145,7 @@ func (w *setupWizard) chooseRoot(data, current string) (string, error) {
 }
 
 func (w *setupWizard) readBotName(fallback string) (string, error) {
+	fmt.Fprintln(w.out, "请填写企微中的完整昵称，尤其要保留昵称里的空格，方便识别 @ 后的命令。")
 	for {
 		fmt.Fprintf(w.out, "机器人显示名 [%s] ", fallback)
 		name, err := w.line()
@@ -173,10 +174,6 @@ func looksLikeBotURL(s string) bool {
 var adminIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-][a-zA-Z0-9_.@-]{0,127}$`)
 
 func validAdminID(s string) bool { return adminIDPattern.MatchString(s) }
-
-func (w *setupWizard) readCredential(label string) (string, error) {
-	return w.credentialInput(label, "")
-}
 
 func (w *setupWizard) credentialInput(label, current string) (string, error) {
 	hint := "粘贴后回车"
@@ -247,7 +244,7 @@ func newSetupDir() (string, error) {
 func (w *setupWizard) setupAdmin(current []string) ([]string, error) {
 	for {
 		if len(current) == 0 {
-			fmt.Fprint(w.out, "管理员 UserID（推荐留空，启动后由本人私聊 /pair 配对） ")
+			fmt.Fprint(w.out, "管理员 UserID（推荐留空或输入 pair，启动后由本人私聊 /pair 配对。同名账号填 id:pair） ")
 		} else {
 			fmt.Fprint(w.out, "管理员 UserID（已填写，回车保留，输入 pair 改用首次配对） ")
 		}
@@ -255,13 +252,42 @@ func (w *setupWizard) setupAdmin(current []string) ([]string, error) {
 		if err != nil || id == "" {
 			return current, err
 		}
-		if len(current) > 0 && id == "pair" {
+		if id == "pair" {
 			return nil, nil
 		}
+		id = strings.TrimPrefix(id, "id:")
 		if validAdminID(id) {
 			return []string{id}, nil
 		}
 		fmt.Fprintln(w.out, "需要单个企微 UserID，昵称、@选人和链接无法确认身份。不确定时请留空配对。")
+	}
+}
+
+func (w *setupWizard) retryAgentDetection(cfg *config.Config) ([]string, error) {
+	fmt.Fprintln(w.out, "未发现兼容引擎。用运行机器人的账号安装并登录一个 CLI，在终端确认它能回答问题。")
+	fmt.Fprintln(w.out, "  codex --version     https://learn.chatgpt.com/docs/codex/cli")
+	fmt.Fprintln(w.out, "  claude --version    https://code.claude.com/docs/zh-CN/quickstart")
+	fmt.Fprintln(w.out, "  opencode --version  https://opencode.ai/docs/ （v2 仅支持受控群）")
+	fmt.Fprintln(w.out, "安装后输入 retry 重新检测，back 重选群权限。若刚修改 PATH，请退出后重新打开启动入口。")
+	for {
+		label, options := "选择下一步", []string{"retry", "cancel"}
+		if cfg.NativeGroupMode() != "" {
+			label = "换用受控模式或重试当前模式"
+			options = []string{"restricted", "trusted", "cancel", "retry"}
+		}
+		action, err := w.choose(label, options)
+		if err != nil {
+			return nil, err
+		}
+		if action == "cancel" {
+			return nil, errors.New("已取消，未创建配置。")
+		}
+		if action != "retry" {
+			cfg.GroupMode = action
+		}
+		if available := w.availableAgents(cfg); len(available) != 0 {
+			return available, nil
+		}
 	}
 }
 
@@ -318,16 +344,8 @@ func (w *setupWizard) collectSetup(path string, cfg *config.Config) error {
 					available = w.availableAgents(&draft)
 				}
 			}
-			if len(available) == 0 && draft.NativeGroupMode() != "" {
-				fmt.Fprintln(w.out, "没有可用的原生群引擎。OpenCode v2 只支持受控模式。")
-				draft.GroupMode, err = w.choose("换用受控模式重新检测", []string{"restricted", "trusted", "cancel"})
-				if err != nil {
-					break
-				}
-				if draft.GroupMode == "cancel" {
-					return errors.New("已取消，未创建配置。")
-				}
-				available = w.availableAgents(&draft)
+			if len(available) == 0 {
+				available, err = w.retryAgentDetection(&draft)
 			}
 		case engine:
 			current := ""

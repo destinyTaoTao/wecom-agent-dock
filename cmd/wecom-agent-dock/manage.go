@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
 
 // Use the same absolute installation paths as the launchers. A health port
@@ -57,9 +58,11 @@ func managementStatus(path string, cfg *config.Config) string {
 	}
 	defer resp.Body.Close()
 	var state struct {
-		Instance  string
-		Bots      map[string]bool
-		Scheduler struct {
+		Instance        string
+		Bots            map[string]bool
+		LoadedFiles     config.FileRevisions `json:"loaded_files"`
+		RestartRequired bool                 `json:"restart_required"`
+		Scheduler       struct {
 			Active int `json:"active_global"`
 			Queued int `json:"queued_global"`
 		}
@@ -91,12 +94,38 @@ func managementStatus(path string, cfg *config.Config) string {
 			}
 		}
 		if changed {
-			out.WriteString("\n运行与文件中的机器人列表不同，请核对配置和重启状态。")
+			out.WriteString("\n待处理    机器人列表有变更，自检通过后需重启。")
 		} else if online < len(state.Bots) {
 			out.WriteString("\n选 11 查看连接提示，选 4 管理机器人凭据。")
 		}
+		if !changed && state.LoadedFiles.Config != "" {
+			disk := cfg.CurrentFiles(path)
+			switch {
+			case disk.Credentials != state.LoadedFiles.Credentials:
+				out.WriteString("\n待处理    独立凭据文件发生变化或不可读。请先选 9 自检，更新凭据后需重启。")
+			case state.RestartRequired:
+				out.WriteString("\n待处理    上次重载仍有设置未生效，请选 9 自检，确认空闲后需重启。")
+			case disk.Config != state.LoadedFiles.Config:
+				out.WriteString("\n待处理    配置文件有变更。选 9 自检后请管理员发 /reload。更换连接身份或凭据请重启。")
+			}
+		}
 	}
 	return out.String()
+}
+
+func managementAdmins(cfg *config.Config) string {
+	count := fmt.Sprintf("静态 %d 人", len(cfg.Admins))
+	path := filepath.Join(cfg.DataDir, "bot.db")
+	if file, err := os.Lstat(path); err == nil && file.Mode().IsRegular() {
+		if ids, err := parsePairedIDs(store.ReadKV(path, pairedAdminsKey)); err == nil {
+			count += fmt.Sprintf(" · 配对 %d 人", len(ids))
+			if len(ids)+len(cfg.Admins) == 0 {
+				return count + "\n待处理    请在前台启动，订阅成功后 15 分钟内私聊 /pair 配对，或选 5 添加管理员。"
+			}
+			return count
+		}
+	}
+	return count + " · 配对记录未确认"
 }
 
 // Never copy untrusted server messages, identity fields or raw log lines
@@ -236,7 +265,7 @@ func cmdManage(args []string) int {
 			if len(config.EffortLevels(cfg.DefaultAgent)) > 0 {
 				fmt.Printf(" · 思考强度 %s", w.modelLabel(cfg, key+"effort"))
 			}
-			fmt.Println()
+			fmt.Println("\n管理员   ", managementAdmins(cfg))
 		}
 		fmt.Print(`
   1 启动或首次安装    2 停止              3 重启

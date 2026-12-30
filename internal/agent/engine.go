@@ -170,6 +170,49 @@ func (e *Engine) CheckAll(ctx context.Context) []CheckStatus {
 	return e.CheckForConfig(ctx, nil)
 }
 
+type ScopeChecks struct {
+	Group, AdminDM CheckStatus
+	MemberDM       *CheckStatus // nil when member DMs are disabled
+}
+
+// An unavailable administrator CLI does not prevent administrative commands
+// such as /pair or /reload, or ordinary group conversations.
+func (c ScopeChecks) ReadyForDefault() bool {
+	return c.Group.Available && (c.MemberDM == nil || c.MemberDM.Available)
+}
+
+// CheckScopes reports each CLI surface independently. In particular a native
+// group and an administrator DM do not run the same command, and an engine
+// that does not support native groups may still be usable in private chats.
+func (e *Engine) CheckScopes(ctx context.Context, cfg *config.Config) []ScopeChecks {
+	list := e.snapshot()
+	out := make([]ScopeChecks, len(list))
+	group := *cfg
+	group.DMPolicy = config.DefaultDMPolicy
+	var wg sync.WaitGroup
+	for i, a := range list {
+		wg.Go(func() {
+			c := &out[i]
+			native := group.NativeGroupMode() != ""
+			if native && !a.Capabilities().SupportsNativeGroup {
+				c.Group = CheckStatus{Name: a.Name(), hint: "不支持原生群"}
+			} else {
+				c.Group = checkAdapter(ctx, a, &group)
+			}
+			if cfg.DMPolicy != config.DefaultDMPolicy {
+				scoped := c.Group
+				if native || group.IsTrustedGroupMode() {
+					scoped = a.Check(ctx)
+				}
+				c.MemberDM = &scoped
+			}
+			c.AdminDM = checkAdminDM(ctx, a)
+		})
+	}
+	wg.Wait()
+	return out
+}
+
 // Native-only installations do not depend on the flags for an isolated
 // profile. A gateway accepting member DMs still needs both CLI surfaces.
 func (e *Engine) CheckForConfig(ctx context.Context, cfg *config.Config) []CheckStatus {
@@ -186,6 +229,9 @@ func (e *Engine) CheckForConfig(ctx context.Context, cfg *config.Config) []Check
 }
 
 func checkAdapter(ctx context.Context, a Adapter, cfg *config.Config) CheckStatus {
+	if claude, ok := a.(*ClaudeAdapter); ok && cfg != nil && cfg.IsTrustedGroupMode() {
+		return claude.checkScoped(ctx, CheckBinaryVersion(ctx, claude.Name(), claude.getConfig().Binary), true, cfg.DMPolicy != config.DefaultDMPolicy)
+	}
 	if mode := cfg.NativeGroupMode(); mode != "" && a.Capabilities().SupportsNativeGroup {
 		if checker, ok := a.(interface {
 			checkNative(context.Context, config.NativeMode, bool) CheckStatus
