@@ -34,8 +34,6 @@ var knownCommands = map[string]string{
 	"/pair":     "/pair",
 	"/配对":       "/pair",
 	"/init":     "/init",
-	"/confirm":  "/confirm",
-	"/cancel":   "/cancel",
 	"/long":     "/long",
 	"/初始化":      "/init",
 	"/on":       "/on",
@@ -203,8 +201,6 @@ func splitFirstToken(text string) (string, string) {
 
 func isAdminOnlyCommand(name string) bool {
 	switch name {
-	case "/confirm", "/cancel":
-		return true
 	case "/review", "/auth", "/member", "/project", "/init", "/on", "/off", "/sync", "/context", "/pin", "/agent", "/role", "/env", "/reload", "/dir", "/allow", "/deny", "/stats", "/exec", "/takeover", "/grant", "/revoke", "/grants":
 		return true
 	default:
@@ -214,8 +210,6 @@ func isAdminOnlyCommand(name string) bool {
 
 func isStateChangingCommand(cmd parsedCmd) bool {
 	switch cmd.name {
-	case "/confirm", "/cancel":
-		return true
 	case "/review", "/feedback", "/auth", "/member", "/project", "/on", "/off", "/sync", "/pin", "/reload", "/allow", "/deny", "/reset", "/stop", "/pair", "/exec", "/grant", "/revoke":
 		return true
 	case "/init":
@@ -365,8 +359,6 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handleGrantCommand(msg, cmd.arg)
 	case "/project":
 		return b.handleProject(ctx, msg, cmd.arg)
-	case "/confirm", "/cancel":
-		return b.resolveDraft(ctx, msg, cmd)
 	case "/context":
 		if isGroup {
 			sub, rest := splitFirstToken(cmd.arg)
@@ -376,7 +368,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 			case "", "set", "show", "append", "clear":
 				// Literal edits retain the original, zero-token command path.
 			default:
-				return b.proposeContext(ctx, msg, cmd.arg, false)
+				return b.updateContext(ctx, msg, cmd.arg, false)
 			}
 		}
 	case "/init":
@@ -460,9 +452,9 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 	out.WriteString("\n**项目和引擎**\n")
 	if isGroup {
 		out.WriteString("- `/init` 开群，`/init orders main` 绑定分支，`/init template` 查看多项目示例\n")
-		out.WriteString("- 也可发 `/init 绑定 orders 的 main 和 dev 分支，角色测试`，核对预览再确认\n")
-		out.WriteString("- `/init ai <description>` 让 Agent 整理开群方案，`/context <request>` 整理背景，`/confirm` 保存，`/cancel` 放弃\n")
-		out.WriteString("- `/context history` 查看历史，`/context rollback [n]` 预览恢复\n")
+		out.WriteString("- 也可发 `/init 绑定 orders 的 main 和 dev 分支，角色测试`。重新绑定会清空旧会话\n")
+		out.WriteString("- `/init ai <description>` 让 Agent 整理并开群，`/context <request>` 修改背景，校验通过后直接生效\n")
+		out.WriteString("- `/context` 查看背景，`/context history` 查看历史，`/context rollback [n]` 直接恢复\n")
 	}
 	out.WriteString("- `/project scan` 刷新索引，`/project search <name>` 查仓库，`/dir <repo|reset>` 绑定或重置目录\n")
 	out.WriteString("- `/project list` 查看绑定，`/project add <repo> <branch>` 追加分支，`/env <name|clear>` 设环境\n")

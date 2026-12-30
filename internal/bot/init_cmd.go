@@ -31,7 +31,6 @@ type structuredInitSpec struct {
 	invalid    string
 	legacy     bool
 	bare       bool
-	preview    bool
 	groupLabel bool
 }
 
@@ -200,20 +199,12 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 	if low == "模板" || low == "template" {
 		return formatInitTemplateCard(b.config().DefaultRole)
 	}
-	// A new initialization supersedes this owner's pending proposal even
-	// when the replacement turns out to be malformed.
-	if msg.ChatType == "group" {
-		room := b.room(msg.ChatID)
-		room.mu.Lock()
-		room.discardDraft(msg)
-		room.mu.Unlock()
-	}
 	if spec, ok := parseStructuredInit(arg); ok {
 		return b.handleStructuredInit(ctx, msg, spec)
 	}
 	first, _ := splitFirstToken(arg)
-	if msg.ChatType == "group" && b.needsInitDraft(first, arg) {
-		return b.proposeContext(ctx, msg, arg, true)
+	if msg.ChatType == "group" && b.needsInitAgent(first, arg) {
+		return b.updateContext(ctx, msg, arg, true)
 	}
 	if spec, ok := parseInitExpression(arg); ok {
 		return b.handleStructuredInit(ctx, msg, spec)
@@ -223,7 +214,7 @@ func (b *Bot) handleInitCommand(ctx context.Context, msg *wecom.IncomingMessage,
 
 // Keep short project commands, template fields and the local binding grammar
 // deterministic. Only explicit AI requests or free prose need an agent.
-func (b *Bot) needsInitDraft(first, arg string) bool {
+func (b *Bot) needsInitAgent(first, arg string) bool {
 	if strings.EqualFold(first, "ai") {
 		return true
 	}
@@ -249,7 +240,7 @@ func (b *Bot) handleStructuredInit(ctx context.Context, msg *wecom.IncomingMessa
 	return b.runInitPlan(ctx, msg, spec, nil)
 }
 
-func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec *structuredInitSpec, draft *contextDraft) string {
+func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec *structuredInitSpec, update *contextUpdate) string {
 	cfg := b.config()
 
 	if spec.invalid != "" {
@@ -326,27 +317,22 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		}
 	}
 
-	if spec.preview {
-		spec.projects = resolvedProjects
-		if draft != nil && draft.open && mode != "" && spec.agentRaw == "" && !b.engine.Capabilities(b.effectiveAgent(draft.group, msg.BotName)).SupportsNativeGroup {
+	if update != nil {
+		if update.keepBindings {
+			return b.commitBackground(ctx, msg, update, spec, detectedEnv)
+		}
+		// A model or a history lookup may have taken time. Reject stale
+		// bindings before even refreshing a checkout, then recheck on save.
+		room := b.room(msg.ChatID)
+		room.mu.Lock()
+		current := update.current(b, msg)
+		room.mu.Unlock()
+		if ctx.Err() != nil || !current {
+			return contextChangedReply
+		}
+		if mode != "" && !b.engine.Capabilities(b.effectiveAgent(update.group, msg.BotName)).SupportsNativeGroup {
 			return "当前引擎不支持原生群模式，请先用 /agent 切换。"
 		}
-		if draft == nil {
-			preview := spec.formatPreview(targetRole, selection)
-			if msg.ChatType != "group" {
-				return preview
-			}
-			var err error
-			draft, err = b.newDraft(msg, true)
-			if err != nil {
-				return "无法读取本群设置。"
-			}
-			return b.rememberDraft(msg, draft, *spec, preview)
-		}
-		return b.rememberDraft(msg, draft, *spec, draft.preview(spec, detectedEnv))
-	}
-	if draft != nil && draft.keepBindings {
-		return b.commitBackground(ctx, msg, draft, detectedEnv)
 	}
 	if _, err := b.ws.EnsureGroupLayout(msg.ChatID); err != nil {
 		return "创建群目录失败：" + err.Error()
@@ -421,9 +407,9 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		room.mu.Unlock()
 		return "初始化已取消或权限已变化，未修改群配置。"
 	}
-	if draft != nil && (!draft.ownedBy(msg) || !draft.current(b, msg.ChatID)) {
+	if update != nil && !update.current(b, msg) {
 		room.mu.Unlock()
-		return draftChanged
+		return contextChangedReply
 	}
 	// Preserve the legacy first-time "/init <群名>" shortcut only when it
 	// cannot overwrite an existing room or a binding created concurrently.
@@ -449,10 +435,10 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	}
 	previous := projects(g)
 	prior := contextRevision(cfg, g, b.ws.ReadContext(msg.ChatID))
-	if draft != nil {
-		prior = draft.prior
+	if update != nil {
+		prior = update.prior
 	}
-	g.Enabled = g.Enabled || draft == nil || draft.open
+	g.Enabled = g.Enabled || update == nil || update.open
 	g.RepoAlias = ""
 	g.RepoOriginPath = ""
 	g.Branch = ""
@@ -507,8 +493,8 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		Background: spec.background,
 		Role:       g.Role,
 	})
-	if draft != nil && draft.rollback != nil {
-		ctxMD = draft.rollback.Text
+	if update != nil && update.rollback {
+		ctxMD = spec.background
 	}
 	if err := b.saveContext(g, ctxMD, prior, true); err != nil {
 		room.mu.Unlock()
@@ -526,8 +512,12 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 	}
 
 	var summary strings.Builder
-	if draft != nil && !draft.open {
-		return "✅ 本群背景和项目绑定已更新，开关状态保持不变。用 /project list 和 /context 查看。"
+	if update != nil && !update.open {
+		action := "已更新"
+		if update.rollback {
+			action = "已恢复"
+		}
+		return "✅ 本群背景、项目绑定和默认环境" + action + "，开关状态保持不变。重新绑定已清空旧会话。用 /project list 和 /context 查看。"
 	}
 	summary.WriteString("✅ **本群初始化完成，已开启研发排查助手**\n")
 	if mode != "" {

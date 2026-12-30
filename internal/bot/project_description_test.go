@@ -36,17 +36,50 @@ func (a *projectDescriptionAdapter) RunOneShot(ctx context.Context, req agent.Tu
 	return a.fakeAdapter.RunOneShot(ctx, req, emit)
 }
 
-func TestApprovedAliasHelpsDraftWithoutGrantingAccess(t *testing.T) {
+func TestAmbiguousBusinessAliasCannotAutomaticallyBind(t *testing.T) {
+	b, a, tr, _ := descriptionFixture(t)
+	for _, alias := range []string{"order-api", "billing"} {
+		dispatch(b, tr, "describe-"+alias, "owner", "/project describe "+alias)
+		dispatch(b, tr, "approve-"+alias, "owner", "/project describe confirm")
+		if !strings.Contains(tr.latest(), "已保存") {
+			t.Fatal(tr.latest())
+		}
+	}
+	a.answer = `{"background":"跟进退款","projects":["order-api"]}`
+	dispatch(b, tr, "ambiguous", "owner", "/init ai 绑定订单")
+	if g, _ := b.store.GetGroup("g"); g.RepoAlias != "" || !strings.Contains(tr.latest(), "未保存") {
+		t.Fatalf("ambiguous business alias selected a repository: %s", tr.latest())
+	}
+}
+
+func TestApprovedAliasHelpsDirectInitWithoutGrantingAccess(t *testing.T) {
 	b, a, tr, repo := descriptionFixture(t)
 	dispatch(b, tr, "describe", "owner", "/project describe order-api")
 	dispatch(b, tr, "approve", "owner", "/project describe confirm")
-	a.answer = "{\"background\":\"跟进退款\",\"projects\":[\"order-api@main\"]}"
-	dispatch(b, tr, "initdraft", "owner", "/init 本群负责退款，绑定订单@main")
-	if len(a.drafts) != 2 || !strings.Contains(a.drafts[1].UserPrompt, "order-api · 别名 订单") || strings.Contains(a.drafts[1].UserPrompt, repo) || !strings.Contains(tr.latest(), "/confirm") {
+	a.answer = "{\"background\":\"跟进退款\",\"projects\":[\"order-api\"]}"
+	dispatch(b, tr, "init", "owner", "/init 本群负责退款，绑定订单项目")
+	if len(a.drafts) != 2 || !strings.Contains(a.drafts[1].UserPrompt, "order-api · 别名 订单") || strings.Contains(a.drafts[1].UserPrompt, repo) || !strings.Contains(tr.latest(), "初始化完成") {
 		t.Fatalf("missing safe hint: %s", tr.latest())
 	}
-	if g, _ := b.store.GetGroup("g"); g.RepoAlias != "" {
-		t.Fatal("alias hint caused automatic binding")
+	if g, _ := b.store.GetGroup("g"); g.RepoAlias != "order-api" || g.RepoOriginPath != repo {
+		t.Fatalf("explicitly requested alias not resolved to repository: %+v", g)
+	}
+	before := b.ws.ReadContext("g")
+	a.answer = "{\"background\":\"跟进退款和库存\",\"projects\":[\"billing\"]}"
+	dispatch(b, tr, "unexpected", "owner", "/context 增加库存说明")
+	if g, _ := b.store.GetGroup("g"); g.RepoAlias != "order-api" || b.ws.ReadContext("g") != before {
+		t.Fatal("a background edit silently replaced the project with an unrequested repository")
+	}
+	b.cfg.Repos = map[string]string{"order-api": t.TempDir()}
+	a.answer = `{"background":"另一份说明","projects":["order-api"]}`
+	dispatch(b, tr, "alias-conflict", "owner", "/init ai 绑定订单")
+	if g, _ := b.store.GetGroup("g"); g.RepoOriginPath != repo {
+		t.Fatal("a business alias pointed to the wrong checkout")
+	}
+	dispatch(b, tr, "other-init", "owner", "/init billing")
+	dispatch(b, tr, "conflict-unbound", "owner", "/init ai 绑定订单")
+	if g, _ := b.store.GetGroup("g"); g.RepoAlias != "billing" {
+		t.Fatal("a configured alias shadowed the intended checkout")
 	}
 }
 

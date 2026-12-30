@@ -3,6 +3,8 @@ package bot
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -42,133 +44,128 @@ func draftHarness(t *testing.T, repos map[string]string, answer func(agent.TurnR
 	}
 }
 
-func TestContextDraftInitRefinementAndRollback(t *testing.T) {
+func TestContextUpdateInitEditAndRollback(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
 	repo := initTestGitRepo(t, "main", "base")
 	runGitCmd(t, repo, "branch", "dev")
 	answer := "{\"background\":\"先查退款\",\"projects\":[\"orders@main\",\"orders@dev\"],\"env\":\"SIT3\"}"
-	b, a, send := draftHarness(t, map[string]string{"orders": repo}, func(r agent.TurnRequest) string { return answer })
+	b, a, send := draftHarness(t, map[string]string{"orders": repo}, func(agent.TurnRequest) string { return answer })
 	admin := func(cmd string) string { return send("admin1", cmd) }
-	if p := admin("/init\n这个群负责退款联调，环境 SIT3。\n请绑定 orders 的 main 和 dev 两个分支。"); !strings.Contains(p, "/confirm") || !strings.Contains(p, "orders@dev") {
+	if p := admin("/init\n这个群负责退款联调，环境 SIT3。\n请绑定 orders 的 main 和 dev 两个分支。"); !strings.Contains(p, "初始化完成") || strings.Contains(p, "/confirm") {
 		t.Fatal(p)
 	}
-	if p := send("member", "/confirm"); !strings.Contains(p, "管理员") {
-		t.Fatal(p)
+	g, err := b.store.GetGroup("draft")
+	if err != nil || g == nil || !g.Enabled || g.DefaultEnv != "sit3" || !strings.Contains(b.ws.ReadContext("draft"), "先查退款") {
+		t.Fatalf("init not applied immediately: %+v %v", g, err)
 	}
-	if p := send("admin2", "/confirm"); !strings.Contains(p, "没有") {
-		t.Fatal(p)
+	bound := projects(g)
+	if len(bound) != 2 || bound[0].Branch != "main" || bound[1].Branch != "dev" || bound[0].Dir == "" || bound[1].Dir == "" || bound[0].Dir == bound[1].Dir || bound[0].Dir == repo || bound[1].Dir == repo {
+		t.Fatalf("expected two separate worktrees: %+v", bound)
 	}
-	if p := b.resolveDraft(t.Context(), &wecom.IncomingMessage{ChatType: "group", ChatID: "other", UserID: "admin1", BotName: "main"}, parsedCmd{name: "/confirm"}); !strings.Contains(p, "没有") {
-		t.Fatal(p)
-	}
+
 	answer = "{\"background\":\"先查退款，再核对账单\"}"
-	if p := admin("/context 把核对账单也加上"); !strings.Contains(p, "orders@main") || !strings.Contains(p, "账单") {
+	if p := admin("/context 把核对账单也加上"); !strings.Contains(p, "已更新") || strings.Contains(p, "/confirm") {
 		t.Fatal(p)
 	}
-	if g, err := b.store.GetGroup("draft"); err != nil || g != nil || b.ws.ReadContext("draft") != "" {
-		t.Fatalf("preview wrote state: %+v %v", g, err)
+	edited, err := b.store.GetGroup("draft")
+	original := b.ws.ReadContext("draft")
+	if err != nil || edited == nil || !edited.Enabled || edited.DefaultEnv != "sit3" || edited.Epoch != g.Epoch || !slices.Equal(projects(edited), bound) || !strings.Contains(original, "核对账单") {
+		t.Fatalf("background update changed bindings or failed: %+v %v", edited, err)
 	}
 	calls := a.snapshotCalls()
-	if len(calls) != 2 || !strings.Contains(calls[1].UserPrompt, "先查退款") || strings.Contains(calls[1].UserPrompt, repo) || calls[1].SessionKey != "" {
-		t.Fatal("unexpected maintenance context")
+	if len(calls) != 2 || !strings.Contains(calls[1].UserPrompt, "先查退款") || strings.Contains(calls[1].UserPrompt, repo) || calls[1].SessionKey != "" || calls[0].WorkDir == calls[1].WorkDir {
+		t.Fatal("maintenance must use independent text-only calls and the last saved context")
 	}
-	if p := admin("/confirm"); !strings.Contains(p, "初始化完成") {
-		t.Fatal(p)
-	}
-	g, _ := b.store.GetGroup("draft")
-	original := b.ws.ReadContext("draft")
-	if g == nil || !g.Enabled || g.DefaultEnv != "sit3" || len(projects(g)) != 2 || !strings.Contains(original, "核对账单") {
-		t.Fatalf("wrong state: %+v %q", g, original)
-	}
+
 	send("member", "查询退款明细")
 	answer = "{\"background\":\"先查退款，再核对账单和库存\"}"
-	if p := admin("/context 增加库存说明"); !strings.Contains(p, "/confirm") {
-		t.Fatal(p)
-	}
-	if p := admin("/confirm"); !strings.Contains(p, "已更新") {
+	if p := admin("/context 增加库存说明"); !strings.Contains(p, "已更新") || !strings.Contains(b.ws.ReadContext("draft"), "库存") {
 		t.Fatal(p)
 	}
 	send("member", "继续查询")
 	calls = a.snapshotCalls()
-	if len(calls) != 5 || calls[3].ThreadID != "" || strings.Contains(calls[3].UserPrompt, "查询退款明细") || calls[4].ThreadID != "member-thread" {
-		t.Fatalf("ordinary thread lost or leaked into draft, calls=%d lastThread=%s", len(calls), calls[len(calls)-1].ThreadID)
+	if len(calls) != 5 || calls[3].ThreadID != "" || calls[3].SessionKey != "" || strings.Contains(calls[3].UserPrompt, "查询退款明细") || calls[4].ThreadID != "member-thread" || !strings.Contains(calls[4].UserPrompt, "库存") {
+		t.Fatal("member history leaked into maintenance, or the member lost the thread or new context")
 	}
 	if p := admin("/context history"); !strings.Contains(p, "1. ") {
 		t.Fatal(p)
 	}
-	if p := admin("/context rollback"); !strings.Contains(p, "/confirm") {
+	if p := admin("/context rollback"); !strings.Contains(p, "已恢复") || strings.Contains(p, "/confirm") || b.ws.ReadContext("draft") != original {
 		t.Fatal(p)
 	}
-	if p := admin("/confirm"); !strings.Contains(p, "已更新") || b.ws.ReadContext("draft") != original {
+	if s, err := b.store.GetSession("draft", "member", "claude"); err != nil || s == nil || s.ThreadID != "member-thread" {
+		t.Fatal("background-only rollback lost member session")
+	}
+	if p := admin("/init 绑定 orders 的 dev 分支，环境 SIT6"); !strings.Contains(p, "初始化完成") || strings.Contains(p, "/confirm") {
 		t.Fatal(p)
 	}
-	if p := admin("/init 绑定 orders 的 dev 分支，环境 SIT6"); !strings.Contains(p, "/confirm") {
-		t.Fatal(p)
-	}
-	if p := admin("/confirm"); !strings.Contains(p, "初始化完成") {
-		t.Fatal(p)
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || g.DefaultEnv != "sit6" || len(projects(g)) != 1 || g.Branch != "dev" {
+		t.Fatalf("binding not applied: %+v %v", g, err)
 	}
 	if s, err := b.store.GetSession("draft", "member", "claude"); err != nil || s != nil {
 		t.Fatal("project replacement kept old session")
 	}
 	admin("/off")
 	admin("/role qa")
-	if p := admin("/context rollback 1"); !strings.Contains(p, "orders@main") || !strings.Contains(p, "清空旧会话") {
+	if p := admin("/context rollback 1"); !strings.Contains(p, "已恢复") {
 		t.Fatal(p)
 	}
-	if p := admin("/confirm"); !strings.Contains(p, "已更新") {
-		t.Fatal(p)
+	g, err = b.store.GetGroup("draft")
+	if err != nil || g == nil || g.Enabled || g.Role != "qa" || !slices.Equal(projects(g), bound) || g.DefaultEnv != "sit3" || b.ws.ReadContext("draft") != original {
+		t.Fatalf("bad restored group %+v %v", g, err)
 	}
-	g, _ = b.store.GetGroup("draft")
-	if g.Enabled || g.Role != "qa" || len(projects(g)) != 2 || g.DefaultEnv != "sit3" || b.ws.ReadContext("draft") != original {
-		t.Fatalf("bad restored group %+v", g)
+	if len(a.snapshotCalls()) != 5 {
+		t.Fatal("fixed grammar or rollback unexpectedly invoked the model")
 	}
 }
 
-func TestContextDraftStaleInvalidOrCancelled(t *testing.T) {
+func TestContextUpdateRejectsUnauthorizedAndInvalid(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
 	answer := "{\"background\":\"可用\"}"
-	b, a, send := draftHarness(t, nil, func(r agent.TurnRequest) string { return answer })
+	b, a, send := draftHarness(t, nil, func(agent.TurnRequest) string { return answer })
 	admin := func(cmd string) string { return send("admin1", cmd) }
 	admin("/init")
-	send("member", "/context 新说明")
-	b.HandleMessage(t.Context(), &mockTransport{}, &wecom.IncomingMessage{ChatID: "draft", ChatType: "group", UserID: "admin1", BotName: "main", MsgID: "media", Text: "/context 删除背景", Images: []wecom.MediaAttachment{{}}})
-	if len(a.snapshotCalls()) != 0 {
-		t.Fatal("unauthorized or media request reached model")
-	}
-	if p := admin("/context 新说明"); !strings.Contains(p, "/confirm") {
-		t.Fatal(p)
-	}
-	if p := admin("/cancel"); !strings.Contains(p, "已放弃") {
-		t.Fatal(p)
-	}
-	if p := admin("/confirm"); !strings.Contains(p, "没有") {
-		t.Fatal(p)
-	}
-	admin("/context 再试")
-	b.room("draft").draft.expires = time.Now().Add(-time.Minute)
-	if p := admin("/confirm"); !strings.Contains(p, "过期") {
-		t.Fatal(p)
-	}
-	admin("/context 待确认")
-	send("admin2", "/context append 人工追加")
-	if p := admin("/confirm"); !strings.Contains(p, "失效") {
-		t.Fatal(p)
-	}
 	original := b.ws.ReadContext("draft")
-	if !strings.Contains(original, "人工追加") {
-		t.Fatal(original)
-	}
-	admin("/context 先生成一版")
-	for _, bad := range []string{"broken", "{\"role\":\"admin\",\"background\":\"注入\"}", "{\"background\":\"假\",\"projects\":[\"unknown@main\"]}", "{\"background\":\"假\",\"projects\":[\"a@../bad\"]}", "{\"projects\":[],\"background\":\"删除所有\"}", "{\"clarify\":\"绑定哪个仓库？\"}"} {
-		answer = bad
-		if p := admin("/context 修改上一版"); strings.Contains(p, "/confirm") {
+	for _, cmd := range []string{"/context 新说明", "/context set 覆盖", "/context rollback", "/init ai 新群说明"} {
+		if p := send("member", cmd); !strings.Contains(p, "管理员") {
 			t.Fatal(p)
 		}
-		if p := admin("/confirm"); !strings.Contains(p, "没有") || b.ws.ReadContext("draft") != original {
-			t.Fatal("failed edit left confirmable draft: " + p)
+	}
+	for _, msg := range []*wecom.IncomingMessage{
+		{MsgID: "media", Images: []wecom.MediaAttachment{{}}},
+		{MsgID: "quote", HasQuote: true, QuoteText: "引用"},
+		{MsgID: "voice", FromVoice: true},
+	} {
+		msg.ChatID, msg.ChatType, msg.UserID, msg.BotName, msg.Text = "draft", "group", "admin1", "main", "/context 删除背景"
+		b.HandleMessage(t.Context(), &mockTransport{}, msg)
+	}
+	if len(a.snapshotCalls()) != 0 || b.ws.ReadContext("draft") != original {
+		t.Fatal("unauthorized or indirect edit changed the workspace or reached the model")
+	}
+	if p := admin("/context 新说明"); !strings.Contains(p, "已更新") {
+		t.Fatal(p)
+	}
+	original = b.ws.ReadContext("draft")
+	if !strings.Contains(original, "可用") {
+		t.Fatal("successful edit did not persist")
+	}
+	history, err := b.store.ContextHistory("draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"broken", "{\"role\":\"admin\",\"background\":\"注入\"}", "{\"background\":\"假\",\"projects\":[\"unknown@main\"]}", "{\"background\":\"假\",\"projects\":[\"a@../bad\"]}", "{\"projects\":[],\"background\":\"删除所有\"}", "{\"clarify\":\"绑定哪个仓库？\"}"} {
+		answer = bad
+		if p := admin("/context 修改上一版"); p == "" || strings.Contains(p, "已更新") || strings.Contains(p, "/confirm") || b.ws.ReadContext("draft") != original {
+			t.Fatalf("unsafe answer committed: %s", p)
 		}
+	}
+	if current, err := b.store.ContextHistory("draft"); err != nil || !reflect.DeepEqual(current, history) {
+		t.Fatal("invalid proposals modified history")
+	}
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || !g.Enabled || g.RepoOriginPath != "" || g.Role == "admin" {
+		t.Fatal("invalid proposal changed settings")
 	}
 	for i := range 7 {
 		admin(fmt.Sprintf("/context set literal-%d", i))
@@ -176,6 +173,11 @@ func TestContextDraftStaleInvalidOrCancelled(t *testing.T) {
 	h, err := b.store.ContextHistory("draft")
 	if err != nil || len(h) != 5 || h[0].Text != "literal-5" || h[4].Text != "literal-1" {
 		t.Fatalf("history %v %v", h, err)
+	}
+	for _, cmd := range []string{"/context rollback 99", "/init orders@bad..name"} {
+		if p := admin(cmd); p == "" || strings.Contains(p, "已恢复") || strings.Contains(p, "初始化完成") || b.ws.ReadContext("draft") != "literal-6" {
+			t.Fatal(p)
+		}
 	}
 	if err := b.store.SetKV("context-history:draft", "invalid"); err != nil {
 		t.Fatal(err)
@@ -185,60 +187,216 @@ func TestContextDraftStaleInvalidOrCancelled(t *testing.T) {
 	}
 }
 
-func TestContextDraftCancelWhileEditing(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
-	b, _, send := draftHarness(t, nil, func(r agent.TurnRequest) string {
-		if strings.Contains(r.UserPrompt, "补上") {
-			close(started)
-			<-release
-		}
-		return "{\"background\":\"草稿\"}"
-	})
+func TestContextUpdateOnlyAppliesRequestedTargets(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+	repo := initTestGitRepo(t, "main", "base")
+	runGitCmd(t, repo, "branch", "dev")
+	answer := ""
+	b, _, send := draftHarness(t, map[string]string{"orders": repo}, func(agent.TurnRequest) string { return answer })
 	admin := func(cmd string) string { return send("admin1", cmd) }
-	admin("/init")
-	admin("/context 启动")
-	done := make(chan string, 1)
-	go func() { done <- admin("/context 再补上一点") }()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		close(release)
-		t.Fatal("missing edit")
+	if p := admin("/init orders@main env SIT3"); !strings.Contains(p, "初始化完成") {
+		t.Fatal(p)
 	}
-	early := admin("/confirm")
-	cancel := admin("/cancel")
-	close(release)
-	result := <-done
-	if strings.Contains(early, "已更新") || !strings.Contains(cancel, "已放弃") || strings.Contains(result, "/confirm") || b.room("draft").draft != nil {
-		t.Fatalf("wrong cancellation %q %q %q", early, cancel, result)
+	original := b.ws.ReadContext("draft")
+	for _, response := range []string{
+		`{"background":"联调","projects":["orders@dev"]}`,
+		`{"background":"联调","projects":["orders"]}`,
+		`{"background":"联调","env":"SIT6"}`,
+	} {
+		answer = response
+		if p := admin("/context 补充 orders 的退款说明"); !strings.Contains(p, "未保存") || b.ws.ReadContext("draft") != original {
+			t.Fatalf("unrequested change applied: %q", p)
+		}
+	}
+	answer = `{"background":"退款联调","projects":["orders@dev"],"env":"SIT6"}`
+	if p := admin("/context 把 orders 切到 dev 分支，默认环境改为 SIT6"); !strings.Contains(p, "已更新") {
+		t.Fatal(p)
+	}
+	g, err := b.store.GetGroup("draft")
+	if err != nil || g == nil || g.Branch != "dev" || g.DefaultEnv != "sit6" || !strings.Contains(b.ws.ReadContext("draft"), "退款联调") {
+		t.Fatalf("explicit change not applied: %+v %v", g, err)
 	}
 }
 
-func TestContextDraftLongHistoryAndManualChange(t *testing.T) {
-	b, _, send := draftHarness(t, nil, func(agent.TurnRequest) string { return "{\"background\":\"整理后\"}" })
+func TestContextUpdateKeepsUnmentionedBranches(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+	repo := initTestGitRepo(t, "main", "base")
+	runGitCmd(t, repo, "branch", "dev")
+	answer := `{"background":"联调","projects":["orders@main"],"env":"SIT6"}`
+	b, _, send := draftHarness(t, map[string]string{"orders": repo}, func(agent.TurnRequest) string { return answer })
+	admin := func(cmd string) string { return send("admin1", cmd) }
+	if p := admin("/init orders@main, orders@dev env SIT3"); !strings.Contains(p, "初始化完成") {
+		t.Fatal(p)
+	}
+	before, err := b.store.GetGroup("draft")
+	if err != nil || before == nil || len(projects(before)) != 2 {
+		t.Fatalf("expected two branches: %+v %v", before, err)
+	}
+	original := b.ws.ReadContext("draft")
+	for _, cmd := range []string{
+		"/context 把默认环境改成 SIT6，保留两个分支",
+		"/context 删除 orders 的旧说明，环境改成 SIT6",
+		"/context 只保留 orders 的联调说明，环境改成 SIT6",
+	} {
+		if p := admin(cmd); !strings.Contains(p, "未保存") {
+			t.Fatalf("unrequested branch removal applied: %q", p)
+		}
+		if g, err := b.store.GetGroup("draft"); err != nil || !reflect.DeepEqual(g, before) || b.ws.ReadContext("draft") != original {
+			t.Fatal("rejected edit changed group or background")
+		}
+	}
+	answer = `{"background":"联调","projects":["orders"],"env":"SIT6"}`
+	if p := admin("/context 把 orders 默认环境改成 SIT6"); !strings.Contains(p, "未保存") {
+		t.Fatalf("unrequested local checkout applied: %q", p)
+	}
+	answer = `{"background":"联调","projects":["orders@main"],"env":"SIT6"}`
+	if p := admin("/context 移除 orders@dev 分支，环境改成 SIT6"); !strings.Contains(p, "已更新") {
+		t.Fatal(p)
+	}
+	if g, err := b.store.GetGroup("draft"); err != nil || g == nil || len(projects(g)) != 1 || g.Branch != "main" || g.DefaultEnv != "sit6" {
+		t.Fatalf("explicit branch removal failed: %+v %v", g, err)
+	}
+}
+
+func TestContextUpdateKeepsUnmentionedProjects(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	repos := map[string]string{"orders": t.TempDir(), "pay": t.TempDir()}
+	answer := `{"background":"补充","projects":["orders"]}`
+	b, _, send := draftHarness(t, repos, func(agent.TurnRequest) string { return answer })
+	admin := func(cmd string) string { return send("admin1", cmd) }
+	admin("/init orders, pay env SIT3")
+	before, _ := b.store.GetGroup("draft")
+	if before == nil || len(before.RelatedDirs) != 1 {
+		t.Fatal("fixture")
+	}
+	if p := admin("/context 补充 orders 的退款说明"); !strings.Contains(p, "未保存") {
+		t.Fatal(p)
+	}
+	answer = `{"background":"补充","projects":["pay","Orders"]}`
+	if p := admin("/context 补充 orders 的退款说明"); !strings.Contains(p, "已更新") {
+		t.Fatal(p)
+	}
+	g, _ := b.store.GetGroup("draft")
+	if g.Epoch != before.Epoch || g.RepoAlias != "orders" || !slices.Equal(g.RelatedDirs, before.RelatedDirs) || g.DefaultEnv != "sit3" {
+		t.Fatal("reordered list replaced the workspace")
+	}
+	answer = `{"background":"补充","projects":["orders"]}`
+	if p := admin("/context 移除 pay 项目"); !strings.Contains(p, "已更新") {
+		t.Fatal(p)
+	}
+	if g, _ = b.store.GetGroup("draft"); len(g.RelatedDirs) != 0 {
+		t.Fatal("explicit removal ignored")
+	}
+}
+
+func TestContextUpdateInterruptedOrStale(t *testing.T) {
+	for _, tc := range []string{"stop", "other-admin", "other-agent-edit", "manual-edit", "revoked"} {
+		t.Run(tc, func(t *testing.T) {
+			testcli.Isolate(t, t.TempDir())
+			started, release := make(chan struct{}), make(chan struct{})
+			b, a, send := draftHarness(t, nil, func(r agent.TurnRequest) string {
+				if strings.Contains(r.UserPrompt, "稍后返回") {
+					close(started)
+					select {
+					case <-release:
+					case <-time.After(10 * time.Second):
+						t.Error("concurrent operation blocked behind the model")
+					}
+				}
+				if strings.Contains(r.UserPrompt, "先写入") {
+					return "{\"background\":\"管理员乙的说明\"}"
+				}
+				return "{\"background\":\"模型补充\"}"
+			})
+			send("admin1", "/init")
+			send("admin1", "/context set 原说明")
+			done := make(chan string, 1)
+			go func() { done <- send("admin1", "/context 稍后返回") }()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				close(release)
+				t.Fatal("model was not started")
+			}
+			want, wantCalls := "原说明", 2
+			switch tc {
+			case "stop":
+				if p := send("admin1", "/stop"); !strings.Contains(p, "已请求停止") {
+					t.Errorf("stop failed: %s", p)
+				}
+			case "other-admin":
+				want = "另一管理员更新"
+				if p := send("admin2", "/context set "+want); !strings.Contains(p, "已更新") {
+					t.Errorf("concurrent edit failed: %s", p)
+				}
+			case "other-agent-edit":
+				if p := send("admin2", "/context 先写入"); !strings.Contains(p, "已更新") {
+					t.Errorf("concurrent model edit failed: %s", p)
+				}
+				want, wantCalls = b.ws.ReadContext("draft"), 3
+				if !strings.Contains(want, "管理员乙的说明") {
+					t.Error("the faster edit did not take effect")
+				}
+			case "manual-edit":
+				want = "改自本机"
+				if _, err := b.ws.WriteContext("draft", want); err != nil {
+					t.Error(err)
+				}
+			case "revoked":
+				b.adminMu.Lock()
+				delete(b.configAdmins, "admin1")
+				b.adminMu.Unlock()
+			}
+			before, err := b.store.ContextHistory("draft")
+			close(release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case p := <-done:
+				if !strings.Contains(p, "未保存") || strings.Contains(p, "已更新") || strings.Contains(p, "/confirm") || b.ws.ReadContext("draft") != want {
+					t.Fatalf("late result replaced newer context or reported success: %q", p)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("edit did not return")
+			}
+			if after, err := b.store.ContextHistory("draft"); err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatal("interrupted edit changed history")
+			}
+			if p := send("admin2", "/context 补充最新信息"); !strings.Contains(p, "已更新") || len(a.snapshotCalls()) != wantCalls {
+				t.Fatalf("next administrator blocked after rejection: %q", p)
+			}
+		})
+	}
+}
+
+func TestContextUpdateLongHistoryAndCommandList(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	b, a, send := draftHarness(t, nil, func(agent.TurnRequest) string { return "{\"background\":\"不应调用\"}" })
 	admin := func(cmd string) string { return send("admin1", cmd) }
 	admin("/init")
 	long := strings.Repeat("业务背景", 500) + "结尾"
 	admin("/context set " + long)
 	admin("/context clear")
-	if p := admin("/context rollback"); !strings.Contains(p, "恢复全文") || !strings.Contains(p, "/confirm") {
+	if p := admin("/context rollback"); !strings.Contains(p, "已恢复") || b.ws.ReadContext("draft") != long {
 		t.Fatal(p)
 	}
-	if p := admin("/confirm"); !strings.Contains(p, "已更新") || b.ws.ReadContext("draft") != long {
-		t.Fatal(p)
+	if len(a.snapshotCalls()) != 0 {
+		t.Fatal("literal edit or rollback invoked the agent")
 	}
-	if p := admin("/context 帮我整理已有说明"); !strings.Contains(p, "/confirm") {
-		t.Fatal(p)
-	}
-	if _, err := b.ws.WriteContext("draft", "改自本机"); err != nil {
-		t.Fatal(err)
-	}
-	if p := admin("/confirm"); !strings.Contains(p, "失效") || b.ws.ReadContext("draft") != "改自本机" {
-		t.Fatal(p)
+	for _, name := range []string{"/confirm", "/cancel"} {
+		if _, ok := parseCommand(name); ok || strings.Contains(admin("/help"), name) {
+			t.Fatalf("obsolete command %s still registered or advertised", name)
+		}
 	}
 }
 
-func TestContextDraftNativeInitAndLegacy(t *testing.T) {
+func TestContextUpdateNativeInitAndShortForm(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
 	b, a, send := draftHarness(t, map[string]string{"orders": t.TempDir()}, func(agent.TurnRequest) string { return "{\"background\":\"只看本期订单\"}" })
 	b.cfg.GroupMode = "native-full"
 	admin := func(cmd string) string { return send("admin1", cmd) }
@@ -246,10 +404,7 @@ func TestContextDraftNativeInitAndLegacy(t *testing.T) {
 		t.Fatal(p)
 	}
 	admin("/off")
-	if p := admin("/init ai 帮我整理"); !strings.Contains(p, "native-full") || !strings.Contains(p, "/confirm") {
-		t.Fatal(p)
-	}
-	if p := admin("/confirm"); !strings.Contains(p, "native-full") || !strings.Contains(p, "初始化完成") {
+	if p := admin("/init ai 帮我整理"); !strings.Contains(p, "native-full") || strings.Contains(p, "/confirm") || !strings.Contains(p, "初始化完成") {
 		t.Fatal(p)
 	}
 	admin("/off")
@@ -265,13 +420,13 @@ func TestContextDraftNativeInitAndLegacy(t *testing.T) {
 	if p := admin("/init ai 开群"); !strings.Contains(p, "不支持原生群模式") {
 		t.Fatal(p)
 	}
-	admin("/confirm")
 	if g, _ := b.store.GetGroup("draft"); g.Enabled {
 		t.Fatal("opened unsupported native group")
 	}
 }
 
-func TestContextDraftRestoreRelatedAlias(t *testing.T) {
+func TestContextUpdateRestoreRelatedAlias(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
 	repos := map[string]string{"orders": t.TempDir(), "pay": t.TempDir(), "other": t.TempDir()}
 	b, _, send := draftHarness(t, repos, func(agent.TurnRequest) string { return "{\"background\":\"新说明\"}" })
 	admin := func(cmd string) string { return send("admin1", cmd) }
@@ -280,38 +435,10 @@ func TestContextDraftRestoreRelatedAlias(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	if p := admin("/context rollback"); !strings.Contains(p, "orders, pay") || !strings.Contains(p, "/confirm") {
-		t.Fatal(p)
-	}
-	if p := admin("/confirm"); !strings.Contains(p, "已更新") {
+	if p := admin("/context rollback"); !strings.Contains(p, "已恢复") || strings.Contains(p, "/confirm") {
 		t.Fatal(p)
 	}
 	if g, _ := b.store.GetGroup("draft"); g.RepoAlias != "orders" || len(g.RelatedDirs) != 1 || g.RelatedDirs[0] != repos["pay"] {
 		t.Fatalf("wrong restored projects %+v", g)
-	}
-}
-
-func TestContextDraftConflictingAdmin(t *testing.T) {
-	_, a, send := draftHarness(t, nil, func(agent.TurnRequest) string { return "{\"background\":\"新说明\"}" })
-	send("admin1", "/init")
-	send("admin1", "/context 计划甲")
-	if p := send("admin2", "/context 计划乙"); !strings.Contains(p, "另一位管理员") || len(a.snapshotCalls()) != 1 {
-		t.Fatal(p)
-	}
-	send("admin2", "/context set 明确变更")
-	if p := send("admin2", "/context 计划乙"); !strings.Contains(p, "/confirm") || len(a.snapshotCalls()) != 2 {
-		t.Fatal(p)
-	}
-	if p := send("admin1", "/confirm"); !strings.Contains(p, "没有") {
-		t.Fatal(p)
-	}
-	send("admin2", "/context rollback 99")
-	if p := send("admin2", "/confirm"); !strings.Contains(p, "没有") {
-		t.Fatal(p)
-	}
-	send("admin2", "/context 生成新计划")
-	send("admin2", "/init orders@bad..name")
-	if p := send("admin2", "/confirm"); !strings.Contains(p, "没有") {
-		t.Fatal(p)
 	}
 }

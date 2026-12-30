@@ -13,7 +13,7 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/testcli"
 )
 
-func TestInitMultiBranchAndPreview(t *testing.T) {
+func TestInitMultiBranchFormsApplyDirectly(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
@@ -34,29 +34,21 @@ func TestInitMultiBranchAndPreview(t *testing.T) {
 	}
 
 	const natural = "/init 绑定 act 的 main 和 release/1.0 分支，还有 pay 的 dev 分支，环境 SIT6，角色测试，用 codex"
-	reply := send("preview", natural)
-	_, block, ok := strings.Cut(reply, "```\n")
-	command, _, closed := strings.Cut(block, "\n```")
-	if !ok || !closed || !strings.Contains(reply, "预览") || !strings.Contains(reply, "未修改") ||
-		command != "/init\nprojects: act@main, act@release/1.0, pay@dev\nenv: SIT6\nrole: qa\nagent: codex" {
-		t.Fatalf("preview is not copyable: %q", reply)
-	}
-	if g, err := b.store.GetGroup("preview"); err != nil || g != nil {
-		t.Fatalf("preview created a group: %+v, %v", g, err)
-	}
-	if _, err := os.Stat(b.ws.GroupDir("preview")); !os.IsNotExist(err) {
-		t.Fatalf("preview created a group directory: %v", err)
-	}
-	if len(a.snapshotCalls())+len(codex.snapshotCalls()) != 0 {
-		t.Fatal("a preview reached the model")
-	}
-	sendMsg(b, tr, "preview", "group", "alice", "denied", command, "")
+	sendMsg(b, tr, "natural", "group", "alice", "denied", natural, "")
 	if !strings.Contains(tr.latest(), "仅管理员") {
-		t.Fatal("a member could confirm the plan")
+		t.Fatal("a member could initialize the group")
+	}
+	if g, err := b.store.GetGroup("natural"); err != nil || g != nil {
+		t.Fatalf("unauthorized initialization created a group: %+v, %v", g, err)
+	}
+	if _, err := os.Stat(b.ws.GroupDir("natural")); !os.IsNotExist(err) {
+		t.Fatalf("unauthorized initialization created a group directory: %v", err)
 	}
 
+	dirs := map[string]bool{}
 	for _, tc := range []struct{ chat, text string }{
-		{"preview", command},
+		{"natural", natural},
+		{"template", "/init\nprojects: act@main, act@release/1.0, pay@dev\nenv: SIT6\nrole: qa\nagent: codex"},
 		{"direct", "/init act@main, act@release/1.0, pay@dev env SIT6 role qa agent codex"},
 	} {
 		chat := tc.chat
@@ -64,10 +56,9 @@ func TestInitMultiBranchAndPreview(t *testing.T) {
 			t.Fatalf("%s failed: %q", chat, got)
 		}
 		g, _ := b.store.GetGroup(chat)
-		if g == nil || g.Agent != "codex" || g.Role != "qa" || g.DefaultEnv != "sit6" || len(projects(g)) != 3 {
+		if g == nil || !g.Enabled || g.Agent != "codex" || g.Role != "qa" || g.DefaultEnv != "sit6" || len(projects(g)) != 3 {
 			t.Fatalf("bad binding: %+v", g)
 		}
-		dirs := map[string]bool{}
 		list := send(chat, "/project list")
 		ctx := b.ws.ReadContext(chat)
 		for i, name := range []string{"act @ main", "act @ release/1.0", "pay @ dev"} {
@@ -79,6 +70,9 @@ func TestInitMultiBranchAndPreview(t *testing.T) {
 			}
 			dirs[p.Dir] = true
 		}
+	}
+	if len(a.snapshotCalls())+len(codex.snapshotCalls()) != 0 {
+		t.Fatal("deterministic initialization reached the model")
 	}
 	if got := send("direct", "/project add pay@other"); !strings.Contains(got, "已绑定") {
 		t.Fatalf("adding another secondary branch failed: %q", got)
@@ -171,16 +165,14 @@ func TestInitRejectsAmbiguityBeforeGitOrGroupChanges(t *testing.T) {
 	if g == nil || g.Enabled || g.RepoAlias != "act" || g.DefaultEnv != "sit6" {
 		t.Fatal("invalid fixture")
 	}
-	// No Git executable is available. Even a valid preview must succeed.
+	// Reject ambiguous input before Git and preserve the disabled room.
 	t.Setenv("PATH", t.TempDir())
-	dispatch(b, tr, "preview", "owner", "/init 绑定 act 的 main 和 dev 分支，环境 SIT3，角色研发，用 codex")
-	if !strings.Contains(tr.latest(), "预览") || !strings.Contains(tr.latest(), "act@main, act@dev") {
-		t.Fatalf("unexpected preview: %q", tr.latest())
-	}
 	for i, cmd := range []string{
 		"/init 不存在的项目", "/init 旧版背景群", "/init 绑订 act 的 main 分支",
 		"/init 绑定 act 的 main 分支，还有 unknown 的 dev 分支", "/init 绑定 act 的 main 分支，环镜 SIT3",
 		"/init 绑定 act 的 main 分支，角色测试，角色产品", "/init 绑定 act 的 main 分支 或者 dev 分支",
+		"/init 绑定 act 的 main 和 main 分支", "/init 绑定 act 的 main 分支，还有 alias 的 main 分支",
+		"/init 绑定 act，alias 的 main 分支", "/init 绑定 act 的 main 和 bad..branch 分支",
 		"/init act@main, act@main", "/init act@main, alias@main", "/init act, alias@main",
 		"/init act@main, act", "/init act@main, pay@dev env SIT6 env SIT3", "/init act@main role qx",
 		"/init act@main, pay@dev env SIT6 rol qa", "/init act@main, pay@dev agent codex extra",
@@ -202,28 +194,39 @@ func TestInitRejectsAmbiguityBeforeGitOrGroupChanges(t *testing.T) {
 		t.Fatal("invalid command triggered a model call")
 	}
 	if dirs, _ := os.ReadDir(filepath.Join(b.ws.GroupDir("g"), "worktrees")); len(dirs) != 0 {
-		t.Fatal("preview created worktrees")
+		t.Fatal("ambiguous input created worktrees")
 	}
 }
 
-func TestInitNaturalNamesAndTemplateRoundTrip(t *testing.T) {
+func TestInitNaturalNamesAndTemplateApplyDirectly(t *testing.T) {
 	testcli.Isolate(t, t.TempDir())
-	b, _, tr := fixture(t)
-	b.cfg.Repos = map[string]string{"用户服务": t.TempDir(), "App Library": t.TempDir()}
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+	users := initTestGitRepo(t, "main", "users")
+	runGitCmd(t, users, "branch", "feature/v2")
+	library := initTestGitRepo(t, "test", "library")
+	b, a, tr := fixture(t)
+	b.cfg.Repos = map[string]string{"用户服务": users, "App Library": library}
 	for i, input := range []string{
 		"/init 请帮我绑定用户服务的main、feature/v2分支，还有 App Library 的 test 分支；环境为SIT6，视角：产品，使用 codex。",
 		"/init 绑定 用户服务@main，用户服务@feature/v2，App Library@test，环境 SIT6，角色产品，用 codex",
+		"/init\nprojects: 用户服务@main, 用户服务@feature/v2, App Library@test\nenv: SIT6\nrole: pm\nagent: codex",
 	} {
-		dispatch(b, tr, fmt.Sprint(i), "owner", input)
-		_, code, ok := strings.Cut(tr.latest(), "```\n")
-		body, _, closed := strings.Cut(code, "\n```")
-		cmd, parsed := parseCommand(body)
-		spec, structured := parseStructuredInit(cmd.arg)
-		if !ok || !closed || !parsed || !structured || spec.invalid != "" || !reflect.DeepEqual(spec.projects,
-			[]initProjectEntry{{alias: "用户服务", branch: "main"}, {alias: "用户服务", branch: "feature/v2"}, {alias: "App Library", branch: "test"}}) ||
-			spec.roleRaw != "pm" || spec.agentRaw != "codex" || spec.envRaw != "SIT6" {
-			t.Errorf("natural project names lost in preview: %q", tr.latest())
+		chat := fmt.Sprint(i)
+		sendMsg(b, &tr.mockTransport, chat, "group", "owner", "init-"+chat, input, "")
+		g, err := b.store.GetGroup(chat)
+		if err != nil || g == nil || !g.Enabled || g.Role != "pm" || g.Agent != "codex" || g.DefaultEnv != "sit6" || len(projects(g)) != 3 {
+			t.Fatalf("initialization failed for %q: %v %q", input, err, tr.latest())
 		}
+		for j, name := range []string{"用户服务@main", "用户服务@feature/v2", "App Library@test"} {
+			p := projects(g)[j]
+			if p.Alias+"@"+p.Branch != name || p.Dir == "" || p.Dir == p.Repo {
+				t.Errorf("missing checkout %s for %q: %+v", name, input, p)
+			}
+		}
+	}
+	if len(a.calls) != 0 {
+		t.Fatal("fixed binding grammar invoked the agent")
 	}
 	spec, ok := parseStructuredInit("项目：\n用户服务 main\n环境：\nSIT6\n角色：\n测试\n引擎：\ncodex\n背景：流程\n注意：核对环境")
 	if !ok || spec.invalid != "" || len(spec.projects) != 1 || spec.projects[0].branch != "main" ||

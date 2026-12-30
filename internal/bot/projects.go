@@ -23,9 +23,8 @@ import (
 // Lock ordering: never acquire code or perform Git/network I/O while holding mu;
 // mu and syncMu are always short leaf critical sections.
 type roomState struct {
-	mu    sync.Mutex
-	code  sync.RWMutex
-	draft *contextDraft // guarded by mu, scoped to the initiating bot and administrator
+	mu   sync.Mutex
+	code sync.RWMutex
 
 	syncMu     sync.Mutex
 	syncSeq    uint64

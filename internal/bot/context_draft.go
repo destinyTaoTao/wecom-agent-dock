@@ -8,6 +8,7 @@ import (
 	"io"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,18 +21,13 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
 )
 
-// A room has one short-lived proposal. Nothing from an ordinary conversation
-// or another administrator's draft is used to generate or approve a revision.
-type contextDraft struct {
-	owner, bot         string
-	expires            time.Time
-	cfg                *config.Config
-	group              *store.Group
-	prior              store.ContextRevision
-	plan               structuredInitSpec
-	generating         bool
-	open, keepBindings bool
-	rollback           *store.ContextRevision
+// One request owns this snapshot. Recheck it after the agent or Git returns
+// so an older edit cannot overwrite a newer change made while it was running.
+type contextUpdate struct {
+	cfg                          *config.Config
+	group                        *store.Group
+	prior                        store.ContextRevision
+	open, keepBindings, rollback bool
 }
 
 func contextRevision(cfg *config.Config, g *store.Group, text string) store.ContextRevision {
@@ -101,92 +97,28 @@ func (b *Bot) saveContext(g *store.Group, text string, prior store.ContextRevisi
 	})
 }
 
-const draftChanged = "群设置、背景或权限已变化，草稿已失效。请重新发起整理。"
+const contextChangedReply = "群设置、背景或权限已变化，本次未保存，请重新发送。"
 
-func (b *Bot) newDraft(msg *wecom.IncomingMessage, open bool) (*contextDraft, error) {
-	g, err := b.store.GetGroup(msg.ChatID)
+// Caller holds room.mu while reading the group and its file.
+func (b *Bot) readContextUpdate(chat string, open bool) (*contextUpdate, error) {
+	g, err := b.store.GetGroup(chat)
 	if err != nil {
 		return nil, err
 	}
-	d := &contextDraft{owner: msg.UserID, bot: msg.BotName, cfg: b.config(), group: g, open: open, expires: time.Now().Add(10 * time.Minute)}
-	d.prior = contextRevision(d.cfg, g, b.ws.ReadContext(msg.ChatID))
-	return d, nil
+	cfg := b.config()
+	return &contextUpdate{cfg: cfg, group: g, open: open, prior: contextRevision(cfg, g, b.ws.ReadContext(chat))}, nil
 }
 
-func (d *contextDraft) ownedBy(msg *wecom.IncomingMessage) bool {
-	return d != nil && d.owner == msg.UserID && d.bot == msg.BotName && time.Now().Before(d.expires)
-}
-
-// Caller holds room.mu. Another administrator's preview stays private.
-func (r *roomState) discardDraft(msg *wecom.IncomingMessage) {
-	if r.draft.ownedBy(msg) {
-		r.draft = nil
-	}
-}
-
-// Call while room.mu is held. A routine branch refresh doesn't edit policy.
-func (d *contextDraft) current(b *Bot, chat string) bool {
-	if d == nil || !time.Now().Before(d.expires) || d.cfg != b.config() || !b.IsAdmin(d.owner) {
+// A routine branch refresh doesn't edit policy.
+func (u *contextUpdate) current(b *Bot, msg *wecom.IncomingMessage) bool {
+	if u.cfg != b.config() || !b.IsAdmin(msg.UserID) {
 		return false
 	}
-	g, err := b.store.GetGroup(chat)
-	if g != nil && d.group != nil {
-		g.LastSyncAt, g.UpdatedAt = d.group.LastSyncAt, d.group.UpdatedAt
+	g, err := b.store.GetGroup(msg.ChatID)
+	if g != nil && u.group != nil {
+		g.LastSyncAt, g.UpdatedAt = u.group.LastSyncAt, u.group.UpdatedAt
 	}
-	return err == nil && reflect.DeepEqual(g, d.group) && b.ws.ReadContext(chat) == d.prior.Text
-}
-
-const draftHint = "\n原管理员 10 分钟内发 /confirm 保存，/cancel 放弃。"
-
-func (b *Bot) rememberDraft(msg *wecom.IncomingMessage, d *contextDraft, plan structuredInitSpec, preview string) string {
-	if msg.ChatType != "group" {
-		return preview
-	}
-	room := b.room(msg.ChatID)
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	if d.generating && room.draft != d || !d.ownedBy(msg) || !d.current(b, msg.ChatID) {
-		return draftChanged
-	}
-	if pending := room.draft; !pending.ownedBy(msg) && pending.current(b, msg.ChatID) {
-		return "本群另一位管理员有待确认的草稿，请等待处理或过期。"
-	}
-	if len(preview) > 3400 {
-		return "预览过长，请精简后重试。未保存。"
-	}
-	plan.preview = false
-	d.plan = plan
-	d.generating = false
-	d.expires = time.Now().Add(10 * time.Minute)
-	room.draft = d
-	return preview + draftHint
-}
-
-func (b *Bot) resolveDraft(ctx context.Context, msg *wecom.IncomingMessage, cmd parsedCmd) string {
-	if msg.ChatType != "group" || cmd.arg != "" {
-		return "请在原群单独发送 /confirm 或 /cancel。"
-	}
-	room := b.room(msg.ChatID)
-	room.mu.Lock()
-	d := room.draft
-	if !d.ownedBy(msg) {
-		room.mu.Unlock()
-		return "当前没有你可操作的群背景草稿，可能已过期。"
-	}
-	if d.generating && cmd.name == "/confirm" {
-		room.mu.Unlock()
-		return "正在整理，收到新预览后再确认。"
-	}
-	room.draft = nil
-	valid := d.current(b, msg.ChatID)
-	room.mu.Unlock()
-	if cmd.name == "/cancel" {
-		return "已放弃群背景草稿。"
-	}
-	if !valid {
-		return draftChanged
-	}
-	return b.runInitPlan(ctx, msg, &d.plan, d)
+	return err == nil && reflect.DeepEqual(g, u.group) && b.ws.ReadContext(msg.ChatID) == u.prior.Text
 }
 
 const contextInstructions = `你为管理员整理本群的共享背景。仅输出一个 JSON 对象，不要代码围栏。
@@ -219,7 +151,7 @@ func readProposal(text string) (contextProposal, error) {
 	return p, nil
 }
 
-func (b *Bot) proposeContext(ctx context.Context, msg *wecom.IncomingMessage, arg string, open bool) string {
+func (b *Bot) updateContext(ctx context.Context, msg *wecom.IncomingMessage, arg string, open bool) string {
 	head, rest := splitFirstToken(arg)
 	if strings.EqualFold(head, "ai") || strings.EqualFold(head, "edit") {
 		arg = rest
@@ -229,43 +161,11 @@ func (b *Bot) proposeContext(ctx context.Context, msg *wecom.IncomingMessage, ar
 	}
 	room := b.room(msg.ChatID)
 	room.mu.Lock()
-	d, err := b.newDraft(msg, open)
-	prev := room.draft
+	d, err := b.readContextUpdate(msg.ChatID, open)
+	room.mu.Unlock()
 	if err != nil {
-		room.mu.Unlock()
 		return "读取群配置失败。"
 	}
-	var refinement *contextProposal
-	if prev.current(b, msg.ChatID) {
-		if !prev.ownedBy(msg) {
-			room.mu.Unlock()
-			return "本群另一位管理员有待确认的草稿，请等待处理或过期。"
-		}
-		if prev.generating {
-			room.mu.Unlock()
-			return "正在整理，请等待预览或发 /cancel 放弃。"
-		}
-		if !open && prev.rollback == nil {
-			p := prev.plan
-			refinement = &contextProposal{Background: p.background, Env: p.envRaw, Iteration: p.iteration, Projects: planNames(p.projects)}
-			if p.envRaw == "" && prev.prior.Env != "" {
-				refinement.Env = "clear"
-			}
-			d.open = prev.open
-		}
-	}
-	// Reserve the slot before waiting for the agent. A failed edit must
-	// never leave an older draft confirmable, nor resurrect a cancelled one.
-	d.generating = true
-	room.draft = d
-	room.mu.Unlock()
-	defer func() {
-		room.mu.Lock()
-		if room.draft == d && d.generating {
-			room.draft = nil
-		}
-		room.mu.Unlock()
-	}()
 	if !d.open && d.group == nil {
 		return "请先用 /init <description> 初始化本群。"
 	}
@@ -277,7 +177,20 @@ func (b *Bot) proposeContext(ctx context.Context, msg *wecom.IncomingMessage, ar
 	snap, _ := b.catalog(d.cfg, false)
 	query := strings.ToLower(arg)
 	notes := b.matchingDescriptions(snap, func(_ string, note projectDescription) bool { return note.matches(query) })
+	// A business name shared by several repositories is only a search hint.
+	byName := make(map[string]string)
+	for path, note := range notes {
+		for _, name := range note.Aliases {
+			key := strings.ToLower(name)
+			if previous, ok := byName[key]; ok && previous != path {
+				byName[key] = ""
+			} else if mentionsBinding(query, key) {
+				byName[key] = path
+			}
+		}
+	}
 	var hints []string
+	matched := make(map[string]string)
 	for _, p := range snap.Projects {
 		note, mentioned := notes[p.Path]
 		if len(candidates) < 80 || mentioned || strings.Contains(query, strings.ToLower(p.Alias)) {
@@ -285,39 +198,33 @@ func (b *Bot) proposeContext(ctx context.Context, msg *wecom.IncomingMessage, ar
 		}
 		if mentioned && len(hints) < 3 {
 			hints = append(hints, p.Alias+" · 别名 "+strings.Join(note.Aliases, "、"))
+			for _, name := range note.Aliases {
+				if byName[strings.ToLower(name)] == p.Path {
+					matched[strings.ToLower(p.Alias)] = p.Path
+				}
+			}
 		}
 	}
 	data, _ := json.Marshal(map[string]any{
 		"current": d.prior.Text, "projects": bindingNames(d.prior.Projects), "environment": d.prior.Env,
-		"candidates": candidates, "alias_hints": hints, "draft": refinement, "request": arg,
+		"candidates": candidates, "alias_hints": hints, "request": arg,
 	})
 	result, err := b.draftText(ctx, msg, d.cfg, contextInstructions, string(data))
 	if err != nil {
-		return "未生成草稿。" + err.Error() + "，也可用 /init template 或 /context append <text>。"
+		return "本次未保存。" + err.Error() + "，也可用 /init template 或 /context append <text>。"
 	}
 	p, err := readProposal(result)
 	if err != nil {
 		return err.Error()
 	}
 	if p.Clarify != "" {
-		return "请补充确认：" + p.Clarify + " 请重新发送完整说明。"
+		return "本次未保存。" + p.Clarify + " 请补充后重新发送。"
 	}
-	if refinement != nil {
-		if p.Projects == nil {
-			p.Projects = refinement.Projects
-		}
-		if p.Env == "" {
-			p.Env = refinement.Env
-		}
-		if p.Iteration == "" {
-			p.Iteration = refinement.Iteration
-		}
-	}
-	plan := structuredInitSpec{preview: true, background: strings.TrimSpace(p.Background), envRaw: strings.TrimSpace(p.Env), iteration: strings.TrimSpace(p.Iteration)}
-	// Explicit choices in the local /init preview may be carried forward.
-	// The model itself cannot set either of these fields.
-	if refinement != nil {
-		plan.roleRaw, plan.agentRaw = prev.plan.roleRaw, prev.plan.agentRaw
+	plan := structuredInitSpec{background: strings.TrimSpace(p.Background), envRaw: strings.TrimSpace(p.Env), iteration: strings.TrimSpace(p.Iteration)}
+	if env := strings.ToLower(plan.envRaw); env != "" && env != d.prior.Env &&
+		!config.MatchesScopeToken(query, env) && detectSingleEnvironment(d.cfg, query) != env &&
+		!(env == "clear" && strings.Contains(query, "环境")) {
+		return "整理结果包含本次未指定的环境，未保存。请写明目标环境。"
 	}
 	if plan.iteration == "" {
 		for line := range strings.SplitSeq(d.prior.Text, "\n") {
@@ -327,71 +234,107 @@ func (b *Bot) proposeContext(ctx context.Context, msg *wecom.IncomingMessage, ar
 			}
 		}
 	}
-	if p.Projects == nil || reflect.DeepEqual(p.Projects, bindingNames(d.prior.Projects)) && plan.roleRaw == "" && plan.agentRaw == "" {
-		d.keepBindings = true
-		if plan.envRaw == "" {
-			plan.envRaw = d.prior.Env
+	for _, name := range p.Projects {
+		if strings.ContainsAny(name, ",，、;；\r\n") {
+			return initExpressionHelp
 		}
-	} else {
-		for _, name := range p.Projects {
-			if strings.ContainsAny(name, ",，、;；\r\n") {
-				return initExpressionHelp
-			}
-			plan.addProjectList(name, false)
-		}
+		plan.addProjectList(name, false)
+	}
+	if plan.invalid != "" || !d.checkBindings(query, plan.projects, matched) {
+		return "整理结果中的项目或分支与本次说明不符，未保存。请写明目标项目和分支。"
+	}
+	if d.keepBindings && plan.envRaw == "" {
+		plan.envRaw = d.prior.Env
 	}
 	return b.runInitPlan(ctx, msg, &plan, d)
 }
 
-func planNames(items []initProjectEntry) []string {
-	var names []string
-	for _, item := range items {
-		name := item.alias
-		if item.branch != "" {
-			name += "@" + item.branch
-		}
-		names = append(names, name)
+// A substring of a repository or branch name isn't a separate target.
+func mentionsBinding(query, name string) bool {
+	if name == "" {
+		return false
 	}
-	return names
+	const boundary = "[^a-z0-9_./-]"
+	return regexp.MustCompile("(^|" + boundary + ")" + regexp.QuoteMeta(strings.ToLower(name)) + "($|" + boundary + ")").MatchString(query)
 }
 
-func (d *contextDraft) preview(spec *structuredInitSpec, env string) string {
-	var out strings.Builder
-	out.WriteString("📋 群背景预览，尚未保存。")
-	if d.open {
-		out.WriteString("确认后开启本群。")
-		if mode := d.cfg.NativeGroupMode(); mode != "" {
-			out.WriteString("\n⚠️ " + mode.Notice())
+var removeBinding = regexp.MustCompile("移除|删除|去掉|解绑|不再绑定|\\b(remove|unbind)\\b")
+var replaceBinding = regexp.MustCompile("换成|改成|改为|替换|切到|切换|改到|换到|切回|本地目录|\\b(replace|switch)\\b")
+
+// The agent can echo existing bindings in a different order. Only an explicit
+// change may reset sessions. Pin approved business names to their actual paths.
+func (u *contextUpdate) checkBindings(query string, next []initProjectEntry, hints map[string]string) bool {
+	if len(next) == 0 {
+		u.keepBindings = true
+		return true
+	}
+	type ref struct{ name, branch string }
+	remaining := make(map[ref]bool)
+	paths := make(map[string]string)
+	for _, p := range u.prior.Projects {
+		key := strings.ToLower(p.Alias)
+		remaining[ref{key, p.Branch}] = true
+		paths[key] = p.Repo
+	}
+	added := false
+	retained := make(map[string]bool)
+	for i, p := range next {
+		key := strings.ToLower(p.alias)
+		r := ref{key, p.branch}
+		if remaining[r] {
+			delete(remaining, r)
+			retained[key] = true
+			next[i].repo = paths[key]
+			continue
+		}
+		added = true
+		if !u.open && p.branch == "" && paths[key] != "" && !strings.Contains(query, "本地目录") {
+			return false
+		}
+		if p.branch != "" && !mentionsBinding(query, p.branch) {
+			return false
+		}
+		if !mentionsBinding(query, key) {
+			path := hints[key]
+			if path == "" && p.branch != "" {
+				path = paths[key]
+			}
+			if path == "" {
+				return false
+			}
+			next[i].repo = path
 		}
 	}
-	if d.rollback != nil {
-		out.WriteString("将恢复选定版本的背景、项目和环境，不恢复权限和会话。")
+	u.keepBindings = !added && len(remaining) == 0
+	if len(remaining) == 0 || u.open && (added || strings.Contains(query, "绑定")) {
+		return true
 	}
-	if !d.keepBindings {
-		fmt.Fprintf(&out, "\n项目  %s → %s（重新绑定，清空旧会话，确认时核验分支）", orNone(strings.Join(bindingNames(d.prior.Projects), ", ")), orNone(strings.Join(planNames(spec.projects), ", ")))
-	} else if len(d.prior.Projects) == 0 {
-		out.WriteString("\n未绑定项目，沿用当前模式的默认目录范围。")
-	} else {
-		out.WriteString("\n原项目绑定保持不变。")
+	if strings.Contains(query, "只保留") {
+		for _, p := range next {
+			if !mentionsBinding(query, p.branch) && !mentionsBinding(query, p.alias) && hints[strings.ToLower(p.alias)] == "" {
+				return false
+			}
+			for old := range remaining {
+				if strings.EqualFold(old.name, p.alias) && !mentionsBinding(query, p.branch) {
+					return false
+				}
+			}
+		}
+		return true
 	}
-	if d.prior.Env != env {
-		fmt.Fprintf(&out, "\n环境  %s → %s", orNone(d.prior.Env), orNone(env))
+	if !removeBinding.MatchString(query) && !(added && replaceBinding.MatchString(query)) {
+		return false
 	}
-	if spec.roleRaw != "" {
-		out.WriteString("\n视角  " + config.NormalizeRole(spec.roleRaw))
+	for old := range remaining {
+		// Keeping a sibling branch makes the repository name ambiguous.
+		if retained[old.name] && old.branch != "" && !mentionsBinding(query, old.branch) {
+			return false
+		}
+		if len(paths) > 1 && !mentionsBinding(query, old.name) && !mentionsBinding(query, old.branch) && hints[old.name] == "" {
+			return false
+		}
 	}
-	if spec.agentRaw != "" {
-		out.WriteString("\n引擎  " + spec.agentRaw)
-	}
-	if spec.iteration != "" {
-		fmt.Fprintf(&out, "\n迭代  %s", spec.iteration)
-	}
-	if d.rollback != nil && len(spec.background) > 2300 {
-		fmt.Fprintf(&out, "\n恢复全文（共 %d 字，下方仅预览开头）\n%s", utf8.RuneCountInString(spec.background), truncateForLog(spec.background, 480))
-	} else {
-		out.WriteString("\n保存后的背景\n" + orNone(spec.background))
-	}
-	return out.String()
+	return true
 }
 
 func orNone(s string) string {
@@ -401,12 +344,12 @@ func orNone(s string) string {
 	return s
 }
 
-func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, d *contextDraft, env string) string {
+func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, d *contextUpdate, spec *structuredInitSpec, env string) string {
 	room := b.room(msg.ChatID)
 	room.mu.Lock()
 	defer room.mu.Unlock()
-	if ctx.Err() != nil || !d.ownedBy(msg) || !d.current(b, msg.ChatID) {
-		return draftChanged
+	if ctx.Err() != nil || !d.current(b, msg) {
+		return contextChangedReply
 	}
 	mode := d.cfg.NativeGroupMode()
 	if d.open && mode != "" && !b.engine.Capabilities(b.effectiveAgent(d.group, msg.BotName)).SupportsNativeGroup {
@@ -418,34 +361,40 @@ func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, 
 	}
 	g.Enabled = g.Enabled || d.open
 	g.DefaultEnv = env
-	var bound []workspace.ProjectSummary
-	for _, p := range d.prior.Projects {
-		bound = append(bound, workspace.ProjectSummary{Alias: p.Alias, Branch: p.Branch})
-	}
-	text := b.ws.RenderContextTemplate(workspace.ContextTemplateSpec{Projects: bound, EnvNote: env, Role: g.Role, Iteration: d.plan.iteration, Background: d.plan.background})
-	if d.rollback != nil {
-		text = d.rollback.Text
+	text := spec.background
+	if !d.rollback {
+		var bound []workspace.ProjectSummary
+		for _, p := range d.prior.Projects {
+			bound = append(bound, workspace.ProjectSummary{Alias: p.Alias, Branch: p.Branch})
+		}
+		text = b.ws.RenderContextTemplate(workspace.ContextTemplateSpec{Projects: bound, EnvNote: env, Role: g.Role, Iteration: spec.iteration, Background: spec.background})
 	}
 	if err := b.saveContext(g, text, d.prior, false); err != nil {
 		return "保存失败，请重新检查群背景。"
 	}
+	if d.rollback {
+		return "✅ 群背景和默认环境已恢复，项目绑定保持不变。用 /context 查看。"
+	}
+	reply := "✅ 群背景已更新，下一轮生效。"
 	if d.open {
-		reply := "✅ 本群初始化完成，已开启成员提问。用 /context 查看背景。"
+		reply = "✅ 本群初始化完成，已开启成员提问。"
 		if mode != "" {
 			reply += "\n⚠️ " + mode.Notice()
 		}
-		return reply
+		if len(d.prior.Projects) == 0 {
+			reply += "\n未绑定项目，沿用当前模式的默认目录范围。"
+		}
 	}
-	return "✅ 群背景已更新，下一轮生效。用 /context 查看，/context history 查看历史。"
+	if env != d.prior.Env || d.open {
+		reply += "\n默认环境：" + orNone(strings.ToUpper(env))
+	}
+	return reply + "\n" + truncateForLog(spec.background, 200) + "\n用 /context 查看全文，/context history 查看历史。"
 }
 
 func (b *Bot) contextHistory(ctx context.Context, msg *wecom.IncomingMessage, action, arg string) string {
 	room := b.room(msg.ChatID)
 	room.mu.Lock()
-	if action == "rollback" {
-		room.discardDraft(msg)
-	}
-	d, err := b.newDraft(msg, false)
+	d, err := b.readContextUpdate(msg.ChatID, false)
 	versions, loadErr := b.store.ContextHistory(msg.ChatID)
 	room.mu.Unlock()
 	if err != nil || loadErr != nil {
@@ -456,7 +405,7 @@ func (b *Bot) contextHistory(ctx context.Context, msg *wecom.IncomingMessage, ac
 	}
 	if action == "history" {
 		var output strings.Builder
-		output.WriteString("群背景历史（最近 5 版），用 /context rollback <n> 预览。")
+		output.WriteString("群背景历史（最近 5 版），用 /context rollback <n> 直接恢复对应版本。")
 		for i, v := range versions {
 			fmt.Fprintf(&output, "\n%d. %s · %s · %d 字", i+1, time.Unix(v.At, 0).Format("2006-01-02 15:04:05"), orNone(v.Env), utf8.RuneCountInString(v.Text))
 		}
@@ -470,9 +419,9 @@ func (b *Bot) contextHistory(ctx context.Context, msg *wecom.IncomingMessage, ac
 		return "编号无效，请先用 /context history 查看。"
 	}
 	v := versions[n-1]
-	d.rollback = &v
+	d.rollback = true
 	d.keepBindings = reflect.DeepEqual(v.Projects, d.prior.Projects)
-	plan := structuredInitSpec{preview: true, background: v.Text, envRaw: v.Env}
+	plan := structuredInitSpec{background: v.Text, envRaw: v.Env}
 	if !d.keepBindings {
 		for _, p := range v.Projects {
 			if p.Alias == "" {

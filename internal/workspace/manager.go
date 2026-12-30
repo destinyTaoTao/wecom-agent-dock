@@ -417,11 +417,11 @@ func (m *Manager) CommitContext(chatID, content string, commit func(hash string)
 	return m.CommitContextIfCurrent(chatID, content, nil, commit)
 }
 
-// CommitContextIfCurrent rejects a manual edit made since the preview.
+// CommitContextIfCurrent rejects an intervening manual edit.
 func (m *Manager) CommitContextIfCurrent(chatID, content string, expected *string, commit func(hash string) error) error {
 	return m.commitNote(chatID, m.ContextFile(chatID), func(before string) (string, error) {
 		if expected != nil && strings.TrimSpace(before) != *expected {
-			return "", errors.New("群背景已变化，请重新预览")
+			return "", errors.New("群背景已变化，请重新发送")
 		}
 		content = strings.TrimSpace(content)
 		if content != "" {

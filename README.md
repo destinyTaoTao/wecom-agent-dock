@@ -76,13 +76,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Act
 未填写管理员 UserID 时，启动后 15 分钟内**私聊**发送控制台显示的 `/pair <code>`，用 `/whoami` 确认身份。加入内部测试群后，管理员 @ 机器人发 `/project search orders` 查找项目，再按需选择一种方式开群。
 
 - 只绑定一个分支，发 `/init orders main`。
-- 需要比较多个分支，可以用下面这句话。核对预览后，由原管理员在原群 10 分钟内发 `/confirm` 保存或 `/cancel` 放弃。
+- 需要比较多个分支，可以用下面这句话。`/init` 校验通过后直接开群，已有群重新绑定会清空旧会话。
 
 ```text
 /init 绑定 orders 的 main 和 release/1.0 分支，还有 payments 的 dev 分支，环境 SIT6，角色测试
 ```
 
-也可以发 `/init ai 本群负责订单联调，绑定 orders 的 main 和 release/1.0 分支`，让当前 Agent 整理开群草稿。发 `/context 补充验收要求，重复提交不得生成新订单` 继续修改，核对后再发 `/confirm`。已有群也能[编辑和回滚群背景](docs/GETTING_STARTED.md#群背景草稿与回滚)。
+也可以发 `/init ai 本群负责订单联调，绑定 orders 的 main 和 release/1.0 分支`，让当前 Agent 整理背景并开群。成功后发 `/context 补充验收要求，重复提交不得生成新订单`，直接更新背景，保留问答会话。[编辑和回滚群背景](docs/GETTING_STARTED.md#群背景编辑与回滚)
 
 用 `/status` 确认配置，再问“orders 的两个分支在重复下单校验上有什么差异？给出文件和方法名”。绑定的分支默认每隔 5 分钟按需刷新，刚推送后可发 `/sync` 立即同步。扫描到的其他仓库不会自动拉取。[扫描范围和项目摘要](docs/GETTING_STARTED.md#自动发现与手动绑定) · [多项目与同步规则](docs/GETTING_STARTED.md#多项目与迭代)
 

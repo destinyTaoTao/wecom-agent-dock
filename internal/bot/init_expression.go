@@ -1,12 +1,9 @@
 package bot
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 	"unicode"
-
-	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 )
 
 const initExpressionHelp = "无法确定项目或选项。请用 /init orders@main, payments@dev env SIT3 role qa agent codex，或查看 /init template。"
@@ -52,8 +49,8 @@ func validInitBranch(branch string) bool {
 	return true
 }
 
-// An explicit list or @ binding can be applied directly. Natural language
-// is only a proposal and never falls through to legacy environment notes.
+// Explicit lists and fixed natural-language bindings share the same validation
+// and application path. A malformed binding must not become a legacy note.
 func parseInitExpression(arg string) (*structuredInitSpec, bool) {
 	first, rest := splitFirstToken(arg)
 	second, tail := splitFirstToken(rest)
@@ -112,7 +109,7 @@ var (
 )
 
 func parseNaturalInit(arg string) *structuredInitSpec {
-	spec := &structuredInitSpec{preview: true}
+	spec := &structuredInitSpec{}
 	text := naturalBinding.ReplaceAllString(strings.TrimSuffix(arg, "。"), "")
 	for _, chunk := range naturalSeparator.Split(text, -1) {
 		chunk = strings.TrimSpace(chunk)
@@ -148,33 +145,4 @@ func parseNaturalInit(arg string) *structuredInitSpec {
 		spec.invalid = initExpressionHelp
 	}
 	return spec
-}
-
-func (s *structuredInitSpec) formatPreview(role string, selection agent.Selection) string {
-	var items []string
-	for _, p := range s.projects {
-		item := p.alias
-		if p.branch != "" {
-			item += "@" + p.branch
-		}
-		items = append(items, item)
-	}
-	var out strings.Builder
-	out.WriteString("📋 初始化预览，未修改群配置，也未同步或核验分支。\n确认后将开启本群，替换原有项目、默认环境和背景。核对后复制以下整段发送：\n```\n/init\nprojects: ")
-	out.WriteString(strings.Join(items, ", "))
-	if s.envRaw != "" {
-		fmt.Fprintf(&out, "\nenv: %s", s.envRaw)
-	}
-	if role != "" {
-		fmt.Fprintf(&out, "\nrole: %s", role)
-	}
-	if s.agentRaw != "" {
-		name := selection.Agent
-		if name == "" {
-			name = "default"
-		}
-		fmt.Fprintf(&out, "\nagent: %s", name)
-	}
-	out.WriteString("\n```")
-	return out.String()
 }
