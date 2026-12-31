@@ -593,7 +593,7 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		summary.WriteString(workspaceSwitchNotice(msg.ChatType) + "\n")
 	}
 	summary.WriteString("\n" + b.groupAccessNotice(g, msg.BotName) + "管理员发 `/context` 查看背景，发 `/context 补充一条，重复提交只处理一次` 继续修改。")
-	summary.WriteString("\n💡 提问示例：@我 " + roleQuestionExample(role, defaultEnv) + "（另起话题写“换话题：你的问题”）")
+	summary.WriteString("\n💡 提问示例：@我 " + roleQuestionExample(role, defaultEnv) + "（换话题发 `/new 你的问题`）")
 	return summary.String()
 }
 

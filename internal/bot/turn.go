@@ -29,7 +29,7 @@ func recoveryCommand(msg *wecom.IncomingMessage, forceFresh bool, elevatedMode s
 		return ""
 	}
 	switch cmd := strings.TrimSpace(msg.Text); cmd {
-	case "/last", "/continue", "继续":
+	case "/last", "/continue":
 		return cmd
 	}
 	return ""
@@ -929,7 +929,7 @@ func (b *Bot) executeTurn(
 			if _, ok := valid(); ok {
 				if err := b.store.ForgetThread(msg.ChatID, msg.UserID, sessionAgent, threadID); err != nil {
 					audit.ErrorMsg = "failed to clear expired native session"
-					reply = "上次对话上下文已过期（原生会话已失效），自动清理未完成，本轮没有自动重试。请先核对上一轮结果，再写“换话题：你的问题”（或发 `/new 你的问题`）。"
+					reply = "上次对话上下文已过期（原生会话已失效），自动清理未完成，本轮没有自动重试。请先核对上一轮结果，再发 `/new 你的问题`。"
 				}
 			}
 			room.mu.Unlock()
@@ -966,7 +966,7 @@ func (b *Bot) executeTurn(
 			if cfg.Sync.SessionIdleMinutes > 0 {
 				minutes = min(minutes, cfg.Sync.SessionIdleMinutes)
 			}
-			reply += fmt.Sprintf(" 可在 %d 分钟内发“继续”或 `/continue` 续接。", minutes)
+			reply += fmt.Sprintf(" 可在 %d 分钟内发 `/continue` 续接。", minutes)
 		}
 		if audit.Status == "partial" || audit.Status == "error" {
 			reply += notice
@@ -1040,9 +1040,9 @@ func (b *Bot) executeTurn(
 		if waited >= 3*time.Second {
 			timing = fmt.Sprintf("%.1fs（排队 %.1fs）", sec, waited.Seconds())
 		}
-		hint := "追问直接回复 · 另起话题写“换话题：你的问题”"
+		hint := "追问直接回复 · 换话题发 `/new 你的问题`"
 		if msg.ChatType == "group" {
-			hint = "追问直接 @我 · 另起话题写“换话题：你的问题” · 点下方 👍/👎 可评价"
+			hint = "追问直接 @我 · 换话题发 `/new 你的问题` · 点下方 👍/👎 可评价"
 		}
 		if elevatedMode == "exec" {
 			hint = "单次执行已结束"

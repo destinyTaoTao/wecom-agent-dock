@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,35 +18,54 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
 )
 
-const faqDraftInstructions = `将下方已核实的问答提炼为可长期复用的本群 FAQ 紧凑结论（纯文本或精简要点，总字数严格控制在 180 字以内）。保留：适用业务场景或问题、已确认结论与规则、关键代码文件/配置/表名依据；剔除：寒暄、排查过程流水账和一次性偶发单号（除非本身是固定配置项）。直接输出提炼后的结论正文，不要外加标题、JSON 或代码块围栏。`
+const (
+	faqDraftInstructions = `将下方已核实的问答提炼为可长期复用的本群 FAQ 紧凑结论（纯文本或精简要点，总字数严格控制在 180 字以内）。保留：适用业务场景或问题、已确认结论与规则、关键代码文件/配置/表名依据；剔除：寒暄、排查过程流水账和一次性偶发单号（除非本身是固定配置项）。直接输出提炼后的结论正文，不要外加标题、JSON 或代码块围栏。`
+	faqCancelledReply    = "⏹️ 已取消本次 FAQ 收录，未写入文件。"
+	faqWorkspaceChanged  = "群环境或项目设置已变化，本次未收录，请核对后再试。"
+	faqAlreadyPinned     = "已收录过这条结论，未重复写入。"
+)
 
-func (b *Bot) maybeSummarizeFAQ(ctx context.Context, msg *wecom.IncomingMessage, cfg *config.Config, g *store.Group, question, conclusion string, manual bool) (string, bool) {
+type faqSummaryOutcome int
+
+const (
+	faqKeptOriginal faqSummaryOutcome = iota
+	faqSummarized
+	faqFallbackOriginal
+)
+
+func (b *Bot) maybeSummarizeFAQ(ctx context.Context, msg *wecom.IncomingMessage, cfg *config.Config, g *store.Group, question, conclusion string, manual bool) (string, faqSummaryOutcome, error) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return "", faqKeptOriginal, ctx.Err()
+	}
 	if manual || utf8.RuneCountInString(conclusion) <= 600 || cfg == nil {
-		return conclusion, false
+		return conclusion, faqKeptOriginal, nil
 	}
 	agentName := b.effectiveAgent(g, msg.BotName)
 	if !b.engine.Capabilities(agentName).SupportsDraft {
-		return conclusion, false
+		return conclusion, faqKeptOriginal, nil
 	}
 	raw, err := json.Marshal(map[string]string{
 		"question": b.replyText(strings.TrimSpace(question), false),
 		"answer":   b.replyText(strings.TrimSpace(conclusion), false),
 	})
 	if err != nil || len(raw) > 48<<10 {
-		return conclusion, false
+		return conclusion, faqFallbackOriginal, nil
 	}
 	sctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	out, err := b.draftText(sctx, msg, cfg, faqDraftInstructions, string(raw))
 	if err != nil {
-		return conclusion, false
+		if errors.Is(err, context.Canceled) {
+			return "", faqKeptOriginal, err
+		}
+		return conclusion, faqFallbackOriginal, nil
 	}
 	trimmed := strings.TrimSpace(stripReplyDecorations(out))
 	n := utf8.RuneCountInString(trimmed)
 	if n < 10 || n > 220 {
-		return conclusion, false
+		return conclusion, faqFallbackOriginal, nil
 	}
-	return trimmed, true
+	return trimmed, faqSummarized, nil
 }
 
 func (b *Bot) faqSnapshotTag(ctx context.Context, cfg *config.Config, g *store.Group) (string, string) {
@@ -82,22 +102,53 @@ func (b *Bot) faqSnapshotTag(ctx context.Context, cfg *config.Config, g *store.G
 
 // Feedback can suppress automatic reuse. Only an explicitly approved entry
 // becomes group knowledge, and it always passes the public output filter.
-func (b *Bot) commitFAQ(msg *wecom.IncomingMessage, g *store.Group, question, answer, code, snapshot, env string) error {
+func (b *Bot) commitFAQ(msg *wecom.IncomingMessage, g *store.Group, question, answer, code, snapshot, env string) (int, error) {
 	if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
-		return errors.New("管理员权限已变更")
+		return 0, errors.New("管理员权限已变更")
+	}
+	storedSnap := strings.TrimSpace(snapshot)
+	if storedSnap != "" && !strings.Contains(storedSnap, "收录时快照") {
+		storedSnap += "（收录时快照）"
 	}
 	entry := &workspace.FAQEntry{
 		Question:   b.replyText(question, false),
 		Conclusion: b.replyText(answer, false),
 		PinnedBy:   "管理员",
 		ReviewCode: code,
-		Snapshot:   b.replyText(snapshot, false),
+		Snapshot:   b.replyText(storedSnap, false),
 		Env:        b.replyText(env, false),
 	}
 	return b.ws.CommitFAQ(msg.ChatID, entry, func(hash string) error {
 		g.ContextHash = hash
 		return b.store.UpsertGroup(g)
 	})
+}
+
+func (b *Bot) formatFAQPinReceipt(num int, conclusion, modeTag, extraNote, snapshot, env string) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "✅ 已收录为 FAQ #%d", num)
+	if modeTag != "" {
+		out.WriteString("（" + modeTag + "）")
+	}
+	out.WriteString(" · `FAQ.md`")
+	if preview := truncateForLog(strings.Join(strings.Fields(b.replyText(conclusion, false)), " "), 160); preview != "" {
+		out.WriteString("\n" + preview)
+	}
+	if extraNote != "" {
+		out.WriteString("\n" + extraNote)
+	}
+	cleanEnv := strings.TrimSpace(b.replyText(env, false))
+	cleanSnap := strings.TrimSpace(b.replyText(snapshot, false))
+	switch {
+	case cleanEnv != "" && cleanSnap != "":
+		fmt.Fprintf(&out, "\n收录时默认环境：%s · 收录时快照：%s", cleanEnv, cleanSnap)
+	case cleanEnv != "":
+		fmt.Fprintf(&out, "\n收录时默认环境：%s", cleanEnv)
+	case cleanSnap != "":
+		fmt.Fprintf(&out, "\n收录时快照：%s", cleanSnap)
+	}
+	fmt.Fprintf(&out, "\n发 `/faq %d` 查看完整内容。", num)
+	return out.String()
 }
 
 func (b *Bot) handleFeedbackCommand(msg *wecom.IncomingMessage, arg string, admin bool) string {
@@ -175,7 +226,8 @@ func (b *Bot) handleReview(ctx context.Context, msg *wecom.IncomingMessage, arg 
 	if err != nil {
 		return "本群运行统计暂不可用。"
 	}
-	items, err := b.store.ReviewEntries(msg.ChatID, since, "")
+	pinned := workspace.PinnedReviewCodes(b.ws.ReadFAQ(msg.ChatID))
+	items, err := b.store.ReviewEntries(msg.ChatID, since, "", pinned...)
 	if err != nil {
 		return "本群反馈暂不可用。"
 	}
@@ -211,36 +263,79 @@ func (b *Bot) handleReview(ctx context.Context, msg *wecom.IncomingMessage, arg 
 }
 
 func (b *Bot) reviewEntry(ctx context.Context, msg *wecom.IncomingMessage, code string, pin bool) string {
+	if !pin {
+		items, err := b.store.ReviewEntries(msg.ChatID, time.Now().AddDate(0, 0, -30), code)
+		if err != nil || len(items) != 1 {
+			return "未找到本群唯一有效的复盘记录，请重新发送 `/review`。"
+		}
+		item := items[0]
+		pinnedBadge := ""
+		if slices.Contains(workspace.PinnedReviewCodes(b.ws.ReadFAQ(msg.ChatID)), code) {
+			pinnedBadge = " · 📌 已收录"
+		}
+		return b.replyText(fmt.Sprintf("📋 `%s` · 👍 %d / 👎 %d%s\n\n**提问**\n%s\n\n**回答**\n%s", code, item.Likes, item.Dislikes, pinnedBadge, item.Question, item.Answer), false)
+	}
+
+	room := b.room(msg.ChatID)
+	room.mu.Lock()
+	if ctx.Err() != nil || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
+		room.mu.Unlock()
+		return "🔒 使用权限已变更，未执行指令。"
+	}
+	if slices.Contains(workspace.PinnedReviewCodes(b.ws.ReadFAQ(msg.ChatID)), code) {
+		room.mu.Unlock()
+		return faqAlreadyPinned
+	}
 	items, err := b.store.ReviewEntries(msg.ChatID, time.Now().AddDate(0, 0, -30), code)
 	if err != nil || len(items) != 1 {
+		room.mu.Unlock()
 		return "未找到本群唯一有效的复盘记录，请重新发送 `/review`。"
 	}
 	item := items[0]
-	if !pin {
-		return b.replyText(fmt.Sprintf("📋 `%s` · 👍 %d / 👎 %d\n\n**提问**\n%s\n\n**回答**\n%s", code, item.Likes, item.Dislikes, item.Question, item.Answer), false)
-	}
 	if item.Dislikes != 0 || item.Likes == 0 {
+		room.mu.Unlock()
 		return "这条回答仍待核实。请核实后用 `/pin <summary>` 保存。"
 	}
-	if strings.HasSuffix(item.Answer, "…") {
+	if strings.HasSuffix(strings.TrimSpace(item.Answer), "…") {
+		room.mu.Unlock()
 		return "回答可能已截断，请核对原文后用 `/pin <summary>` 保存。"
 	}
 	cfg := b.config()
 	g0, err := b.store.GetGroup(msg.ChatID)
 	if err != nil || g0 == nil {
+		room.mu.Unlock()
 		return "无法读取本群配置。"
 	}
-	clean := stripReplyDecorations(item.Answer)
-	conclusion, summarized := b.maybeSummarizeFAQ(ctx, msg, cfg, g0, item.Question, clean, false)
-	snapshot, env := b.faqSnapshotTag(ctx, cfg, g0)
+	capturedGroup := cloneGroup(g0)
+	capturedEpoch := capturedGroup.Epoch
+	room.mu.Unlock()
 
-	room := b.room(msg.ChatID)
+	clean := stripReplyDecorations(item.Answer)
+	conclusion, sumOutcome, sumErr := b.maybeSummarizeFAQ(ctx, msg, cfg, capturedGroup, item.Question, clean, false)
+	var snapshot string
+	if sumErr == nil {
+		snapshot, _ = b.faqSnapshotTag(ctx, cfg, capturedGroup)
+	}
+	if b.pinPreCommitHook != nil {
+		b.pinPreCommitHook()
+	}
+
 	room.mu.Lock()
 	defer room.mu.Unlock()
-	if ctx.Err() != nil || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
+	if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
 		return "🔒 使用权限已变更，未执行指令。"
 	}
-	// Re-check under room.mu in case group epoch or votes changed while summarizing.
+	g, err := b.store.GetGroup(msg.ChatID)
+	if err != nil || g == nil {
+		return "无法读取本群配置。"
+	}
+	if g.Epoch != capturedEpoch || g.Enabled != capturedGroup.Enabled || !samePinWorkspace(g, capturedGroup) {
+		return faqWorkspaceChanged
+	}
+	if errors.Is(sumErr, context.Canceled) || ctx.Err() != nil {
+		return faqCancelledReply
+	}
+	// Re-check under room.mu in case votes changed while summarizing.
 	latestItems, err := b.store.ReviewEntries(msg.ChatID, time.Now().AddDate(0, 0, -30), code)
 	if err != nil || len(latestItems) != 1 {
 		return "未找到本群唯一有效的复盘记录，请重新发送 `/review`。"
@@ -248,19 +343,25 @@ func (b *Bot) reviewEntry(ctx context.Context, msg *wecom.IncomingMessage, code 
 	if latestItems[0].Dislikes != 0 || latestItems[0].Likes == 0 {
 		return "这条回答仍待核实。请核实后用 `/pin <summary>` 保存。"
 	}
-	g, err := b.store.GetGroup(msg.ChatID)
-	if err != nil || g == nil {
-		return "无法读取本群配置。"
+	env := strings.ToUpper(strings.TrimSpace(g.DefaultEnv))
+	if snapshot == "" {
+		if names := bindingNames(contextRevision(b.config(), g, "").Projects); len(names) > 0 {
+			snapshot = b.replyText(strings.Join(names, "、"), false)
+		}
 	}
-	env = strings.ToUpper(strings.TrimSpace(g.DefaultEnv))
-	if err = b.commitFAQ(msg, g, item.Question, conclusion, code, snapshot, env); err != nil {
+	num, err := b.commitFAQ(msg, g, item.Question, conclusion, code, snapshot, env)
+	if err != nil {
 		if errors.Is(err, workspace.ErrAlreadyPinned) {
-			return "已收录过这条结论，未重复写入。"
+			return faqAlreadyPinned
 		}
 		return "保存 FAQ.md 失败，请检查群目录和状态库。"
 	}
-	if summarized {
-		return "✅ 已提炼紧凑摘要并收录至本群 `FAQ.md`，下次提问自动带入。"
+	modeTag := ""
+	switch sumOutcome {
+	case faqSummarized:
+		modeTag = "已提炼紧凑摘要"
+	case faqFallbackOriginal:
+		modeTag = "摘要未完成，已回退保存原文"
 	}
-	return "✅ 已收录至本群 `FAQ.md`，下次提问自动带入。"
+	return b.formatFAQPinReceipt(num, conclusion, modeTag, "", snapshot, env)
 }

@@ -1224,17 +1224,102 @@ function Invoke-WeComAgentDockStopCore {
     return [pscustomobject]@{ ExitCode = 0; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
 }
 
+function Test-WeComAgentDockScheduledBackgroundProcess {
+    param(
+        $Target,
+        $Task,
+        [hashtable]$ParentMap = @{}
+    )
+    $taskRunning = ($null -ne $Task) -and ([string]$Task.State -eq 'Running')
+    $visited = @{}
+    $cur = $Target.Process
+    $hasHeadlessConhost = $false
+    $hasNonInteractiveRunPs = $false
+
+    while ($null -ne $cur -and $null -ne $cur.ParentProcessId) {
+        $pidCur = [int]$cur.ProcessId
+        if ($visited.ContainsKey($pidCur)) { break }
+        $visited[$pidCur] = $true
+        $ppid = [int]$cur.ParentProcessId
+        if (-not $ParentMap.ContainsKey($ppid)) { break }
+        $parent = $ParentMap[$ppid]
+        if (-not (Test-ParentCreatedBeforeOrWithChild -ParentCreation $parent.CreationDate -ChildCreation $cur.CreationDate)) {
+            break
+        }
+        $pName = [string]$parent.Name
+        $pTokens = Split-WindowsCommandLine -CommandLine ([string]$parent.CommandLine)
+        if (Test-IsPowerShellHostName -Executable $pName) {
+            foreach ($tok in $pTokens) {
+                if ($tok -imatch '^-InteractiveStart(?::\$?true)?$' -or $tok -imatch '^-SetupOnly(?::\$?true)?$') {
+                    return [pscustomobject]@{ IsScheduledBackground = $false; Kind = 'Foreground'; Reason = '由前台交互脚本（-InteractiveStart）启动' }
+                }
+            }
+            $workDir = Get-RunScriptWorkDirFromCommandLine -CommandLine ([string]$parent.CommandLine)
+            if (-not [string]::IsNullOrWhiteSpace($workDir)) {
+                foreach ($tok in $pTokens) {
+                    if ($tok -imatch '^-(?:NonInteractive|noni)$') {
+                        $hasNonInteractiveRunPs = $true
+                    }
+                }
+            }
+        } elseif (Test-IsConhostName -Executable $pName) {
+            foreach ($tok in $pTokens) {
+                if ($tok -ieq '--headless') {
+                    $hasHeadlessConhost = $true
+                }
+            }
+        }
+        $cur = $parent
+    }
+
+    if (-not $taskRunning) {
+        return [pscustomobject]@{ IsScheduledBackground = $false; Kind = 'Foreground'; Reason = '登录计划任务当前未在后台运行' }
+    }
+    if ($hasHeadlessConhost -or $hasNonInteractiveRunPs) {
+        return [pscustomobject]@{ IsScheduledBackground = $true; Kind = 'ScheduledBackground'; Reason = '' }
+    }
+    $directParentId = $Target.Process.ParentProcessId
+    if ($null -eq $directParentId -or -not $ParentMap.ContainsKey([int]$directParentId)) {
+        return [pscustomobject]@{ IsScheduledBackground = $true; Kind = 'ScheduledBackground'; Reason = '' }
+    }
+    $directParent = $ParentMap[[int]$directParentId]
+    if ((Test-IsPowerShellHostName -Executable ([string]$directParent.Name)) -and
+        (-not [string]::IsNullOrWhiteSpace((Get-RunScriptWorkDirFromCommandLine -CommandLine ([string]$directParent.CommandLine))))) {
+        return [pscustomobject]@{ IsScheduledBackground = $true; Kind = 'ScheduledBackground'; Reason = '' }
+    }
+    return [pscustomobject]@{ IsScheduledBackground = $false; Kind = 'Foreground'; Reason = '无法确认进程由后台登录计划任务启动' }
+}
+
 function Invoke-WeComAgentDockAutostartCore {
     param(
         [string]$RepoRoot,
         [string]$TaskName = 'WeComAgentDockAutoStart',
         [string]$ConfigPath = '.\config.yaml',
         [switch]$Uninstall,
+        [switch]$StopOwnedBackground,
         [switch]$StartNow,
+        [int]$TimeoutSeconds = 8,
         [string]$ScriptPathForHint = '',
         [hashtable]$Hooks = @{}
     )
     $getTask = if ($Hooks.ContainsKey('GetTask')) { $Hooks.GetTask } else { { param($Name) Get-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop } }
+    $stopTask = if ($Hooks.ContainsKey('StopTask')) { $Hooks.StopTask } else { { param($Name) Stop-ScheduledTask -TaskName $Name -TaskPath '\' -ErrorAction Stop } }
+    $getProcs = if ($Hooks.ContainsKey('GetProcesses')) { $Hooks.GetProcesses } else { { Get-CimInstance Win32_Process -Filter "Name='wecom-agent-dock.exe' OR Name='powershell.exe' OR Name='pwsh.exe' OR Name='conhost.exe'" -ErrorAction Stop } }
+    $getProcById = if ($Hooks.ContainsKey('GetProcessById')) { $Hooks.GetProcessById } else { { param($PidNum) Get-CimInstance Win32_Process -Filter "ProcessId=$PidNum" -ErrorAction Stop } }
+    $killProc = if ($Hooks.ContainsKey('KillProcess')) { $Hooks.KillProcess } else {
+        {
+            param([string[]]$KillArgs)
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $out = (& taskkill.exe @KillArgs 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
+                return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $out.Trim() }
+            } finally {
+                $ErrorActionPreference = $prev
+            }
+        }
+    }
+    $sleepMs = if ($Hooks.ContainsKey('SleepMs')) { $Hooks.SleepMs } else { { param($Ms) Start-Sleep -Milliseconds $Ms } }
     $unregisterTask = if ($Hooks.ContainsKey('UnregisterTask')) { $Hooks.UnregisterTask } else { { param($Name) Unregister-ScheduledTask -TaskName $Name -TaskPath '\' -Confirm:$false -ErrorAction Stop } }
     $testConfigExists = if ($Hooks.ContainsKey('TestConfigExists')) { $Hooks.TestConfigExists } else { { param($Path) Test-Path -LiteralPath $Path } }
     $registerTask = if ($Hooks.ContainsKey('RegisterTask')) { $Hooks.RegisterTask } else {
@@ -1285,7 +1370,204 @@ function Invoke-WeComAgentDockAutostartCore {
             $stderr.Add("错误：拒绝卸载登录自启任务 ${TaskName}：该任务不属于当前目录及目标配置或无法确认归属（原因：$($own.Reason)；当前目录：$normRoot；目标配置：$resolvedConfig；已有任务：$($own.Info.Summary)）。请在原目录并使用对应配置执行卸载。")
             return [pscustomobject]@{ ExitCode = 1; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
         }
-        & $unregisterTask $TaskName
+
+        if ($StopOwnedBackground) {
+            $taskRunning = ([string]$probe.Task.State -eq 'Running')
+            try {
+                $snap = Get-WeComAgentDockProcessSnapshotCore -GetProcesses $getProcs
+            } catch {
+                $stderr.Add("错误：查询本地进程失败：$($_.Exception.Message)")
+                return [pscustomobject]@{ ExitCode = 5; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+            }
+
+            $accessErrors = [System.Collections.Generic.List[string]]::new()
+            $ambiguousErrors = [System.Collections.Generic.List[string]]::new()
+            $bgTargets = [System.Collections.Generic.List[object]]::new()
+            $preservedForegroundPids = [System.Collections.Generic.List[int]]::new()
+
+            foreach ($proc in $snap.Bots) {
+                $check = Test-WeComAgentDockProcessTarget -ProcessInfo $proc -RepoRoot $normRoot -ConfigPath $ConfigPath -ParentMap $snap.ParentMap
+                switch ($check.Status) {
+                    'Match' {
+                        $rel = Test-WeComAgentDockScheduledBackgroundProcess -Target $check -Task $probe.Task -ParentMap $snap.ParentMap
+                        if ($rel.IsScheduledBackground) {
+                            $bgTargets.Add($check)
+                        } else {
+                            $preservedForegroundPids.Add([int]$proc.ProcessId)
+                        }
+                    }
+                    'AccessDeniedOrUnknown' {
+                        if ($taskRunning) { $accessErrors.Add($check.Reason) }
+                    }
+                    'Ambiguous' {
+                        if ($taskRunning) {
+                            $ambiguousErrors.Add($check.Reason)
+                        } else {
+                            $preservedForegroundPids.Add([int]$proc.ProcessId)
+                        }
+                    }
+                    default { }
+                }
+            }
+
+            if ($accessErrors.Count -gt 0) {
+                foreach ($e in $accessErrors) { $stderr.Add("错误：$e") }
+                return [pscustomobject]@{ ExitCode = 5; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+            }
+            if ($ambiguousErrors.Count -gt 0) {
+                foreach ($e in $ambiguousErrors) { $stderr.Add("错误：$e") }
+                return [pscustomobject]@{ ExitCode = 2; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+            }
+
+            $taskStopCalled = $false
+            if ($taskRunning) {
+                $stdout.Add("正在停止当前目录归属的登录计划任务：$TaskName...")
+                try {
+                    & $stopTask $TaskName
+                    $taskStopCalled = $true
+                } catch {
+                    $stderr.Add("错误：停止计划任务 $TaskName 失败：$($_.Exception.Message)")
+                    return [pscustomobject]@{ ExitCode = 5; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+                }
+            }
+
+            $stoppedBgPids = [System.Collections.Generic.List[int]]::new()
+            $targetedBgPidSet = @{}
+            foreach ($t in $bgTargets) {
+                $targetPid = [int]$t.Process.ProcessId
+                $targetedBgPidSet[$targetPid] = $true
+                $origExe = [string]$t.ExePath
+
+                $preLookup = Invoke-WeComAgentDockGetProcessById -PidNum $targetPid -GetProcessById $getProcById
+                if (-not $preLookup.Ok) {
+                    $accessErrors.Add("停止前按 PID $targetPid 复核进程失败：$($preLookup.Error)")
+                    continue
+                }
+                if ($null -eq $preLookup.Process) { continue }
+                $preCheck = Test-WeComAgentDockLiveProcessMatchesTarget -LiveProcess $preLookup.Process -Target $t -RepoRoot $normRoot -ConfigPath $ConfigPath -ParentMap $snap.ParentMap
+                if ($preCheck.Status -eq 'Changed') { continue }
+                if ($preCheck.Status -eq 'AccessDenied') {
+                    $accessErrors.Add("停止前拒绝终止 PID $targetPid：$($preCheck.Reason)。")
+                    continue
+                }
+                if ($preCheck.Status -ne 'Match') {
+                    $ambiguousErrors.Add("停止前拒绝终止 PID $targetPid：$($preCheck.Reason)。")
+                    continue
+                }
+
+                $stdout.Add("正在停止后台实例 PID $targetPid（$origExe）...")
+                $graceRes = & $killProc @('/PID', "$targetPid", '/T')
+                if ($null -ne $graceRes -and $graceRes.ExitCode -eq 0) {
+                    $graceDeadline = (Get-Date).AddSeconds(2)
+                    while ((Get-Date) -lt $graceDeadline) {
+                        $waitLookup = Invoke-WeComAgentDockGetProcessById -PidNum $targetPid -GetProcessById $getProcById
+                        if (-not $waitLookup.Ok -or $null -eq $waitLookup.Process) { break }
+                        $waitCheck = Test-WeComAgentDockLiveProcessMatchesTarget -LiveProcess $waitLookup.Process -Target $t -RepoRoot $normRoot -ConfigPath $ConfigPath -ParentMap $snap.ParentMap
+                        if ($waitCheck.Status -ne 'Match') { break }
+                        & $sleepMs 200
+                    }
+                }
+
+                $forceLookup = Invoke-WeComAgentDockGetProcessById -PidNum $targetPid -GetProcessById $getProcById
+                if (-not $forceLookup.Ok) {
+                    $accessErrors.Add("强制终止前按 PID $targetPid 复核进程失败：$($forceLookup.Error)")
+                    continue
+                }
+                if ($null -ne $forceLookup.Process) {
+                    $forceCheck = Test-WeComAgentDockLiveProcessMatchesTarget -LiveProcess $forceLookup.Process -Target $t -RepoRoot $normRoot -ConfigPath $ConfigPath -ParentMap $snap.ParentMap
+                    if ($forceCheck.Status -eq 'AccessDenied') {
+                        $accessErrors.Add("强制终止前拒绝终止 PID $targetPid：$($forceCheck.Reason)。")
+                        continue
+                    } elseif ($forceCheck.Status -ne 'Changed' -and $forceCheck.Status -ne 'Match') {
+                        $ambiguousErrors.Add("强制终止前拒绝终止 PID $targetPid：$($forceCheck.Reason)。")
+                        continue
+                    } elseif ($forceCheck.Status -eq 'Match') {
+                        $forceRes = & $killProc @('/PID', "$targetPid", '/T', '/F')
+                        if ($null -ne $forceRes -and $forceRes.ExitCode -ne 0) {
+                            $afterLookup = Invoke-WeComAgentDockGetProcessById -PidNum $targetPid -GetProcessById $getProcById
+                            if (-not $afterLookup.Ok) {
+                                $accessErrors.Add("强制终止后按 PID $targetPid 复核进程失败：$($afterLookup.Error)")
+                                continue
+                            }
+                            if ($null -ne $afterLookup.Process) {
+                                $afterCheck = Test-WeComAgentDockLiveProcessMatchesTarget -LiveProcess $afterLookup.Process -Target $t -RepoRoot $normRoot -ConfigPath $ConfigPath -ParentMap $snap.ParentMap
+                                if ($afterCheck.Status -eq 'Match') {
+                                    $accessErrors.Add("结束后台实例 PID $targetPid 失败（退出码 $($forceRes.ExitCode)）：$($forceRes.Output)")
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                $stoppedBgPids.Add($targetPid)
+            }
+
+            if ($accessErrors.Count -gt 0) {
+                foreach ($e in $accessErrors) { $stderr.Add("错误：$e") }
+                return [pscustomobject]@{ ExitCode = 5; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+            }
+            if ($ambiguousErrors.Count -gt 0) {
+                foreach ($e in $ambiguousErrors) { $stderr.Add("错误：$e") }
+                return [pscustomobject]@{ ExitCode = 2; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+            }
+
+            if ($taskStopCalled -or $bgTargets.Count -gt 0) {
+                $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+                $remainingBg = @()
+                $taskStillRunning = $false
+                do {
+                    $remainingBg = @()
+                    try {
+                        $snapAfter = Get-WeComAgentDockProcessSnapshotCore -GetProcesses $getProcs
+                        foreach ($proc in $snapAfter.Bots) {
+                            $pidNum = [int]$proc.ProcessId
+                            if ($preservedForegroundPids.Contains($pidNum)) { continue }
+                            $check = Test-WeComAgentDockProcessTarget -ProcessInfo $proc -RepoRoot $normRoot -ConfigPath $ConfigPath -ParentMap $snapAfter.ParentMap
+                            if ($check.Status -eq 'Match') {
+                                $rel = Test-WeComAgentDockScheduledBackgroundProcess -Target $check -Task $probe.Task -ParentMap $snapAfter.ParentMap
+                                if ($targetedBgPidSet.ContainsKey($pidNum) -or $rel.IsScheduledBackground) {
+                                    $remainingBg += $pidNum
+                                }
+                            }
+                        }
+                    } catch {
+                        $stderr.Add("错误：停止后复查本地进程快照失败：$($_.Exception.Message)")
+                        return [pscustomobject]@{ ExitCode = 5; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+                    }
+
+                    $recheckTask = Get-WeComAgentDockTaskProbe -TaskName $TaskName -GetTask $getTask
+                    if ($recheckTask.AccessDenied) {
+                        $stderr.Add("错误：停止后复查计划任务 $TaskName 失败：$($recheckTask.Error)")
+                        return [pscustomobject]@{ ExitCode = 5; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+                    }
+                    $taskStillRunning = ($recheckTask.Found -and [string]$recheckTask.Task.State -eq 'Running')
+                    if ($remainingBg.Count -eq 0 -and -not $taskStillRunning) { break }
+                    & $sleepMs 300
+                } while ((Get-Date) -lt $deadline)
+
+                if ($remainingBg.Count -gt 0 -or $taskStillRunning) {
+                    $parts = @()
+                    if ($remainingBg.Count -gt 0) { $parts += "后台进程仍未退出（PID: $($remainingBg -join ', ')）" }
+                    if ($taskStillRunning) { $parts += "计划任务 $TaskName 仍处于 Running 状态" }
+                    $stderr.Add("错误：停止后台实例超时，已中止卸载登录自启：" + ($parts -join '；'))
+                    return [pscustomobject]@{ ExitCode = 3; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+                }
+            }
+
+            if ($stoppedBgPids.Count -gt 0 -or $taskStopCalled) {
+                $stdout.Add("已停止后台登录自启实例（任务 $TaskName" + ($(if ($stoppedBgPids.Count -gt 0) { "，PID $($stoppedBgPids -join ', ')" } else { '' })) + "）。")
+            }
+            if ($preservedForegroundPids.Count -gt 0) {
+                $stdout.Add("提示：检测到手动前台运行的实例（PID $($preservedForegroundPids -join ', ')）并非由登录任务在后台拉起，已保留该前台进程不予停止。")
+            }
+        }
+
+        try {
+            & $unregisterTask $TaskName
+        } catch {
+            $stderr.Add("错误：卸载登录自启任务 ${TaskName} 失败：$($_.Exception.Message)")
+            return [pscustomobject]@{ ExitCode = 5; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
+        }
         $stdout.Add("已卸载登录自启任务：$TaskName（归属目录：$normRoot，配置：$resolvedConfig）")
         return [pscustomobject]@{ ExitCode = 0; Stdout = $stdout.ToArray(); Stderr = $stderr.ToArray() }
     }

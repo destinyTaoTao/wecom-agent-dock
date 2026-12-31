@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
 )
 
 // This is a display reference only. Never use a truncated identifier to
@@ -82,10 +83,11 @@ func (b *Bot) groupsOverview(msg *wecom.IncomingMessage, arg string) string {
 		if brief := b.groupBriefSummary(g.ChatID); brief != "" {
 			secondLine += " · " + brief
 		}
-		if pending, err := b.store.PendingPositiveReviewCount(g.ChatID, since7d); err == nil && pending > 0 {
+		faqText := b.ws.ReadFAQ(g.ChatID)
+		if pending, err := b.store.PendingPositiveReviewCount(g.ChatID, since7d, workspace.PinnedReviewCodes(faqText)...); err == nil && pending > 0 {
 			secondLine += fmt.Sprintf(" · 待复盘好评 %d 条（/review）", pending)
 		}
-		if len(b.ws.ReadFAQ(g.ChatID)) >= 3584 {
+		if len(faqText) >= 3584 {
 			secondLine += " · ⚠️ FAQ 接近/超 4KB"
 		}
 		fmt.Fprintf(&out, "\n- %s · %s · %s · %s · %s\n  %s", groupRef(g.ChatID), state, b.effectiveAgent(g, msg.BotName), env, policy, secondLine)

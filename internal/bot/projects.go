@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +81,16 @@ func (r *roomState) unregisterSync(seq uint64) bool {
 	return true
 }
 
+// hasSyncForUser reports whether userID currently owns an active manual sync in this room.
+func (r *roomState) hasSyncForUser(userID string) bool {
+	if userID == "" {
+		return false
+	}
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	return r.syncCancel != nil && r.syncUserID == userID
+}
+
 // cancelSync cancels an active manual room Git sync when targetUser is empty
 // (all users) or matches the initiator. Returns 1 if a sync was cancelled.
 func (r *roomState) cancelSync(targetUser string) int {
@@ -138,6 +149,29 @@ func sameWorkspace(current, before *store.Group) bool {
 	copy.Allowlist, copy.AllowedUsers, copy.BlockedUsers = before.Allowlist, before.AllowedUsers, before.BlockedUsers
 	copy.UpdatedAt = before.UpdatedAt
 	return reflect.DeepEqual(&copy, before)
+}
+
+func cloneGroup(g *store.Group) *store.Group {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	cp.Projects = slices.Clone(g.Projects)
+	cp.RelatedDirs = slices.Clone(g.RelatedDirs)
+	cp.AllowedUsers = slices.Clone(g.AllowedUsers)
+	cp.BlockedUsers = slices.Clone(g.BlockedUsers)
+	return &cp
+}
+
+func samePinWorkspace(current, before *store.Group) bool {
+	if current == nil || before == nil {
+		return current == before
+	}
+	cp := *current
+	cp.ContextHash = before.ContextHash
+	cp.LastSyncAt = before.LastSyncAt
+	cp.Agent, cp.Model, cp.Effort, cp.Role = before.Agent, before.Model, before.Effort, before.Role
+	return sameWorkspace(&cp, before)
 }
 
 // One cancellation covers an entire manual operation, including the gaps

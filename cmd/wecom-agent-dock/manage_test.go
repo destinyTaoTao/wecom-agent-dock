@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/observability"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
 
@@ -198,4 +200,109 @@ func TestManagementRestartRequiresChecks(t *testing.T) {
 			t.Fatalf("got %v %v", calls, err)
 		}
 	}
+}
+
+func TestManagePowerTaskCountStates(t *testing.T) {
+	t.Run("unknown_states_never_print_zero_zero", func(t *testing.T) {
+		// 1. health_addr=off with instance lock held
+		dir := t.TempDir()
+		path := filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(path, []byte("data_dir: "+filepath.ToSlash(dir)+"\nadmins: [owner]\nobservability: {health_addr: off}\nbots: [{name: main}]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		lock, err := observability.AcquireInstanceLock(filepath.Join(dir, "wecom-agent-dock.lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Release()
+
+		for _, actionChoice := range []string{"2", "3", "afterSave2"} {
+			called := false
+			input := "\n"
+			if actionChoice == "afterSave2" {
+				input = "2\n\n\n"
+			}
+			w, out := newTestWizard(t, input)
+			run := func(action, state string) error {
+				called = true
+				return nil
+			}
+			var runErr error
+			if actionChoice == "afterSave2" {
+				runErr = w.afterSave(path, loginEnabled, run)
+			} else {
+				runErr = w.power(path, actionChoice, loginEnabled, run)
+			}
+			if runErr != nil || called {
+				t.Fatalf("%s: expected cancel on Enter without calling stop, err=%v called=%v", actionChoice, runErr, called)
+			}
+			if strings.Contains(out.String(), "当前执行 0，排队 0") || !strings.Contains(out.String(), "实例可能正在运行，暂时无法确认任务数。") {
+				t.Fatalf("P2-07 VIOLATION [%s]: unexpected prompt for locked health_addr=off:\n%s", actionChoice, out.String())
+			}
+		}
+
+		// 2. Instance mismatch & 3. Missing scheduler field & 4. Port timeout
+		var mode string
+		blockCh := make(chan struct{})
+		defer close(blockCh)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch mode {
+			case "mismatch":
+				fmt.Fprintf(w, `{"instance":"foreign-id","bots":{"main":true},"scheduler":{"active_global":0,"queued_global":0}}`)
+			case "missing_scheduler":
+				fmt.Fprintf(w, `{"instance":%q,"bots":{"main":true}}`, instanceID(path, dir))
+			case "timeout":
+				select {
+				case <-r.Context().Done():
+				case <-blockCh:
+				}
+			case "zero_zero":
+				fmt.Fprintf(w, `{"instance":%q,"bots":{"main":true},"scheduler":{"active_global":0,"queued_global":0}}`, instanceID(path, dir))
+			case "two_three":
+				fmt.Fprintf(w, `{"instance":%q,"bots":{"main":true},"scheduler":{"active_global":2,"queued_global":3}}`, instanceID(path, dir))
+			}
+		}))
+		defer srv.Close()
+
+		lock.Release()
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		if err := os.WriteFile(path, []byte("data_dir: "+filepath.ToSlash(dir)+"\nadmins: [owner]\nobservability: {health_addr: "+addr+"}\nbots: [{name: main}]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		origTimeout := statusHTTPTimeout
+		statusHTTPTimeout = 100 * time.Millisecond
+		t.Cleanup(func() { statusHTTPTimeout = origTimeout })
+
+		for _, m := range []string{"mismatch", "missing_scheduler", "timeout"} {
+			mode = m
+			called := false
+			w, out := newTestWizard(t, "\n")
+			if err := w.power(path, "2", loginEnabled, func(string, string) error { called = true; return nil }); err != nil || called {
+				t.Fatalf("%s: err=%v called=%v", m, err, called)
+			}
+			if strings.Contains(out.String(), "当前执行 0，排队 0") || !strings.Contains(out.String(), "实例可能正在运行，暂时无法确认任务数。") {
+				t.Fatalf("P2-07 VIOLATION [%s]: unexpected prompt:\n%s", m, out.String())
+			}
+		}
+
+		// 5. Real 0/0 & 6. Real 2/3
+		for _, tc := range []struct {
+			m    string
+			want string
+		}{
+			{"zero_zero", "当前执行 0，排队 0。"},
+			{"two_three", "当前执行 2，排队 3。"},
+		} {
+			mode = tc.m
+			called := false
+			w, out := newTestWizard(t, "\n")
+			if err := w.power(path, "3", loginEnabled, func(string, string) error { called = true; return nil }); err != nil || called {
+				t.Fatalf("%s: err=%v called=%v", tc.m, err, called)
+			}
+			if !strings.Contains(out.String(), tc.want) {
+				t.Fatalf("[%s]: expected %q, got:\n%s", tc.m, tc.want, out.String())
+			}
+		}
+	})
 }

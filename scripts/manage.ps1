@@ -72,10 +72,7 @@ try {
             & $script -ConfigPath $config -TaskName $task -StartNow
             if ($LASTEXITCODE -eq 0) { & (Join-Path $root 'wecom-agent-dock.exe') manage -wait-ready }
         } else {
-            & (Join-Path $PSScriptRoot 'stop.ps1') -ConfigPath $config -TaskName $task -NoPause
-            if ($LASTEXITCODE -eq 0) {
-                & $script -ConfigPath $config -TaskName $task -Uninstall
-            }
+            & $script -ConfigPath $config -TaskName $task -Uninstall -StopOwnedBackground
         }
     }
     exit $LASTEXITCODE

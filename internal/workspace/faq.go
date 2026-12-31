@@ -39,6 +39,39 @@ func FAQSummaries(text string) []string {
 	return summaries
 }
 
+// PinnedReviewCodes extracts the unique review codes recorded in active FAQ entries.
+func PinnedReviewCodes(text string) []string {
+	headings := faqHeading.FindAllStringIndex(text, -1)
+	var codes []string
+	seen := make(map[string]struct{})
+	for i, h := range headings {
+		end := len(text)
+		if i+1 < len(headings) {
+			end = headings[i+1][0]
+		}
+		for line := range strings.SplitSeq(text[h[1]:end], "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if after, ok := strings.CutPrefix(line, "- 复盘编号："); ok {
+				if code := strings.TrimSpace(after); code != "" {
+					if _, dup := seen[code]; !dup {
+						seen[code] = struct{}{}
+						codes = append(codes, code)
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "- 快照：") || strings.HasPrefix(line, "- 环境：") || strings.HasPrefix(line, "- 问题：") {
+				continue
+			}
+			break
+		}
+	}
+	return codes
+}
+
 var ErrFAQNumber = errors.New("FAQ 编号不存在，请先发 /faq list 核对最新编号")
 
 // FAQEntryAt returns the exact 1-based FAQ entry matching FAQSummaries and DeleteFAQ.

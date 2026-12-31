@@ -55,7 +55,7 @@ func FailureHint(err error) string {
 	case matches("insufficient_quota", "insufficient quota", "quota exceeded", "exceeded your current quota", "credit balance", "usage limit", "额度不足"):
 		return "模型服务提示额度不足，请管理员检查运行账号的用量和额度。"
 	case matches("context_length_exceeded", "context length exceeded", "context_window_exceeded", "context window", "maximum context length", "prompt is too long", "input is too long", "request_too_large", "tokens exceed", "exceeds the maximum number of tokens", "too many tokens", "上下文超限", "上下文长度"):
-		return "当前对话上下文已超出模型窗口限制，请发「换话题：<问题>」或 /new <问题> 开启新会话。"
+		return "当前对话上下文已超出模型窗口限制，请发 /new <问题> 开启新会话。"
 	case matches("rate_limit", "rate limit", "too many requests"):
 		return "模型服务可能正在限流，请稍后重试。"
 	case matches("overloaded", "overloaded_error", "bad gateway", "service unavailable", "gateway timeout", "gateway time-out", "temporarily unavailable", "upstream connect error", "connection reset", "econnreset", "etimedout", "tls handshake timeout", "网络重置", "服务繁忙") || hasGatewayHTTPStatus(text):

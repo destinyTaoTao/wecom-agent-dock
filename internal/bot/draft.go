@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -101,7 +102,7 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 		answer = draftRes.Answer
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(failure, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-		return "", errors.New("整理已停止")
+		return "", fmt.Errorf("整理已停止: %w", context.Canceled)
 	}
 	if err == nil && ctx.Err() == nil && failure != nil && current() {
 		hint := agent.FailureHintFor(failure, s, p)

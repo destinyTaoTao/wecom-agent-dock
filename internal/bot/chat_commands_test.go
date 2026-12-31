@@ -46,7 +46,7 @@ func TestChatNewQuestionAndExplicitReset(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ text, question string }{
-		{"/新问题 alice", "alice"}, {"/新问题 all", "all"}, {"／NEW　新话题", "新话题"}, {"新问题：订单", "订单"},
+		{"/新问题 alice", "alice"}, {"/新问题 all", "all"}, {"／NEW　新话题", "新话题"}, {"/新问题：订单", "订单"},
 	} {
 		n := len(a.snapshotCalls())
 		admin(tc.text)
@@ -88,13 +88,13 @@ func TestChatRecoveryParsing(t *testing.T) {
 			t.Fatalf("%s did not recover the cached reply: %s", cmd, got)
 		}
 	}
-	for _, cmd := range []string{"／CONTINUE", "/last more", "/continue extra", "继续"} {
+	for _, cmd := range []string{"／CONTINUE", "/last more", "/continue extra"} {
 		send("group", "bob", cmd)
 		if len(a.snapshotCalls()) != 1 {
 			t.Fatalf("%s invoked the model without a prior thread", cmd)
 		}
 	}
-	for i, cmd := range []string{"/last", "／CONTINUE", "继续", "/agent", "/model", "/effort"} {
+	for i, cmd := range []string{"/last", "／CONTINUE", "/agent", "/model", "/effort"} {
 		for j, msg := range []wecom.IncomingMessage{
 			{FromVoice: true}, {HasQuote: true, QuoteText: "quoted"},
 			{Files: []wecom.MediaAttachment{{FileName: "example.txt"}}},
@@ -140,8 +140,11 @@ func TestChatContextAndHelpMatchAccess(t *testing.T) {
 		t.Fatal(got)
 	}
 	send("group", "admin1", "/init")
-	if got := send("group", "alice", "/help"); !strings.Contains(got, "/long") {
-		t.Fatal(got)
+	if got := send("group", "alice", "/help"); !strings.Contains(got, "/new 你的问题") || !strings.Contains(got, "/stop") || !strings.Contains(got, "/status") || !strings.Contains(got, "/help all") || strings.Contains(got, "/long") {
+		t.Fatalf("expected compact member quick help without /long, got:\n%s", got)
+	}
+	if got := send("group", "alice", "/help all"); !strings.Contains(got, "/long") || !strings.Contains(got, "/faq list") || strings.Contains(got, "/unblock") {
+		t.Fatalf("expected expanded member /help all, got:\n%s", got)
 	}
 	send("group", "admin1", "/deny alice")
 	if got := send("group", "alice", "/help"); strings.Contains(got, "/long") || !strings.Contains(got, "管理员") {

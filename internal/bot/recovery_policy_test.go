@@ -15,9 +15,11 @@ import (
 )
 
 func TestRecoveryRechecksDataAccess(t *testing.T) {
-	for _, change := range []string{"grant", "admin", "mcp", "model", "pending"} {
+	for _, change := range []string{"grant", "admin", "mcp", "model", "pending", "codex_home", "codex_model"} {
 		t.Run(change, func(t *testing.T) {
 			const marker = "prior-private-answer"
+			homeA := filepath.Join(t.TempDir(), "codex-a")
+			homeB := filepath.Join(t.TempDir(), "codex-b")
 			b, a, tr := newScenarioHarness(t, func(_ context.Context, r agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
 				if change == "grant" && len(r.GrantedSkills) != 1 {
 					t.Error("turn did not have the temporary grant")
@@ -26,6 +28,10 @@ func TestRecoveryRechecksDataAccess(t *testing.T) {
 			}, func(c *config.Config) {
 				c.DMPolicy = "open"
 				c.DelegableSkills = []string{"query-details"}
+				if change == "codex_home" || change == "codex_model" {
+					c.GroupMode = "trusted"
+					c.Agents.Codex.CodexHome = homeA
+				}
 			})
 			path := filepath.Join(t.TempDir(), "test.yaml")
 			b.SetConfigPath(path)
@@ -83,11 +89,78 @@ func TestRecoveryRechecksDataAccess(t *testing.T) {
 			case "model":
 				cfg.Agents.Claude.Model = "next"
 				reload()
+			case "codex_home":
+				cfg.Agents.Codex.CodexHome = homeB
+				reload()
+			case "codex_model":
+				cfg.Agents.Codex.Model = "gpt-next"
+				reload()
 			}
 			sendMsg(b, tr, chat, kind, user, "recover", cmd, "")
-			if calls := len(a.snapshotCalls()); calls != 1 || strings.Contains(tr.latest(), marker) != (change == "model") {
-				t.Fatalf("mismatched replay or CLI invocation count: %d, %s", calls, tr.latest())
+			wantReplay := change == "model" || change == "codex_model"
+			if calls := len(a.snapshotCalls()); calls != 1 || strings.Contains(tr.latest(), marker) != wantReplay {
+				t.Fatalf("mismatched replay or CLI invocation count for %s: %d, %s", change, calls, tr.latest())
+			}
+			if change == "codex_home" || change == "codex_model" {
+				sendMsg(b, tr, chat, kind, user, "followup", "继续排查订单", "")
+				calls := a.snapshotCalls()
+				if len(calls) != 2 {
+					t.Fatalf("expected follow-up call, got %d", len(calls))
+				}
+				if change == "codex_home" && calls[1].ThreadID != "" {
+					t.Fatalf("expected old Claude ThreadID to be invalidated after codex_home change, got %q", calls[1].ThreadID)
+				}
+				if change == "codex_model" && calls[1].ThreadID != "original" {
+					t.Fatalf("expected Claude ThreadID preserved after unrelated codex model change, got %q", calls[1].ThreadID)
+				}
 			}
 		})
+	}
+}
+
+func TestClaudeTrustedGroupCodexHomeReloadCancelsInFlightTurn(t *testing.T) {
+	homeA := filepath.Join(t.TempDir(), "codex-home-a")
+	homeB := filepath.Join(t.TempDir(), "codex-home-b")
+	entered := make(chan struct{})
+	b, _, tr := newScenarioHarness(t, func(ctx context.Context, _ agent.TurnRequest, _ agent.EventFunc) (*agent.TurnResult, error) {
+		close(entered)
+		<-ctx.Done()
+		return &agent.TurnResult{ThreadID: "t-stale", Answer: "stale-skill-source-answer"}, ctx.Err()
+	}, func(c *config.Config) {
+		c.GroupMode = "trusted"
+		c.Agents.Codex.CodexHome = homeA
+	})
+	// Register a real ClaudeAdapter under another check or keep scenarioAdapter?
+	// Note: dataPolicy uses agent.ExecutionPolicy(cfg.Agents, engine) for "claude"!
+	path := filepath.Join(t.TempDir(), "test.yaml")
+	b.SetConfigPath(path)
+	cfg := *b.config()
+	writeReload := func() {
+		raw, err := yaml.Marshal(&cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.ReloadConfig(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeReload()
+	sendMsg(b, tr, "g-th", "group", "admin1", "init", "/init", "")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMsg(b, tr, "g-th", "group", "alice", "ask-1", "查一下技能数据", "")
+	}()
+	<-entered
+	cfg.Agents.Codex.CodexHome = homeB
+	writeReload()
+	<-done
+
+	if strings.Contains(tr.latest(), "stale-skill-source-answer") {
+		t.Fatalf("in-flight turn delivered stale answer across codex_home reload: %q", tr.latest())
 	}
 }

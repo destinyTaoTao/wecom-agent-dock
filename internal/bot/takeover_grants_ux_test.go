@@ -1020,7 +1020,7 @@ func TestStructuredMultilineInitTemplateStatusHelpAndParallelSync(t *testing.T) 
 	// /help layered output: admin sees new commands, member does not.
 	sendMsg(b, tr, "g1", "group", "admin1", "hp-adm", "/help", "")
 	short := tr.latest()
-	if !strings.Contains(short, "/help all") || !strings.Contains(short, "/allow list") || strings.Contains(short, "/exec") {
+	if !strings.Contains(short, "/help all") || !strings.Contains(short, "/project list") || !strings.Contains(short, "/review") || strings.Contains(short, "/exec") {
 		t.Fatal(short)
 	}
 	sendMsg(b, tr, "g1", "group", "admin1", "hp-all", "/help all", "")
@@ -1037,12 +1037,13 @@ func TestStructuredMultilineInitTemplateStatusHelpAndParallelSync(t *testing.T) 
 	sendMsg(b, tr, "g1", "group", "alice", "hp-mem", "/help", "")
 	memHelp := tr.latest()
 	sendMsg(b, tr, "g1", "group", "alice", "hp-mem-all", "/help all", "")
-	if tr.latest() != memHelp {
-		t.Fatal("member full help should stay scoped to member commands")
+	memAllHelp := tr.latest()
+	if strings.Contains(memHelp, "/long") || !strings.Contains(memAllHelp, "/long") || !strings.Contains(memAllHelp, "/faq list") {
+		t.Fatalf("member quick vs full help layering mismatch:\nshort=%s\nfull=%s", memHelp, memAllHelp)
 	}
 	for _, forbid := range []string{"/exec", "/takeover", "/grant", "/revoke"} {
-		if strings.Contains(memHelp, forbid) {
-			t.Fatalf("member /help leaked admin command %q:\n%s", forbid, memHelp)
+		if strings.Contains(memHelp, forbid) || strings.Contains(memAllHelp, forbid) {
+			t.Fatalf("member /help leaked admin command %q:\nshort=%s\nfull=%s", forbid, memHelp, memAllHelp)
 		}
 	}
 }

@@ -61,7 +61,7 @@ func TestFeedbackAndReviewAreScopedAndRequireApproval(t *testing.T) {
 	if !strings.Contains(tr.latest(), "直接发送文字") {
 		t.Fatal(tr.latest())
 	}
-	if got := send("14", "owner", "/review pin "+code); !strings.Contains(got, "收录至") {
+	if got := send("14", "owner", "/review pin "+code); !strings.Contains(got, "已收录为 FAQ #1") {
 		t.Fatal(got)
 	}
 	if got := send("15", "owner", "/review pin "+code); !strings.Contains(got, "未重复") {

@@ -1,6 +1,7 @@
 ﻿[CmdletBinding(PositionalBinding = $false)]
 param(
     [switch]$Uninstall,
+    [switch]$StopOwnedBackground,
     [switch]$StartNow,
     [string]$TaskName = 'WeComAgentDockAutoStart',
     [string]$ConfigPath = '.\config.yaml'
@@ -15,6 +16,7 @@ $result = Invoke-WeComAgentDockAutostartCore `
     -TaskName $TaskName `
     -ConfigPath $ConfigPath `
     -Uninstall:$Uninstall `
+    -StopOwnedBackground:$StopOwnedBackground `
     -StartNow:$StartNow `
     -ScriptPathForHint $PSCommandPath
 

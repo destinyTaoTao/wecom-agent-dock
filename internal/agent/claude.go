@@ -92,8 +92,17 @@ func (a *ClaudeAdapter) ResolveProfile(model, effort string) Profile {
 }
 
 func (a *ClaudeAdapter) ExecutionPolicy() any {
-	c := a.getConfig()
+	c, codexHome := a.getState()
 	c.Model, c.Effort = "", ""
+	if home := strings.TrimSpace(codexHome); home != "" {
+		return struct {
+			Claude    config.ClaudeConfig
+			CodexHome string
+		}{
+			Claude:    c,
+			CodexHome: home,
+		}
+	}
 	return c
 }
 

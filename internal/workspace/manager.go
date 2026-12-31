@@ -623,10 +623,13 @@ type FAQEntry struct {
 var ErrAlreadyPinned = errors.New("此结论已在本群 FAQ 中")
 
 // CommitFAQ applies one approved entry, or restores the initial FAQ when
-// entry is nil. The caller serializes group note changes with the room lock.
-func (m *Manager) CommitFAQ(chatID string, entry *FAQEntry, commit func(string) error) error {
-	return m.commitNote(chatID, m.FAQFile(chatID), func(before string) (string, error) {
+// entry is nil. It returns the 1-based FAQ entry number written (0 on clear).
+// The caller serializes group note changes with the room lock.
+func (m *Manager) CommitFAQ(chatID string, entry *FAQEntry, commit func(string) error) (int, error) {
+	written := 0
+	err := m.commitNote(chatID, m.FAQFile(chatID), func(before string) (string, error) {
 		if entry == nil {
+			written = 0
 			return initialFAQ, nil
 		}
 		if strings.TrimSpace(entry.Conclusion) == "" {
@@ -638,12 +641,11 @@ func (m *Manager) CommitFAQ(chatID string, entry *FAQEntry, commit func(string) 
 			note.WriteString(" (pinned by " + singleLine(entry.PinnedBy) + ")")
 		}
 		note.WriteString("\n")
-		if entry.ReviewCode != "" {
-			marker := "- 复盘编号：" + entry.ReviewCode + "\n"
-			if strings.Contains(before, "\n"+marker) {
+		if code := strings.TrimSpace(entry.ReviewCode); code != "" {
+			if slices.Contains(PinnedReviewCodes(before), code) {
 				return "", ErrAlreadyPinned
 			}
-			note.WriteString(marker)
+			note.WriteString("- 复盘编号：" + code + "\n")
 		}
 		snap, env := singleLine(entry.Snapshot), singleLine(entry.Env)
 		switch {
@@ -658,18 +660,24 @@ func (m *Manager) CommitFAQ(chatID string, entry *FAQEntry, commit func(string) 
 			note.WriteString("- 问题：" + truncateRunes(singleLine(q), 200) + "\n")
 		}
 		note.WriteString(escapeFAQHeadings(strings.TrimSpace(entry.Conclusion)) + "\n")
-		return strings.TrimRight(before, "\r\n") + "\n" + note.String(), nil
+		next := strings.TrimRight(before, "\r\n") + "\n" + note.String()
+		written = CountFAQ(next)
+		return next, nil
 	}, commit)
+	if err != nil {
+		return 0, err
+	}
+	return written, nil
 }
 
 func (m *Manager) AppendFAQ(chatID, question, conclusion, pinnedBy string) (string, error) {
 	var hash string
-	err := m.CommitFAQ(chatID, &FAQEntry{Question: question, Conclusion: conclusion, PinnedBy: pinnedBy}, func(h string) error { hash = h; return nil })
+	_, err := m.CommitFAQ(chatID, &FAQEntry{Question: question, Conclusion: conclusion, PinnedBy: pinnedBy}, func(h string) error { hash = h; return nil })
 	return hash, err
 }
 func (m *Manager) ClearFAQ(chatID string) (string, error) {
 	var hash string
-	err := m.CommitFAQ(chatID, nil, func(h string) error { hash = h; return nil })
+	_, err := m.CommitFAQ(chatID, nil, func(h string) error { hash = h; return nil })
 	return hash, err
 }
 

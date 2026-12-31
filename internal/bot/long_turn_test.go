@@ -39,7 +39,7 @@ func TestLongTurnRejectsNestedCommandsAndHonorsAccess(t *testing.T) {
 		return &agent.TurnResult{Answer: "unexpected"}, nil
 	}, func(cfg *config.Config) { cfg.AdminGroupTakeover = true })
 	sendMsg(b, tr, "group", "group", "admin1", "init", "/init", "")
-	for i, q := range []string{"/long", "/long /exec foo", "/long ／takeover 5", "/long /new hello", "/long /long foo", "/long /last", "/long 继续", "/long 关闭"} {
+	for i, q := range []string{"/long", "/long /exec foo", "/long ／takeover 5", "/long /new hello", "/long /新问题：查订单", "/long /long foo", "/long /last", "/long /continue", "/long /off"} {
 		sendMsg(b, tr, "group", "group", "admin1", fmt.Sprint(i), q, "")
 		if !strings.Contains(tr.latest(), "/long <question>") {
 			t.Fatalf("%q was not rejected: %s", q, tr.latest())

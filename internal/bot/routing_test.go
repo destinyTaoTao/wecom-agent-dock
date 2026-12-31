@@ -109,7 +109,7 @@ func TestRoutingReset(t *testing.T) {
 	if err := b.store.SaveRecovery("g", "member", "codex", store.Recovery{Answer: "old", Pending: true, Scope: "access"}); err != nil {
 		t.Fatal(err)
 	}
-	dispatch(b, tr, "3", "member", "新问题 继续")
+	dispatch(b, tr, "3", "member", "/新问题 继续")
 	if rec, err := b.store.Recovery("g", "member", "codex"); err != nil || rec.Answer == "old" {
 		t.Fatal("stale recovery survived reset")
 	}

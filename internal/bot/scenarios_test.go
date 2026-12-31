@@ -655,14 +655,14 @@ func TestScenarioPrivilegeEscalationAndSecurityBoundaries(t *testing.T) {
 	// Admin initializes group.
 	sendMsg(b, tr, "g-sec", "group", "admin1", "sec-init", "/init", "")
 
-	// Exhaustive list of admin commands & bare aliases attempted by ordinary member.
+	// Exhaustive list of admin commands & Chinese slash aliases attempted by ordinary member.
 	adminAttempts := []string{
 		"/init", "/on", "/off", "/sync", "/context 篡改", "/pin 伪造结论",
 		"/agent codex", "/claude", "/codex", "/opencode", "/role pm",
 		"/env sit3", "/reload", "/dir reset", "/allow member2", "/deny admin1",
 		"/stats", "/project list", "/doc 删除 secret.md", "/faq clear",
 		"/reset all", "/reset admin1", "/stop all", "/stop admin1",
-		"开启", "关闭", "切codex", "切claude", "产品视角", "测试视角", "研发视角", "同步代码", "拉代码",
+		"/开启", "/关闭", "/引擎 codex", "/引擎 claude", "/角色 pm", "/角色 qa", "/角色 dev", "/同步", "/背景 篡改", "/沉淀 伪造结论",
 	}
 	for i, cmd := range adminAttempts {
 		sendMsg(b, tr, "g-sec", "group", "member1", fmt.Sprintf("sec-adm-%d", i), cmd, "")
@@ -799,7 +799,7 @@ func TestScenarioHighConcurrencyChaosStress(t *testing.T) {
 					case round == 2 && u == 5:
 						sendMsg(b, tr, chat, "group", user, msgID, "/stop", "")
 					case round == 3 && u == 4:
-						sendMsg(b, tr, chat, "group", user, msgID, "新问题 换个话题查", "")
+						sendMsg(b, tr, chat, "group", user, msgID, "/new 换个话题查", "")
 					default:
 						sendMsg(b, tr, chat, "group", user, msgID, fmt.Sprintf("排查问题 g=%d u=%d r=%d", g, u, round), "")
 					}

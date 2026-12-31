@@ -19,7 +19,7 @@ func TestFAQCommitRestoresPriorFileAndPreservesManualChanges(t *testing.T) {
 	}
 	fail := errors.New("store unavailable")
 	for _, entry := range []*FAQEntry{{Question: "q2", Conclusion: "second"}, nil} {
-		if err := m.CommitFAQ("g", entry, func(string) error { return fail }); !errors.Is(err, fail) {
+		if _, err := m.CommitFAQ("g", entry, func(string) error { return fail }); !errors.Is(err, fail) {
 			t.Fatal(err)
 		}
 		after, e := os.ReadFile(path)
@@ -27,7 +27,7 @@ func TestFAQCommitRestoresPriorFileAndPreservesManualChanges(t *testing.T) {
 			t.Fatal("file was not restored exactly")
 		}
 	}
-	err = m.CommitFAQ("g", nil, func(string) error {
+	_, err = m.CommitFAQ("g", nil, func(string) error {
 		if e := os.WriteFile(path, []byte("manual"), 0600); e != nil {
 			t.Fatal(e)
 		}
@@ -89,12 +89,16 @@ func TestFAQEntryAtAndMetadataTagsCompatibility(t *testing.T) {
 			Env:        "SIT6",
 		},
 	}
-	for _, e := range entries {
-		if err := m.CommitFAQ("g", e, func(string) error { return nil }); err != nil {
-			t.Fatal(err)
+	for i, e := range entries {
+		num, err := m.CommitFAQ("g", e, func(string) error { return nil })
+		if err != nil || num != i+1 {
+			t.Fatalf("CommitFAQ #%d got (%d, %v)", i+1, num, err)
 		}
 	}
 	faq := m.ReadFAQ("g")
+	if codes := PinnedReviewCodes(faq); len(codes) != 1 || codes[0] != "abc1234567" {
+		t.Fatalf("unexpected PinnedReviewCodes: %#v", codes)
+	}
 	if CountFAQ(faq) != 2 {
 		t.Fatalf("expected 2 entries, got %d:\n%s", CountFAQ(faq), faq)
 	}

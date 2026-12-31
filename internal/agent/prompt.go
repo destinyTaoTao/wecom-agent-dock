@@ -268,7 +268,7 @@ func BuildUserPrompt(in PromptInput) string {
 			if len(faqText) <= maxInlineFAQBytes {
 				b.WriteString("\n[FAQ.md]\n" + faqText + "\n")
 			} else {
-				b.WriteString(formatCompactFAQTOC(faqText, in.GroupDir))
+				b.WriteString(formatCompactFAQTOC(faqText, in.GroupDir, !in.NativeGroup && !in.isUnscopedAdmin()))
 			}
 		}
 		b.WriteString("</" + tag + ">\n\n")
@@ -322,7 +322,7 @@ func BuildUserPrompt(in PromptInput) string {
 	return b.String()
 }
 
-func formatCompactFAQTOC(faqText, groupDir string) string {
+func formatCompactFAQTOC(faqText, groupDir string, useDockRead bool) string {
 	faqPath := filepath.Join(groupDir, "FAQ.md")
 	summaries := workspace.FAQSummaries(faqText)
 	if len(summaries) == 0 {
@@ -340,7 +340,10 @@ func formatCompactFAQTOC(faqText, groupDir string) string {
 		}
 	}
 	if len(summaries) == 0 {
-		return "\n[FAQ.md 较长，命中本群历史经验问题时请用 dock_read 的 read_text 按需精读：" + faqPath + "]\n"
+		if useDockRead {
+			return "\n[FAQ.md 较长，命中本群历史经验问题时请用 dock_read 的 read_text 按需精读：" + faqPath + "]\n"
+		}
+		return "\n[FAQ.md 较长，命中本群历史经验问题时请用当前可用的只读文件方式查看：" + faqPath + "；若无法读取请如实说明，勿凭猜测断言结论]\n"
 	}
 
 	total := len(summaries)
@@ -365,10 +368,18 @@ func formatCompactFAQTOC(faqText, groupDir string) string {
 	}
 
 	var b strings.Builder
-	if start == 0 {
-		fmt.Fprintf(&b, "\n[FAQ.md 问题目录（共 %d 条；命中相关条目时请用 dock_read 的 read_text 按需精读：%s）]\n", total, faqPath)
+	if useDockRead {
+		if start == 0 {
+			fmt.Fprintf(&b, "\n[FAQ.md 问题目录（共 %d 条；命中相关条目时请用 dock_read 的 read_text 按需精读：%s）]\n", total, faqPath)
+		} else {
+			fmt.Fprintf(&b, "\n[FAQ.md 问题目录（共 %d 条，以下展示最近 %d 条；命中或需查更早条目时请用 dock_read 的 read_text 按需精读：%s）]\n", total, total-start, faqPath)
+		}
 	} else {
-		fmt.Fprintf(&b, "\n[FAQ.md 问题目录（共 %d 条，以下展示最近 %d 条；命中或需查更早条目时请用 dock_read 的 read_text 按需精读：%s）]\n", total, total-start, faqPath)
+		if start == 0 {
+			fmt.Fprintf(&b, "\n[FAQ.md 问题目录（共 %d 条；命中相关条目时请用当前可用的只读文件方式查看：%s；若无法读取请如实说明，勿仅凭目录断言结论）]\n", total, faqPath)
+		} else {
+			fmt.Fprintf(&b, "\n[FAQ.md 问题目录（共 %d 条，以下展示最近 %d 条；命中或需查更早条目时请用当前可用的只读文件方式查看：%s；若无法读取请如实说明，勿仅凭目录断言结论）]\n", total, total-start, faqPath)
+		}
 	}
 	for i := start; i < total; i++ {
 		b.WriteString(lines[i])

@@ -32,11 +32,20 @@ type StatusSnapshot struct {
 	QueuedInChat int
 }
 
+type QueueReason int
+
+const (
+	QueueNone     QueueReason = iota // started immediately without waiting
+	QueueSameUser                    // waiting behind the same user's own active or queued task in this chat
+	QueueCapacity                    // user is idle in this chat, waiting for chat/global concurrency slot
+)
+
 type SubmitOptions struct {
 	QueueTimeout time.Duration
 	// Only one marked task may run in the same chat. Other chats and
 	// tasks that do not use the shared resource keep their normal limits.
 	SerializeInChat bool
+	OnQueueReason   func(reason QueueReason)
 }
 
 type queuedTask struct {
@@ -211,8 +220,11 @@ func (s *Scheduler) SubmitWithOptions(parent context.Context, chatID, userID str
 	s.nextID++
 	task.id = s.nextID
 
-	admit := func(pos int) {
+	admit := func(pos int, reason QueueReason) {
 		defer close(task.ready)
+		if opts.OnQueueReason != nil {
+			opts.OnQueueReason(reason)
+		}
 		if onAdmitted != nil {
 			onAdmitted(pos)
 		}
@@ -232,7 +244,7 @@ func (s *Scheduler) SubmitWithOptions(parent context.Context, chatID, userID str
 			s.reserveTaskLocked(task)
 			s.mu.Unlock()
 			go s.runReservedTask(task)
-			admit(0)
+			admit(0, QueueNone)
 		} else {
 			s.userQueues[userKey] = append(s.userQueues[userKey], task)
 			s.waitOrder = append(s.waitOrder, task)
@@ -242,7 +254,7 @@ func (s *Scheduler) SubmitWithOptions(parent context.Context, chatID, userID str
 			stopParentWatch = context.AfterFunc(parent, func() {
 				s.expireQueuedTask(task, parent.Err())
 			})
-			admit(pos)
+			admit(pos, QueueCapacity)
 		}
 	} else {
 		// User already has a running or waiting task; strictly serialize behind it.
@@ -253,7 +265,7 @@ func (s *Scheduler) SubmitWithOptions(parent context.Context, chatID, userID str
 		stopParentWatch = context.AfterFunc(parent, func() {
 			s.expireQueuedTask(task, parent.Err())
 		})
-		admit(pos)
+		admit(pos, QueueSameUser)
 	}
 	if stopParentWatch != nil {
 		defer stopParentWatch()
@@ -539,6 +551,17 @@ func (s *Scheduler) removeFromWaitOrderByPtrLocked(target *queuedTask) bool {
 		}
 	}
 	return false
+}
+
+// HasUserTask reports whether (chatID, userID) currently has an active or queued task.
+func (s *Scheduler) HasUserTask(chatID, userID string) bool {
+	if userID == "" {
+		return false
+	}
+	userKey := sessionkey.User(chatID, userID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.activeUser[userKey] != nil || len(s.userQueues[userKey]) > 0
 }
 
 func (s *Scheduler) Stats(chatID string) StatusSnapshot {

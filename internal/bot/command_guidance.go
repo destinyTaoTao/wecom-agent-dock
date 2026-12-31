@@ -68,23 +68,26 @@ func isAdminInspectCommand(name string) bool {
 
 func nonAdminAdminCommandReply(cmdName string) string {
 	if isAdminInspectCommand(cmdName) {
-		return "🔒 该指令仅管理员可用。你可直接发“状态”（或 `/status`）查看本群项目、环境、模型与背景摘要，发“已知结论”（或 `/faq list`）查看沉淀结论，发“群文档”（或 `/doc`）查看归档资料。"
+		return "🔒 该指令仅管理员可用。你可直接发 `/status` 查看本群项目、环境、模型与背景摘要，发 `/faq list` 查看沉淀结论，发 `/doc` 查看归档资料。"
 	}
 	return "🔒 该指令仅管理员可用。"
 }
 
 func roleQuestionExample(role, defaultEnv string) string {
 	env := strings.ToUpper(strings.TrimSpace(defaultEnv))
-	if env == "" {
-		env = "SIT3"
-	}
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "pm":
-		return "“当前下单超时自动取消的业务规则、开关和限制条件是什么？”"
+		return "「当前下单超时自动取消的业务规则、开关和限制条件是什么？」"
 	case "qa":
-		return fmt.Sprintf("“帮我核对 %s 环境领券接口的校验规则与异常返回码”", env)
+		if env != "" {
+			return fmt.Sprintf("「帮我核对 %s 环境领券接口的校验规则与异常返回码」", env)
+		}
+		return "「帮我核对测试环境领券接口的校验规则与异常返回码」"
 	default:
-		return fmt.Sprintf("“帮我排查订单 ORD12345 在 %s 报错的原因和对应代码位置”", env)
+		if env != "" {
+			return fmt.Sprintf("「帮我排查订单 ORD12345 在 %s 报错的原因和对应代码位置」", env)
+		}
+		return "「帮我排查订单 ORD12345 报错的原因和对应代码位置」"
 	}
 }
 
@@ -116,20 +119,25 @@ func (b *Bot) mentionReply(msg *wecom.IncomingMessage, admin bool) string {
 	switch {
 	case err != nil:
 		return "我在，暂时无法确认群状态，请稍后再试。"
-	case g == nil || !g.Enabled:
+	case g == nil:
 		if admin {
-			return "我在。成员提问尚未开启。只开放给指定成员时，先用 `/allow <userid>` 设置名单。核对后发 `/init` 开群。"
+			return "我在。成员提问尚未开启。只开放给指定成员时，先用 `/allow <userid>` 设置名单，核对后发 `/init` 开群。"
 		}
 		return "我在。本群尚未开放提问，可私聊我发 `/whoami` 复制 UserID，联系管理员检查名单并发送 `/init`。"
+	case !g.Enabled:
+		if admin {
+			return "我在。本群已暂停普通成员提问，发 `/on` 可恢复（如需核对名单发 `/allow list`）。"
+		}
+		return "我在。本群尚未开放提问，请联系管理员在本群发送 `/on`。"
 	case !admin && !b.allowGroupMember(g, msg.UserID):
 		return "我在。本群暂未向你开放提问，私聊发 `/whoami` 核对 UserID 后联系管理员。"
 	default:
 		cfg := b.config()
-		projLabel := "未固定项目（提问可带上项目名）"
+		projLabel := "未固定，提问时可带上项目名"
 		if names := bindingNames(contextRevision(cfg, g, "").Projects); len(names) > 0 {
 			projLabel = strings.Join(names, "、")
 		}
-		envLabel := "未固定，提问可写明如 SIT3"
+		envLabel := "提问时请写明环境"
 		if g.DefaultEnv != "" {
 			envLabel = strings.ToUpper(g.DefaultEnv)
 		}
@@ -140,10 +148,11 @@ func (b *Bot) mentionReply(msg *wecom.IncomingMessage, admin bool) string {
 			role = g.Role
 		}
 		return fmt.Sprintf(
-			"👋 我在，直接 @我 说问题即可：\n"+
-				"- 当前绑定：%s · 默认环境：%s · 已知结论 %d 条 / 群文档 %d 份\n"+
-				"- 提问示例：@我 %s\n"+
-				"- 零命令口令：另起话题写“换话题：你的问题” · 回复“状态”“已知结论”“群文档”随时查看（更多发 `/help`）",
+			"我在。直接 @我 提问，追问也一样。\n"+
+				"当前项目：%s　默认环境：%s\n"+
+				"群资料：%d 条已知结论，%d 份文档\n\n"+
+				"例如%s\n"+
+				"发 `/help` 查看用法。",
 			projLabel, envLabel, faqCount, len(docs), roleQuestionExample(role, g.DefaultEnv),
 		)
 	}

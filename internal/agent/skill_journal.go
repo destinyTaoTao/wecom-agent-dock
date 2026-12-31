@@ -142,6 +142,22 @@ func (r TurnRequest) journalUserID() string {
 	return sessionSegmentUnescape.Replace(key[last+1:])
 }
 
+func skillJournalPath(base, groupDir, userID, skill, tool, site, mcpSource, script string, isAdmin, originalBusiness bool) string {
+	data, _ := json.Marshal([]any{
+		groupDir,
+		userID,
+		skill,
+		tool,
+		site,
+		strings.TrimSpace(mcpSource),
+		filepath.ToSlash(strings.TrimSpace(script)),
+		isAdmin,
+		originalBusiness,
+	})
+	key := sha256.Sum256(data)
+	return filepath.Join(base, "private", "skill-journals", fmt.Sprintf("%x", key[:16]))
+}
+
 func (r TurnRequest) journalBinding(dir, tool string, q config.TrustedQuery, params map[string]config.QueryParam) (journalBinding, bool) {
 	userID := r.journalUserID()
 	if q.Journal == "" || q.CodeSHA256 == "" || userID == "" || !filepath.IsAbs(r.GroupDir) {
@@ -160,11 +176,9 @@ func (r TurnRequest) journalBinding(dir, tool string, q config.TrustedQuery, par
 		}
 	}
 	base := filepath.Dir(filepath.Dir(r.GroupDir))
-	// Bind notebook location to (GroupDir, UserID, Skill, tool, site, IsAdmin, OriginalBusiness),
-	// decoupled from CLI agent name (SessionKey suffix) and reviewed CodeSHA256 updates.
-	data, _ := json.Marshal([]any{r.GroupDir, userID, q.Skill, tool, site, r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness})
-	key := sha256.Sum256(data)
-	root := filepath.Join(base, "private", "skill-journals", fmt.Sprintf("%x", key[:16]))
+	// Bind notebook location to (GroupDir, UserID, Skill, tool, site, MCPSource, Script, IsAdmin, OriginalBusiness),
+	// decoupled from CLI agent name (SessionKey suffix) and reviewed CodeSHA256 updates, while isolating data source changes.
+	root := skillJournalPath(base, r.GroupDir, userID, q.Skill, tool, site, q.MCPSource, q.Script, r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness)
 
 	var legacyRoot string
 	if r.SessionKey != "" {
@@ -282,6 +296,9 @@ func (j journalBinding) readFrom(root string) ([]byte, bool, error) {
 }
 
 func (j journalBinding) readWithSource() ([]byte, string, error) {
+	if hash, err := skillCodeHash(j.source); err != nil || hash != j.query.CodeSHA256 {
+		return nil, "", errSkillChanged
+	}
 	data, exists, err := j.readFrom(j.root)
 	if err != nil || exists {
 		return data, j.path(), err

@@ -132,20 +132,23 @@ type AgentStats struct {
 }
 
 type StatsSummary struct {
-	TotalRequests int64        `json:"TotalRequests"`
-	SuccessCount  int64        `json:"SuccessCount"`
-	ErrorCount    int64        `json:"ErrorCount"`
-	TimeoutCount  int64        `json:"TimeoutCount"`
-	AvgDurationMS int64        `json:"AvgDurationMS"`
-	P50DurationMS int64        `json:"P50DurationMS"`
-	P95DurationMS int64        `json:"P95DurationMS"`
-	InputTokens   int64        `json:"InputTokens"`
-	OutputTokens  int64        `json:"OutputTokens"`
-	Likes         int64        `json:"Likes"`
-	Dislikes      int64        `json:"Dislikes"`
-	ActiveGroups  int64        `json:"ActiveGroups"`
-	ActiveUsers   int64        `json:"ActiveUsers"`
-	ByAgent       []AgentStats `json:"ByAgent,omitempty"`
+	TotalRequests     int64        `json:"TotalRequests"`
+	SuccessCount      int64        `json:"SuccessCount"`
+	ErrorCount        int64        `json:"ErrorCount"`
+	TimeoutCount      int64        `json:"TimeoutCount"`
+	AvgDurationMS     int64        `json:"AvgDurationMS"`
+	P50DurationMS     int64        `json:"P50DurationMS"`
+	P95DurationMS     int64        `json:"P95DurationMS"`
+	InputTokens       int64        `json:"InputTokens"`
+	OutputTokens      int64        `json:"OutputTokens"`
+	DraftCalls        int64        `json:"DraftCalls,omitempty"`
+	DraftInputTokens  int64        `json:"DraftInputTokens,omitempty"`
+	DraftOutputTokens int64        `json:"DraftOutputTokens,omitempty"`
+	Likes             int64        `json:"Likes"`
+	Dislikes          int64        `json:"Dislikes"`
+	ActiveGroups      int64        `json:"ActiveGroups"`
+	ActiveUsers       int64        `json:"ActiveUsers"`
+	ByAgent           []AgentStats `json:"ByAgent,omitempty"`
 }
 
 const schemaSQL = `
@@ -1119,6 +1122,17 @@ func (s *Store) QueryStats(since time.Time) (*StatsSummary, error) {
 			COALESCE(SUM(CASE WHEN rating = 2 THEN 1 ELSE 0 END), 0)
 		FROM latest`, sinceUnix)
 	if err := fbRow.Scan(&st.Likes, &st.Dislikes); err != nil {
+		return nil, err
+	}
+
+	draftRow := rd.QueryRow(`
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(input_tokens), 0),
+			COALESCE(SUM(output_tokens), 0)
+		FROM audit_logs
+		WHERE created_at >= ? AND status = 'command' AND (input_tokens > 0 OR output_tokens > 0)`, sinceUnix)
+	if err := draftRow.Scan(&st.DraftCalls, &st.DraftInputTokens, &st.DraftOutputTokens); err != nil {
 		return nil, err
 	}
 	return st, nil

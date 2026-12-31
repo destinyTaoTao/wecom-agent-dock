@@ -155,7 +155,7 @@ func TestCachedRecoveryNoReplayAndReset(t *testing.T) {
 	if strings.Contains(tr.latest(), "OrderService") {
 		t.Fatal("cross-user recovery")
 	}
-	dispatch(b, tr, "4", "member", "继续")
+	dispatch(b, tr, "4", "member", "/continue")
 	if len(a.calls) != 1 || !strings.Contains(tr.latest(), "OrderService") {
 		t.Fatal("replay or missing cache", tr.latest())
 	}
@@ -165,7 +165,7 @@ func TestCachedRecoveryNoReplayAndReset(t *testing.T) {
 	}
 	dispatch(b, tr, "6", "member", "/reset")
 	dispatch(b, tr, "7", "member", "/last")
-	dispatch(b, tr, "8", "member", "继续")
+	dispatch(b, tr, "8", "member", "/continue")
 	if len(a.calls) != 2 || strings.Contains(tr.latest(), "OrderService") {
 		t.Fatal("reset retained previous state")
 	}
@@ -673,27 +673,27 @@ func TestInlineResetAndChineseShortcuts(t *testing.T) {
 	if len(a.calls) != 2 || a.calls[1].ThreadID == "" {
 		t.Fatalf("expected resumed turn, got %+v", a.calls)
 	}
-	// One-step inline reset: clears session and runs the question immediately.
-	dispatch(b, tr, "4", "member", "新问题 商品下单报错了")
+	// One-step explicit slash inline reset: clears session and runs the question immediately.
+	dispatch(b, tr, "4", "member", "/新问题 商品下单报错了")
 	if len(a.calls) != 3 || a.calls[2].ThreadID != "" || a.calls[2].PromptInput.Question != "商品下单报错了" {
 		t.Fatalf("inline reset failed: %+v", a.calls[2])
 	}
-	// Chinese role shortcuts (admin only)
-	dispatch(b, tr, "5", "owner", "产品视角")
+	// Chinese slash role shortcuts (admin only)
+	dispatch(b, tr, "5", "owner", "/角色 pm")
 	if !strings.Contains(tr.latest(), "`pm`") {
 		t.Fatalf("expected pm role switch, got %q", tr.latest())
 	}
-	dispatch(b, tr, "6", "owner", "测试视角")
+	dispatch(b, tr, "6", "owner", "/角色 qa")
 	if !strings.Contains(tr.latest(), "`qa`") {
 		t.Fatalf("expected qa role switch, got %q", tr.latest())
 	}
 	// Both versions of group status are visible to the entire room. Require
 	// an explicit administrator directory query to display the local path.
-	dispatch(b, tr, "7", "member", "状态")
+	dispatch(b, tr, "7", "member", "/状态")
 	if strings.Contains(tr.latest(), b.cfg.ProjectRoot) {
 		t.Fatalf("member status leaked local host path: %q", tr.latest())
 	}
-	dispatch(b, tr, "8", "owner", "状态")
+	dispatch(b, tr, "8", "owner", "/状态")
 	if strings.Contains(tr.latest(), b.cfg.ProjectRoot) || !strings.Contains(tr.latest(), groupRef("g")) {
 		t.Fatalf("admin group status must use a display reference, got %q", tr.latest())
 	}
@@ -709,7 +709,7 @@ func TestDocArchiveListDelete(t *testing.T) {
 
 	// Member cannot archive docs
 	b.HandleMessage(context.Background(), tr, &wecom.IncomingMessage{
-		ChatID: "g", ChatType: "group", UserID: "member", MsgID: "2", Text: "存文档",
+		ChatID: "g", ChatType: "group", UserID: "member", MsgID: "2", Text: "/存文档",
 		Files:    []wecom.MediaAttachment{{Kind: "file", FileName: "prd.md", Data: []byte("# PRD")}},
 		ReplyCtx: wecom.ReplyContext{ReqID: "2", ChatID: "g"},
 	})
@@ -719,7 +719,7 @@ func TestDocArchiveListDelete(t *testing.T) {
 
 	// Admin archives a quoted/attached file into docs/
 	b.HandleMessage(context.Background(), tr, &wecom.IncomingMessage{
-		ChatID: "g", ChatType: "group", UserID: "owner", MsgID: "3", Text: "存文档", HasQuote: true,
+		ChatID: "g", ChatType: "group", UserID: "owner", MsgID: "3", Text: "/存文档", HasQuote: true,
 		Files:    []wecom.MediaAttachment{{Kind: "file", FileName: "prd.md", Data: []byte("# PRD v1"), FromQuote: true}},
 		ReplyCtx: wecom.ReplyContext{ReqID: "3", ChatID: "g"},
 	})

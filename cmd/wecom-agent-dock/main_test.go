@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
 
 func captureOutput(t *testing.T, fn func() int) (stdout, stderr string, code int) {
@@ -190,6 +191,43 @@ func TestCmdStatsConfigErrorHandling(t *testing.T) {
 		}
 		if _, err := os.Stat(defaultDB); err != nil {
 			t.Fatalf("expected default DB opened on clean fallback: %v", err)
+		}
+	})
+
+	t.Run("stats_reports_draft_command_tokens_separately_from_qa", func(t *testing.T) {
+		_, workDir, _ := isolateEnv(t)
+		customData := filepath.Join(workDir, "draft-stats-data")
+		cfgFile := filepath.Join(workDir, "ok.yaml")
+		yaml := "data_dir: " + filepath.ToSlash(customData) + "\nbots:\n  - name: main\n    bot_id: b1\n    bot_secret: s1\n"
+		if err := os.WriteFile(cfgFile, []byte(yaml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st, err := store.Open(filepath.Join(customData, "bot.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.InsertAudit(&store.AuditLog{
+			MsgID:        "cmd-draft-1",
+			ChatID:       "g1",
+			UserID:       "admin",
+			Agent:        "codex",
+			Status:       "command",
+			InputTokens:  310,
+			OutputTokens: 64,
+		}); err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		_ = st.Close()
+
+		stdout, stderr, code := captureOutput(t, func() int {
+			return cmdStats([]string{"-config", cfgFile})
+		})
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d (stderr=%q)", code, stderr)
+		}
+		if !strings.Contains(stdout, "排查总数: 0") || !strings.Contains(stdout, "问答 Token: 输入 0 / 输出 0") || !strings.Contains(stdout, "整理命令 Token: 输入 310 / 输出 64 (1 次)") {
+			t.Fatalf("unexpected cmdStats output:\n%s", stdout)
 		}
 	})
 }

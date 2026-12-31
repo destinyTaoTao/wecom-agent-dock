@@ -269,8 +269,8 @@ func TestNativeCheckoutOnlyPlainLastSkipsSerialization(t *testing.T) {
 	expect(send("bob", "limited", last), "频繁")
 	for name, msg := range map[string]wecom.IncomingMessage{
 		"continue": {Text: "/continue"},
-		"resume":   {Text: "继续"},
-		"fresh":    {Text: "新问题 /last"},
+		"resume":   {Text: "／continue"},
+		"fresh":    {Text: "/new /last"},
 	} {
 		done := send(name, name, msg)
 		waitQueued(2)

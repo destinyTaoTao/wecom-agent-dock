@@ -577,9 +577,76 @@ func TestPendingPositiveReviewCount(t *testing.T) {
 		t.Fatalf("PendingPositiveReviewCount got (%d, %v), want (5, nil)", n, err)
 	}
 
-	// Archiving replies on workspace rebind clears pending review count for g1 without affecting g2.
+	// Excluding top-3 pinned codes reduces pending count to 2 and promotes posstream04 + clearedbad into ReviewEntries top-3.
+	if nEx, err := st.PendingPositiveReviewCount("g1", since, "posstream0", "clearedbad"); err != nil || nEx != 0 {
+		// Note: substr("posstream01",1,10) is "posstream0"! Let's also verify distinct 10-char codes below.
+		t.Fatalf("PendingPositiveReviewCount with 10-char prefix exclusion got (%d, %v), want (0, nil)", nEx, err)
+	}
+	for i := 1; i <= 4; i++ {
+		code := fmt.Sprintf("abc123450%d", i)
+		if err := st.SaveRecentReply(&RecentReply{
+			StreamID: code + "rest", ChatID: "g3", UserID: "u1", Agent: "codex",
+			Question: fmt.Sprintf("q-%d", i), Answer: fmt.Sprintf("a-%d", i), CreatedAt: now.Unix() + int64(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.RecordFeedback(&FeedbackLog{
+			EventKey: "ev-g3-" + code, StreamID: code + "rest", ChatID: "g3", Voter: "v1", Rating: 1, CreatedAt: now.Unix(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entriesBefore, err := st.ReviewEntries("g3", since, "")
+	if err != nil || len(entriesBefore) != 3 {
+		t.Fatalf("expected 3 top review entries before exclusion, got %d (%v)", len(entriesBefore), err)
+	}
+	entriesAfter, err := st.ReviewEntries("g3", since, "", "abc1234504", "abc1234503", "abc1234502")
+	if err != nil || len(entriesAfter) != 1 || entriesAfter[0].Code != "abc1234501" {
+		t.Fatalf("expected 4th entry abc1234501 promoted after excluding top 3, got %+v (%v)", entriesAfter, err)
+	}
+	// Single-code history lookup still finds an already-pinned code even if passed in excludeCodes.
+	singleHist, err := st.ReviewEntries("g3", since, "abc1234504", "abc1234504")
+	if err != nil || len(singleHist) != 1 || singleHist[0].Code != "abc1234504" {
+		t.Fatalf("expected single-code lookup to remain available, got %+v (%v)", singleHist, err)
+	}
+
+	// QueryStats separates QA turns from command DraftTurn token usage.
+	if err := st.InsertAudit(&AuditLog{
+		BotName: "main", ChatID: "g3", UserID: "u1", MsgID: "m-qa-1", Agent: "claude",
+		Status: "ok", DurationMS: 1200, InputTokens: 500, OutputTokens: 150, CreatedAt: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertAudit(&AuditLog{
+		BotName: "main", ChatID: "g3", UserID: "admin1", MsgID: "m-cmd-draft", Agent: "claude",
+		Prompt: "/pin", Status: "command", DurationMS: 800, InputTokens: 310, OutputTokens: 64, CreatedAt: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertAudit(&AuditLog{
+		BotName: "main", ChatID: "g3", UserID: "admin1", MsgID: "m-cmd-zero",
+		Prompt: "/status", Status: "command", CreatedAt: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := st.QueryStats(since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TotalRequests != 1 || sum.InputTokens != 500 || sum.OutputTokens != 150 ||
+		sum.DraftCalls != 1 || sum.DraftInputTokens != 310 || sum.DraftOutputTokens != 64 {
+		t.Fatalf("unexpected QueryStats QA vs Draft breakdown: %+v", sum)
+	}
+
+	// Archiving replies on workspace rebind clears pending review count and LatestReplyInChat for g1 without affecting g2.
 	if err := st.SaveGroup(g, true); err != nil {
 		t.Fatal(err)
+	}
+	if latestG1, err := st.LatestReplyInChat("g1"); err != nil || latestG1 != nil {
+		t.Fatalf("expected archived LatestReplyInChat(g1) to be nil, got %+v (%v)", latestG1, err)
+	}
+	if recentG1, err := st.ListRecentRepliesInChat("g1", since, 10); err != nil || len(recentG1) != 0 {
+		t.Fatalf("expected archived ListRecentRepliesInChat(g1) to be empty, got %d (%v)", len(recentG1), err)
 	}
 	if nAfter, err := st.PendingPositiveReviewCount("g1", since); err != nil || nAfter != 0 {
 		t.Fatalf("after archive PendingPositiveReviewCount(g1)=(%d, %v), want (0, nil)", nAfter, err)

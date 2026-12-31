@@ -404,7 +404,7 @@ func TestFailureHintContextWindowAndUpstreamTransient(t *testing.T) {
 		"This model's maximum context length is 128000 tokens",
 	} {
 		hint := FailureHintFor(errors.New(rawErr), Selection{}, Profile{})
-		if !strings.Contains(hint, "换话题：") || !strings.Contains(hint, "/new") || strings.Contains(hint, "/Users/secret") {
+		if strings.Contains(hint, "换话题") || !strings.Contains(hint, "/new <问题>") || strings.Contains(hint, "/Users/secret") {
 			t.Fatalf("unexpected context-window hint for %q: %q", rawErr, hint)
 		}
 	}
@@ -526,11 +526,14 @@ func TestSkillJournalDecoupledAcrossAgentsCodeSHAAndLegacyFallback(t *testing.T)
 		}
 	}
 
-	// 4. Unreviewed tampering of check.py is still strictly rejected before executing query!
+	// 4. Unreviewed tampering of check.py is still strictly rejected before executing query or reading notes!
 	putFixture(t, filepath.Join(dir, "scripts", "check.py"), "print('{\"status\":\"ok\",\"v\":2}')")
 	toolsTampered := bindTools(makeReq("orders-room:alice:claude", q))
 	if _, err := toolsTampered["query_order"].run(t.Context(), map[string]string{"env": "sit3"}); !errors.Is(err, errSkillChanged) {
 		t.Fatalf("expected errSkillChanged on unreviewed script change, got %v", err)
+	}
+	if _, err := toolsTampered["read_skill_notes"].run(t.Context(), map[string]string{"action": "query_order"}); !errors.Is(err, errSkillChanged) {
+		t.Fatalf("expected errSkillChanged when reading notes on unreviewed script change, got %v", err)
 	}
 
 	// 5. Once admin reviews & updates CodeSHA256 to hashV2, both query execution AND previously saved notes remain intact!
@@ -547,6 +550,27 @@ func TestSkillJournalDecoupledAcrossAgentsCodeSHAAndLegacyFallback(t *testing.T)
 	gotV2, err := toolsV2["read_skill_notes"].run(t.Context(), map[string]string{"action": "query_order"})
 	if err != nil || !strings.Contains(gotV2, "历史经验线索") || !strings.Contains(gotV2, "热点行锁排队") {
 		t.Fatalf("notes lost after reviewed CodeSHA256 update: %q (%v)", gotV2, err)
+	}
+
+	// 6. T-02: Switching script data source (or MCPSource) isolates the journal path so old-source notes are not cross-read.
+	putFixture(t, filepath.Join(dir, "scripts", "check_alt.py"), "print('{\"status\":\"ok\",\"alt\":true}')")
+	hashV3, err := skillCodeHash(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qAltScript := qV2
+	qAltScript.Script = "scripts/check_alt.py"
+	qAltScript.CodeSHA256 = hashV3
+	toolsAlt := bindTools(makeReq("orders-room:alice:claude", qAltScript))
+	gotAlt, err := toolsAlt["read_skill_notes"].run(t.Context(), map[string]string{"action": "query_order"})
+	if err != nil || strings.Contains(gotAlt, "热点行锁排队") || !strings.Contains(gotAlt, "暂无") {
+		t.Fatalf("switching query Script unexpectedly cross-read old data source notes: %q (%v)", gotAlt, err)
+	}
+	base := filepath.Dir(filepath.Dir(groupDir))
+	pA := skillJournalPath(base, groupDir, "alice", "order-probe", "mcp_toolbox_a", "", "toolbox_a", "", false, false)
+	pB := skillJournalPath(base, groupDir, "alice", "order-probe", "mcp_toolbox_a", "", "toolbox_b", "", false, false)
+	if pA == pB {
+		t.Fatalf("expected different journal paths when MCPSource changes, got %q", pA)
 	}
 }
 
@@ -607,5 +631,34 @@ func TestPromptLargeFAQCompactTOCAndProvenanceRules(t *testing.T) {
 	tocBlock, _, _ := strings.Cut(afterHeader, "</group_workspace>")
 	if len(tocBlock) > 1700 {
 		t.Fatalf("expected compact FAQ TOC block (~1.2KB entries), got %d bytes:\n%s", len(tocBlock), tocBlock)
+	}
+
+	// 3. T-03: Native group modes (native / native-full) must NOT instruct unavailable dock_read.read_text.
+	gDir := filepath.Join(t.TempDir(), "groups", "g-native")
+	for _, nativePrompt := range []string{
+		BuildUserPrompt(PromptInput{IsGroup: true, NativeGroup: true, GroupDir: gDir, FAQMD: faqText, Question: "查第 35 号场景"}),
+		BuildUserPrompt(PromptInput{IsGroup: true, NativeGroup: true, GroupDir: gDir, FAQMD: strings.Repeat("无标题长经验段落。", 300), Question: "查长经验"}),
+	} {
+		if strings.Contains(nativePrompt, "dock_read") || strings.Contains(nativePrompt, "read_text") {
+			t.Fatalf("native group prompt must not reference unmounted dock_read.read_text:\n%s", nativePrompt)
+		}
+		if !strings.Contains(nativePrompt, "只读文件方式查看") || !strings.Contains(nativePrompt, "如实说明") {
+			t.Fatalf("native group prompt missing safe read-only fallback guidance:\n%s", nativePrompt)
+		}
+	}
+
+	// Exact 4096-byte FAQ stays inline, while 4097-byte FAQ switches to TOC.
+	prefix4k := "## [2026-03-01 10:00] (pinned by admin)\n- 问题：边界测试\n"
+	inline4k := prefix4k + strings.Repeat("a", maxInlineFAQBytes-len(prefix4k))
+	if len(inline4k) != maxInlineFAQBytes {
+		t.Fatalf("expected exact %d bytes, got %d", maxInlineFAQBytes, len(inline4k))
+	}
+	p4096 := BuildUserPrompt(PromptInput{IsGroup: true, GroupDir: gDir, FAQMD: inline4k, Question: "q"})
+	if !strings.Contains(p4096, "[FAQ.md]\n") || strings.Contains(p4096, "问题目录") {
+		t.Fatalf("exact 4096-byte FAQ should stay inline:\n%s", p4096)
+	}
+	p4097 := BuildUserPrompt(PromptInput{IsGroup: true, GroupDir: gDir, FAQMD: inline4k + "b", Question: "q"})
+	if !strings.Contains(p4097, "[FAQ.md 问题目录") {
+		t.Fatalf("4097-byte FAQ should render compact TOC:\n%s", p4097)
 	}
 }

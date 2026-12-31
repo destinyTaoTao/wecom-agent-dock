@@ -37,9 +37,36 @@ type ReviewEntry struct {
 	Likes, Dislikes        int
 }
 
-func (s *Store) ReviewEntries(chatID string, since time.Time, code string) ([]ReviewEntry, error) {
+func cleanReviewCodes(codes []string) []string {
+	if len(codes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(codes))
+	for _, c := range codes {
+		if trimmed := strings.TrimSpace(c); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func (s *Store) ReviewEntries(chatID string, since time.Time, code string, excludeCodes ...string) ([]ReviewEntry, error) {
 	// Only surface delivered, current-context replies. A code is scoped to the
 	// chat and still has to match a single candidate at pin time.
+	var excluded []string
+	if code == "" {
+		excluded = cleanReviewCodes(excludeCodes)
+	}
+	args := make([]any, 0, 4+len(excluded))
+	args = append(args, chatID, since.Unix(), code, code)
+	filterClause := ""
+	if len(excluded) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(excluded)), ",")
+		filterClause = " WHERE dislikes > 0 OR substr(stream_id,1,10) NOT IN (" + placeholders + ")"
+		for _, c := range excluded {
+			args = append(args, c)
+		}
+	}
 	rows, err := s.reader().Query(`WITH votes AS (
 		SELECT r.stream_id, r.created_at,
 			COUNT(*) FILTER (WHERE f.rating=1) AS likes,
@@ -51,12 +78,14 @@ func (s *Store) ReviewEntries(chatID string, since time.Time, code string) ([]Re
 			AND (?='' OR substr(r.stream_id,1,10)=?)
 			AND f.rating IN (1,2) AND `+latestVote+`
 		GROUP BY r.stream_id
+	), filtered AS (
+		SELECT * FROM votes`+filterClause+`
 	), ranked AS (
-		SELECT *,ROW_NUMBER() OVER (PARTITION BY dislikes>0 ORDER BY dislikes DESC,likes DESC,created_at DESC,stream_id) AS pos FROM votes
+		SELECT *,ROW_NUMBER() OVER (PARTITION BY dislikes>0 ORDER BY dislikes DESC,likes DESC,created_at DESC,stream_id) AS pos FROM filtered
 	)
 	SELECT substr(r.stream_id,1,10),r.question,r.answer,v.likes,v.dislikes
 	FROM ranked v JOIN recent_replies r ON r.stream_id=v.stream_id
-	WHERE pos<=3 ORDER BY v.dislikes>0 DESC, pos`, chatID, since.Unix(), code, code)
+	WHERE pos<=3 ORDER BY v.dislikes>0 DESC, pos`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -72,9 +101,20 @@ func (s *Store) ReviewEntries(chatID string, since time.Time, code string) ([]Re
 	return entries, rows.Err()
 }
 
-// PendingPositiveReviewCount returns the number of unarchived public replies in
-// chatID since cutoff that have positive feedback and no negative feedback.
-func (s *Store) PendingPositiveReviewCount(chatID string, since time.Time) (int, error) {
+// PendingPositiveReviewCount returns the number of unarchived, unpinned public
+// replies in chatID since cutoff that have positive feedback and no negative feedback.
+func (s *Store) PendingPositiveReviewCount(chatID string, since time.Time, excludeCodes ...string) (int, error) {
+	excluded := cleanReviewCodes(excludeCodes)
+	args := make([]any, 0, 2+len(excluded))
+	args = append(args, chatID, since.Unix())
+	excludeClause := ""
+	if len(excluded) > 0 {
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(excluded)), ",")
+		excludeClause = "\n\t\t\tAND substr(r.stream_id,1,10) NOT IN (" + placeholders + ")"
+		for _, c := range excluded {
+			args = append(args, c)
+		}
+	}
 	var n int
 	err := s.reader().QueryRow(`WITH votes AS (
 		SELECT r.stream_id,
@@ -83,11 +123,11 @@ func (s *Store) PendingPositiveReviewCount(chatID string, since time.Time) (int,
 		FROM recent_replies r
 		JOIN feedback_logs f ON f.stream_id=r.stream_id AND f.chat_id=r.chat_id
 		WHERE r.chat_id=? AND r.created_at>=? AND r.agent NOT LIKE '%:exec'
-			AND r.stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)
+			AND r.stream_id NOT IN (SELECT stream_id FROM archived_reply_ids)`+excludeClause+`
 			AND f.rating IN (1,2) AND `+latestVote+`
 		GROUP BY r.stream_id
 	)
-	SELECT COUNT(*) FROM votes WHERE likes > 0 AND dislikes = 0`, chatID, since.Unix()).Scan(&n)
+	SELECT COUNT(*) FROM votes WHERE likes > 0 AND dislikes = 0`, args...).Scan(&n)
 	return n, err
 }
 

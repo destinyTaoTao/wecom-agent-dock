@@ -412,7 +412,7 @@ func testGatewayBurst(t *testing.T, name, mode string) {
 	pending := map[string]bool{}
 	for len(pending) < 5 {
 		id, text, finish := read()
-		if finish || strings.Contains(text, "已排队") {
+		if finish || strings.Contains(text, "已为你排队") || strings.Contains(text, "上一条问题还在处理") {
 			t.Fatalf("first batch did not start %s: %q", id, text)
 		}
 		pending[id] = true
@@ -425,9 +425,14 @@ func testGatewayBurst(t *testing.T, name, mode string) {
 		if finish {
 			t.Fatalf("premature completion %s", id)
 		}
-		if id == "f1" || id == "a2" {
-			if !strings.Contains(text, "已排队") {
-				t.Fatalf("no queue notification for %s: %q", id, text)
+		if id == "f1" {
+			if !strings.Contains(text, "已为你排队") {
+				t.Fatalf("no capacity queue notification for %s: %q", id, text)
+			}
+			pending[id] = true
+		} else if id == "a2" {
+			if !strings.Contains(text, "上一条问题还在处理") {
+				t.Fatalf("no same-user queue notification for %s: %q", id, text)
 			}
 			pending[id] = true
 		}

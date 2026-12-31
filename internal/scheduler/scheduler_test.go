@@ -482,3 +482,60 @@ func TestUpdateOptionsRuntimeBoundsAndDispatch(t *testing.T) {
 		t.Fatalf("scheduler counts leaked after UpdateOptions: %+v", snap)
 	}
 }
+
+func TestSchedulerQueueReasonAndHasUserTask(t *testing.T) {
+	s := New(Options{MaxGlobal: 1, MaxPerGroup: 1, MaxQueuePerUser: 3, RateLimitPerMin: 10})
+	defer s.Close()
+
+	if s.HasUserTask("c1", "alice") {
+		t.Fatal("idle user reported HasUserTask=true")
+	}
+
+	started1 := make(chan struct{})
+	release1 := make(chan struct{})
+	var r1, rSame, rOther QueueReason
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- s.SubmitWithOptions(t.Context(), "c1", "alice", false, SubmitOptions{
+			OnQueueReason: func(r QueueReason) { r1 = r },
+		}, nil, func(context.Context) {
+			close(started1)
+			<-release1
+		})
+	}()
+	<-started1
+	if r1 != QueueNone || !s.HasUserTask("c1", "alice") || s.HasUserTask("c1", "bob") {
+		t.Fatalf("unexpected active state: r1=%v alice=%v bob=%v", r1, s.HasUserTask("c1", "alice"), s.HasUserTask("c1", "bob"))
+	}
+
+	admittedSame := make(chan struct{})
+	doneSame := make(chan error, 1)
+	go func() {
+		doneSame <- s.SubmitWithOptions(t.Context(), "c1", "alice", false, SubmitOptions{
+			OnQueueReason: func(r QueueReason) { rSame = r },
+		}, func(int) { close(admittedSame) }, func(context.Context) {})
+	}()
+	<-admittedSame
+
+	admittedOther := make(chan struct{})
+	doneOther := make(chan error, 1)
+	go func() {
+		doneOther <- s.SubmitWithOptions(t.Context(), "c1", "bob", false, SubmitOptions{
+			OnQueueReason: func(r QueueReason) { rOther = r },
+		}, func(int) { close(admittedOther) }, func(context.Context) {})
+	}()
+	<-admittedOther
+
+	if rSame != QueueSameUser || rOther != QueueCapacity || !s.HasUserTask("c1", "bob") {
+		t.Fatalf("unexpected queue reasons: rSame=%v rOther=%v bobTask=%v", rSame, rOther, s.HasUserTask("c1", "bob"))
+	}
+	close(release1)
+	for _, ch := range []chan error{done1, doneSame, doneOther} {
+		if err := <-ch; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.HasUserTask("c1", "alice") || s.HasUserTask("c1", "bob") {
+		t.Fatal("HasUserTask remained true after completion")
+	}
+}

@@ -21,20 +21,20 @@ func TestWindowsManagementLaunchers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const stub = `param([string]$ConfigPath,[string]$TaskName,[switch]$StartNow,[switch]$Uninstall,[switch]$NoPause)
+	const stub = `param([string]$ConfigPath,[string]$TaskName,[switch]$StartNow,[switch]$Uninstall,[switch]$StopOwnedBackground,[switch]$NoPause)
 $ErrorActionPreference = 'Stop'
 $base = Split-Path -Parent $PSScriptRoot
 if ($ConfigPath -ne (Join-Path $base 'config.yaml') -or $TaskName -ne 'WeComAgentDockAutoStart' -or $args.Count) { exit 21 }
 $calls = Join-Path $base 'calls'
-if ($PSCommandPath -like '*\stop.ps1' -and $NoPause -and !$StartNow -and !$Uninstall) {
+if ($PSCommandPath -like '*\stop.ps1' -and $NoPause -and !$StartNow -and !$Uninstall -and !$StopOwnedBackground) {
     [IO.File]::WriteAllText($calls, 'stop')
     exit 17
 }
-if ($PSCommandPath -like '*\install-autostart.ps1' -and $StartNow -and !$Uninstall -and !$NoPause) {
+if ($PSCommandPath -like '*\install-autostart.ps1' -and $StartNow -and !$Uninstall -and !$StopOwnedBackground -and !$NoPause) {
     [IO.File]::WriteAllText($calls, 'install')
     exit 18
 }
-if ($PSCommandPath -like '*\install-autostart.ps1' -and $Uninstall -and !$StartNow -and !$NoPause) {
+if ($PSCommandPath -like '*\install-autostart.ps1' -and $Uninstall -and $StopOwnedBackground -and !$StartNow -and !$NoPause) {
     [IO.File]::WriteAllText($calls, 'remove')
     exit 19
 }
@@ -82,26 +82,7 @@ if ($false)`
 		t.Fatal(err)
 	}
 	for _, tc := range managementCases {
-		call, exit := tc.call, tc.exit
-		if tc.entry == "autostart" && tc.answer == "2" {
-			// Removing Windows autostart stops the owned background instance first
-			// and aborts before unregistering when stop.ps1 fails.
-			call, exit = "stop", 17
-		}
-		invoke(tc.entry, tc.answer, call, exit)
-	}
-	// Verify that when stop.ps1 succeeds, autostart choice 2 stops first and then uninstalls.
-	stopOK := strings.Replace(strings.Replace(stub, "WriteAllText($calls, 'stop')", "AppendAllText($calls, 'stop')", 1), "exit 17", "exit 0", 1)
-	uninstAppend := strings.Replace(stub, "WriteAllText($calls, 'remove')", "AppendAllText($calls, 'remove')", 1)
-	if err := os.WriteFile(filepath.Join(root, "scripts/stop.ps1"), []byte(stopOK), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "scripts/install-autostart.ps1"), []byte(uninstAppend), 0600); err != nil {
-		t.Fatal(err)
-	}
-	invoke("autostart", "2", "stopremove", 19)
-	if err := os.WriteFile(filepath.Join(root, "scripts/stop.ps1"), []byte(stub), 0600); err != nil {
-		t.Fatal(err)
+		invoke(tc.entry, tc.answer, tc.call, tc.exit)
 	}
 	// Simulate a successful task start and substitute just the readiness probe.
 	if err := os.WriteFile(filepath.Join(root, "scripts/install-autostart.ps1"), []byte(strings.Replace(stub, "exit 18", "exit 0", 1)), 0600); err != nil {
@@ -271,6 +252,198 @@ func main() {
 			got, err := os.ReadFile(config)
 			if string(got) != want || (want == "" && !errors.Is(err, os.ErrNotExist)) {
 				t.Fatalf("want config %q, got %q (%v)", want, got, err)
+			}
+		})
+	}
+}
+
+func TestWindowsAutostartRemovePreservesForegroundInstance(t *testing.T) {
+	t.Chdir("..")
+	root := filepath.Join(t.TempDir(), "release [中文] & space")
+	for _, file := range []string{"autostart.cmd", "scripts/manage.ps1", "scripts/stop.ps1", "scripts/install-autostart.ps1", "scripts/instance-lib.ps1"} {
+		if err := copyPublicFile(file, root); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "config.yaml"), []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate interactive console only inside isolated temp copy of manage.ps1.
+	managePath := filepath.Join(root, "scripts", "manage.ps1")
+	manageRaw, err := os.ReadFile(managePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const guard = "if (-not $interactive)"
+	if !strings.Contains(string(manageRaw), guard) {
+		t.Fatal("missing interactive guard in manage.ps1")
+	}
+	manageSim := "function Read-Host { [Console]::ReadLine() }\r\nif ($false)"
+	if err := os.WriteFile(managePath, []byte(strings.Replace(string(manageRaw), guard, manageSim, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prepend pure mock cmdlets into isolated temp copy of instance-lib.ps1 so
+	// autostart.cmd choice 2 runs end-to-end with zero real OS task/process calls.
+	libPath := filepath.Join(root, "scripts", "instance-lib.ps1")
+	libRaw, err := os.ReadFile(libPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mockHeader := strings.ReplaceAll(`
+$script:SimStopTaskCalls = 0
+function Get-ScheduledTask {
+    param($TaskName, $TaskPath, $ErrorAction)
+    $mode = $env:DOCK_TEST_AUTOSTART_CASE
+    $r = $env:DOCK_TEST_ROOT
+    switch ($mode) {
+        'no_task' { throw 'No MSFT_ScheduledTask objects found' }
+        'ready_fg_interactive' {
+            $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""; WorkingDirectory = $r }
+            return [pscustomobject]@{ Actions = @($act); State = 'Ready' }
+        }
+        'ready_fg_direct' {
+            $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""; WorkingDirectory = $r }
+            return [pscustomobject]@{ Actions = @($act); State = 'Ready' }
+        }
+        'foreign_task' {
+            $other = 'D:\OtherInstall'
+            $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = "--headless powershell.exe -File «"$other\scripts\run.ps1«" -ConfigPath «"$other\config.yaml«""; WorkingDirectory = $other }
+            return [pscustomobject]@{ Actions = @($act); State = 'Running' }
+        }
+        'unknown_task' {
+            $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = ''; WorkingDirectory = $r }
+            return [pscustomobject]@{ Actions = @($act); State = 'Running' }
+        }
+        'owned_bg_running' {
+            $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""; WorkingDirectory = $r }
+            $st = if ($script:SimStopTaskCalls -gt 0) { 'Ready' } else { 'Running' }
+            return [pscustomobject]@{ Actions = @($act); State = $st }
+        }
+        'owned_bg_stop_fail' {
+            $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""; WorkingDirectory = $r }
+            return [pscustomobject]@{ Actions = @($act); State = 'Running' }
+        }
+        'owned_bg_kill_fail' {
+            $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""; WorkingDirectory = $r }
+            $st = if ($script:SimStopTaskCalls -gt 0) { 'Ready' } else { 'Running' }
+            return [pscustomobject]@{ Actions = @($act); State = $st }
+        }
+    }
+    throw "unknown test case: $mode"
+}
+function Stop-ScheduledTask {
+    param($TaskName, $TaskPath, $ErrorAction)
+    $script:SimStopTaskCalls++
+    [IO.File]::AppendAllText((Join-Path $env:DOCK_TEST_ROOT 'trace'), 'stoptask;')
+    if ($env:DOCK_TEST_AUTOSTART_CASE -eq 'owned_bg_stop_fail') {
+        throw 'Access is denied'
+    }
+}
+function Unregister-ScheduledTask {
+    param($TaskName, $TaskPath, $Confirm, $ErrorAction)
+    [IO.File]::AppendAllText((Join-Path $env:DOCK_TEST_ROOT 'trace'), 'unreg;')
+}
+function Start-Sleep { param($Milliseconds) }
+$script:SimKilledPids = @{}
+function taskkill.exe {
+    $pidIdx = [Array]::IndexOf($args, '/PID')
+    $pidVal = if ($pidIdx -ge 0 -and ($pidIdx + 1) -lt $args.Count) { [int]$args[$pidIdx + 1] } else { 0 }
+    [IO.File]::AppendAllText((Join-Path $env:DOCK_TEST_ROOT 'trace'), "kill:$pidVal;")
+    if ($env:DOCK_TEST_AUTOSTART_CASE -in @('owned_bg_stop_fail', 'owned_bg_kill_fail')) {
+        $global:LASTEXITCODE = 1
+        return 'Access is denied'
+    }
+    $script:SimKilledPids[$pidVal] = $true
+    $global:LASTEXITCODE = 0
+    return 'SUCCESS'
+}
+function Get-CimInstance {
+    param($ClassName, $Filter, $ErrorAction)
+    $r = $env:DOCK_TEST_ROOT
+    $mode = $env:DOCK_TEST_AUTOSTART_CASE
+    $procs = @()
+    if ($mode -in @('no_task', 'ready_fg_interactive', 'foreign_task', 'unknown_task')) {
+        $psParent = [pscustomobject]@{
+            ProcessId = 3100; ParentProcessId = 2000; Name = 'powershell.exe'; CreationDate = '20261231010000'
+            CommandLine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -InteractiveStart"
+        }
+        $fgBot = [pscustomobject]@{
+            ProcessId = 3101; ParentProcessId = 3100; Name = 'wecom-agent-dock.exe'; CreationDate = '20261231010001'
+            ExecutablePath = "$r\wecom-agent-dock.exe"
+            CommandLine = "«"$r\wecom-agent-dock.exe«" run -config «"$r\config.yaml«""
+        }
+        if (-not $script:SimKilledPids[3101]) { $procs += @($psParent, $fgBot) }
+    } elseif ($mode -eq 'ready_fg_direct') {
+        $fgDirect = [pscustomobject]@{
+            ProcessId = 3201; ParentProcessId = 9999; Name = 'wecom-agent-dock.exe'; CreationDate = '20261231010001'
+            ExecutablePath = "$r\wecom-agent-dock.exe"
+            CommandLine = "«"$r\wecom-agent-dock.exe«" run -config «"$r\config.yaml«""
+        }
+        if (-not $script:SimKilledPids[3201]) { $procs += $fgDirect }
+    } elseif ($mode -in @('owned_bg_running', 'owned_bg_stop_fail', 'owned_bg_kill_fail')) {
+        $conParent = [pscustomobject]@{
+            ProcessId = 4099; ParentProcessId = 1000; Name = 'conhost.exe'; CreationDate = '20261231010000'
+            CommandLine = "conhost.exe --headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""
+        }
+        $psBg = [pscustomobject]@{
+            ProcessId = 4100; ParentProcessId = 4099; Name = 'powershell.exe'; CreationDate = '20261231010000'
+            CommandLine = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""
+        }
+        $bgBot = [pscustomobject]@{
+            ProcessId = 4101; ParentProcessId = 4100; Name = 'wecom-agent-dock.exe'; CreationDate = '20261231010001'
+            ExecutablePath = "$r\wecom-agent-dock.exe"
+            CommandLine = "«"$r\wecom-agent-dock.exe«" run -config «"$r\config.yaml«""
+        }
+        if (-not $script:SimKilledPids[4101]) { $procs += @($conParent, $psBg, $bgBot) }
+    }
+    if ($Filter -match '^ProcessId=(\d+)$') {
+        $wantPid = [int]$Matches[1]
+        return @($procs | Where-Object { $_.ProcessId -eq $wantPid })
+    }
+    return $procs
+}
+`, "«", "`")
+	body := strings.TrimPrefix(string(libRaw), "\xef\xbb\xbf")
+	if err := os.WriteFile(libPath, append([]byte{0xEF, 0xBB, 0xBF}, []byte(mockHeader+"\r\n"+body)...), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name      string
+		wantZero  bool
+		wantTrace string
+		wantText  string
+	}{
+		{"no_task", true, "", "未找到登录自启任务"},
+		{"ready_fg_interactive", true, "unreg;", "已保留"},
+		{"ready_fg_direct", true, "unreg;", "已保留"},
+		{"foreign_task", false, "", "拒绝卸载"},
+		{"unknown_task", false, "", "拒绝卸载"},
+		{"owned_bg_running", true, "stoptask;kill:4101;unreg;", "已卸载登录自启任务"},
+		{"owned_bg_stop_fail", false, "stoptask;", "错误"},
+		{"owned_bg_kill_fail", false, "stoptask;kill:4101;kill:4101;", "错误"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			traceFile := filepath.Join(root, "trace")
+			_ = os.Remove(traceFile)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "cmd.exe", "/d", "/c", "autostart.cmd")
+			cmd.Dir = root
+			cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+			cmd.Env = append(os.Environ(), "DOCK_TEST_AUTOSTART_CASE="+tc.name, "DOCK_TEST_ROOT="+root)
+			cmd.Stdin = strings.NewReader("2\n\n")
+			out, err := cmd.CombinedOutput()
+			exitZero := err == nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0
+			traceBytes, _ := os.ReadFile(traceFile)
+			gotTrace := string(traceBytes)
+			if exitZero != tc.wantZero || gotTrace != tc.wantTrace || !strings.Contains(string(out), tc.wantText) {
+				t.Fatalf("case %s: exitZero=%v (want %v), trace=%q (want %q), wantText=%q\noutput:\n%s",
+					tc.name, exitZero, tc.wantZero, gotTrace, tc.wantTrace, tc.wantText, out)
 			}
 		})
 	}

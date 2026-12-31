@@ -17,12 +17,15 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/observability"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 )
+
+var statusHTTPTimeout = 1500 * time.Millisecond
 
 // Use the same absolute installation paths as the launchers. A health port
 // alone may belong to another installation. This identifier is informational
@@ -43,9 +46,10 @@ func managementStatus(path string, cfg *config.Config) string {
 }
 
 type managerSnapshot struct {
-	summary        string
-	running, ready bool
-	active, queued int
+	summary                 string
+	running, ready, stopped bool
+	hasCounts               bool
+	active, queued          int
 }
 
 func waitForStartup(ctx context.Context, path string, cfg *config.Config, interval time.Duration) managerSnapshot {
@@ -114,10 +118,13 @@ func (w *setupWizard) power(path, choice, state string, run func(action, state s
 	}
 	var answer string
 	if choice == "2" || choice == "3" {
-		if snapshot.running {
+		switch {
+		case snapshot.hasCounts:
 			fmt.Fprintf(w.out, "当前执行 %d，排队 %d。", snapshot.active, snapshot.queued)
-		} else {
-			fmt.Fprint(w.out, "未确认实时任务数。")
+		case readErr == nil && snapshot.stopped:
+			fmt.Fprint(w.out, "当前未检测到运行中任务。")
+		default:
+			fmt.Fprint(w.out, "实例可能正在运行，暂时无法确认任务数。")
 		}
 		fmt.Fprint(w.out, "停止将中断执行和排队中的请求。确认请输入 Y，直接回车取消。 ")
 		var err error
@@ -149,22 +156,67 @@ func (w *setupWizard) afterSave(path, state string, run func(action, state strin
 	}
 }
 
+type localSchedulerStatus struct {
+	Active int `json:"active_global"`
+	Queued int `json:"queued_global"`
+}
+
 type localStatusResponse struct {
-	Instance        string
-	Bots            map[string]bool
-	LoadedFiles     config.FileRevisions `json:"loaded_files"`
-	RestartRequired bool                 `json:"restart_required"`
-	Scheduler       struct {
-		Active int `json:"active_global"`
-		Queued int `json:"queued_global"`
-	}
+	Instance        string                `json:"instance"`
+	Bots            map[string]bool       `json:"bots"`
+	LoadedFiles     config.FileRevisions  `json:"loaded_files"`
+	RestartRequired bool                  `json:"restart_required"`
+	Scheduler       *localSchedulerStatus `json:"scheduler"`
 }
 
 type localStatusProbe struct {
 	State       localStatusResponse
 	InvalidAddr bool
+	TimedOut    bool
 	Reachable   bool
 	Matched     bool
+}
+
+type runningConfigSync struct {
+	BotsChanged     bool
+	MissingEvidence bool
+	CredsChanged    bool
+	RestartRequired bool
+	ConfigChanged   bool
+}
+
+func (s runningConfigSync) Verified() bool {
+	return !s.BotsChanged && !s.MissingEvidence && !s.CredsChanged && !s.RestartRequired && !s.ConfigChanged
+}
+
+func inspectRunningConfigSync(path string, cfg *config.Config, state localStatusResponse) runningConfigSync {
+	var s runningConfigSync
+	s.RestartRequired = state.RestartRequired
+	if cfg == nil {
+		s.MissingEvidence = true
+		return s
+	}
+	if len(cfg.Bots) != len(state.Bots) {
+		s.BotsChanged = true
+	}
+	for _, b := range cfg.Bots {
+		if _, ok := state.Bots[b.Name]; !ok {
+			s.BotsChanged = true
+			break
+		}
+	}
+	if state.LoadedFiles.Config == "" {
+		s.MissingEvidence = true
+		return s
+	}
+	disk := cfg.CurrentFiles(path)
+	if disk.Config == "" {
+		s.MissingEvidence = true
+		return s
+	}
+	s.CredsChanged = disk.Credentials != state.LoadedFiles.Credentials
+	s.ConfigChanged = disk.Config != state.LoadedFiles.Config
+	return s
 }
 
 func fetchLocalStatus(ctx context.Context, path string, cfg *config.Config) localStatusProbe {
@@ -185,9 +237,20 @@ func fetchLocalStatus(ctx context.Context, path string, cfg *config.Config) loca
 	if host == "localhost" {
 		addr = net.JoinHostPort("127.0.0.1", port)
 	}
+	var dialed atomic.Bool
+	dialer := &net.Dialer{Timeout: statusHTTPTimeout}
 	client := http.Client{
-		Timeout:   1500 * time.Millisecond,
-		Transport: &http.Transport{DisableKeepAlives: true},
+		Timeout: statusHTTPTimeout,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				c, err := dialer.DialContext(ctx, network, address)
+				if err == nil {
+					dialed.Store(true)
+				}
+				return c, err
+			},
+		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -199,6 +262,9 @@ func fetchLocalStatus(ctx context.Context, path string, cfg *config.Config) loca
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		if dialed.Load() {
+			res.TimedOut = true
+		}
 		return res
 	}
 	defer resp.Body.Close()
@@ -229,7 +295,7 @@ func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSn
 		if instanceLockHeld(cfg) {
 			return managerSnapshot{summary: "运行中 · 已关闭状态端口，请查看第 11 项。", running: true}
 		}
-		return managerSnapshot{summary: stopped}
+		return managerSnapshot{summary: stopped, stopped: true}
 	}
 	probe := fetchLocalStatus(ctx, path, cfg)
 	if probe.InvalidAddr {
@@ -239,7 +305,10 @@ func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSn
 		if instanceLockHeld(cfg) {
 			return managerSnapshot{summary: "运行中 · 状态端口尚未就绪，请按回车刷新或查看第 11 项。", running: true}
 		}
-		return managerSnapshot{summary: stopped}
+		if probe.TimedOut {
+			return managerSnapshot{summary: unknown}
+		}
+		return managerSnapshot{summary: stopped, stopped: true}
 	}
 	if !probe.Matched {
 		return managerSnapshot{summary: "未确认当前实例，状态端口返回了其他安装或旧版数据。", running: instanceLockHeld(cfg)}
@@ -252,8 +321,17 @@ func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSn
 		}
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "运行中 · 企微在线 %d/%d · 执行 %d · 排队 %d", online, len(state.Bots), state.Scheduler.Active, state.Scheduler.Queued)
-	changed := len(cfg.Bots) != len(state.Bots)
+	var active, queued int
+	hasCounts := state.Scheduler != nil
+	if hasCounts {
+		active = state.Scheduler.Active
+		queued = state.Scheduler.Queued
+		fmt.Fprintf(&out, "运行中 · 企微在线 %d/%d · 执行 %d · 排队 %d", online, len(state.Bots), active, queued)
+	} else {
+		fmt.Fprintf(&out, "运行中 · 企微在线 %d/%d · 任务数未确认", online, len(state.Bots))
+	}
+	syncState := inspectRunningConfigSync(path, cfg, state)
+	changed := syncState.BotsChanged
 	if len(cfg.Bots) > 0 {
 		for i, bot := range cfg.Bots {
 			up, ok := state.Bots[bot.Name]
@@ -273,19 +351,25 @@ func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSn
 		} else if online < len(state.Bots) {
 			out.WriteString("\n选 11 查看连接提示，选 4 管理机器人凭据。")
 		}
-		if !changed && state.LoadedFiles.Config != "" {
-			disk := cfg.CurrentFiles(path)
+		if !changed && !syncState.MissingEvidence {
 			switch {
-			case disk.Credentials != state.LoadedFiles.Credentials:
+			case syncState.CredsChanged:
 				out.WriteString("\n待处理    独立凭据文件发生变化或不可读。请先选 9 自检，更新凭据后需重启。")
-			case state.RestartRequired:
+			case syncState.RestartRequired:
 				out.WriteString("\n待处理    上次重载仍有设置未生效，请选 9 自检，确认空闲后需重启。")
-			case disk.Config != state.LoadedFiles.Config:
+			case syncState.ConfigChanged:
 				out.WriteString("\n待处理    配置文件有变更。选 9 自检后请管理员发 /reload。更换连接身份或凭据请重启。")
 			}
 		}
 	}
-	return managerSnapshot{summary: out.String(), running: true, ready: !changed && online == len(state.Bots), active: state.Scheduler.Active, queued: state.Scheduler.Queued}
+	return managerSnapshot{
+		summary:   out.String(),
+		running:   true,
+		ready:     !changed && online == len(state.Bots),
+		hasCounts: hasCounts,
+		active:    active,
+		queued:    queued,
+	}
 }
 
 func managementAdmins(cfg *config.Config) string {

@@ -149,10 +149,10 @@ func TestMentionContextCardAndInitExample(t *testing.T) {
 	})
 	card := tr.latest()
 	for _, want := range []string{
-		"当前绑定：orders",
+		"我在。直接 @我 提问，追问也一样。",
+		"当前项目：orders",
 		"默认环境：SIT3",
-		"已知结论 1 条 / 群文档 1 份",
-		"另起话题写“换话题：你的问题” · 回复“状态”“已知结论”“群文档”随时查看",
+		"群资料：1 条已知结论，1 份文档",
 		"校验规则",
 		"/help",
 	} {
@@ -160,11 +160,25 @@ func TestMentionContextCardAndInitExample(t *testing.T) {
 			t.Errorf("mention context card missing %q:\n%s", want, card)
 		}
 	}
-	if strings.Contains(card, "private-host-dir") {
-		t.Fatalf("mention context card leaked host path:\n%s", card)
+	for _, unwanted := range []string{"private-host-dir", "换话题", "零命令口令"} {
+		if strings.Contains(card, unwanted) {
+			t.Fatalf("mention context card contained unwanted %q:\n%s", unwanted, card)
+		}
 	}
 
-	// Unset default env + PM perspective updates card dynamically.
+	// Unauthorized member must NEVER see bound projects or FAQ/doc counts on empty @.
+	send("group", "admin1", "/deny bob")
+	b.HandleMessage(t.Context(), tr, &wecom.IncomingMessage{
+		BotName: "main", ChatID: "room", ChatType: "group", UserID: "bob", MsgID: "m-card-denied",
+		RawText: "@bot", MentionOnly: true,
+		ReplyCtx: wecom.ReplyContext{ReqID: "m-card-denied", ChatID: "room", ChatType: "group", UserID: "bob"},
+	})
+	deniedCard := tr.latest()
+	if strings.Contains(deniedCard, "orders") || strings.Contains(deniedCard, "已知结论") || !strings.Contains(deniedCard, "/whoami") {
+		t.Fatalf("unauthorized empty @ leaked group info or missed /whoami:\n%s", deniedCard)
+	}
+
+	// Unset default env + PM perspective updates card dynamically without putting SIT3 into config line.
 	send("group", "admin1", "/env clear")
 	send("group", "admin1", "/role pm")
 	b.HandleMessage(t.Context(), tr, &wecom.IncomingMessage{
@@ -173,7 +187,7 @@ func TestMentionContextCardAndInitExample(t *testing.T) {
 		ReplyCtx: wecom.ReplyContext{ReqID: "m-card-2", ChatID: "room", ChatType: "group", UserID: "alice"},
 	})
 	card2 := tr.latest()
-	if !strings.Contains(card2, "未固定，提问可写明如 SIT3") || !strings.Contains(card2, "业务规则") {
+	if !strings.Contains(card2, "默认环境：提问时请写明环境") || strings.Contains(card2, "SIT3") || !strings.Contains(card2, "业务规则") {
 		t.Fatalf("updated PM/no-env mention card mismatch:\n%s", card2)
 	}
 	if len(adp.snapshotCalls()) != 0 {
@@ -201,86 +215,130 @@ func TestSpokenZeroSlashPunctuationNonAdminGuidanceAndDynamicAliases(t *testing.
 	send("group", "admin1", "/init")
 	send("group", "admin1", "/pin 退款接口幂等校验说明")
 
-	// 1. Bare spoken aliases with trailing punctuation hit zero-token commands (0 model calls).
-	zeroTokenChecks := []struct {
+	// 1. Explicit slash commands (including Chinese slash aliases and full-width ／) work at zero model cost.
+	explicitChecks := []struct {
 		input string
 		want  string
 	}{
-		{"状态。", "群默认视角：`dev`（研发）"},
-		{"群状态？", "默认环境：未固定"},
-		{"这个群绑了什么项目？", "项目：未绑定"},
-		{"当前什么环境！", "默认环境：未固定"},
-		{"怎么用？", "追问和进度"},
-		{"看faq？", "退款接口幂等校验说明"},
-		{"已知结论？", "1. 退款接口幂等校验说明"},
-		{"常见问题！", "FAQ 目录"},
-		{"群文档。", "尚未归档"},
-		{"看文档？", "尚未归档"},
-		{"我是谁？", "身份信息"},
-		{"我的id！", "UserID：alice"},
+		{"/status", "群默认视角：`dev`（研发）"},
+		{"/状态", "默认环境：未固定"},
+		{"/help", "/new 你的问题"},
+		{"/帮助 全部", "/faq list"},
+		{"/faq", "退款接口幂等校验说明"},
+		{"/faq list", "1. 退款接口幂等校验说明"},
+		{"/doc", "尚未归档"},
+		{"/文档", "尚未归档"},
+		{"/whoami", "身份信息"},
+		{"／我是谁", "UserID：alice"},
 	}
-	for _, tc := range zeroTokenChecks {
+	for _, tc := range explicitChecks {
 		got := send("group", "alice", tc.input)
 		if !strings.Contains(got, tc.want) {
-			t.Fatalf("spoken command %q expected %q, got:\n%s", tc.input, tc.want, got)
+			t.Fatalf("explicit command %q expected %q, got:\n%s", tc.input, tc.want, got)
 		}
 	}
 	if len(adp.snapshotCalls()) != 0 {
-		t.Fatalf("spoken read-only commands unexpectedly invoked model %d times", len(adp.snapshotCalls()))
+		t.Fatalf("explicit read-only commands unexpectedly invoked model %d times", len(adp.snapshotCalls()))
 	}
 
-	// 2. Non-admin hitting mistyped suggestions or inspect-class admin commands gets actionable alternatives.
+	// 2. Non-admin hitting mistyped suggestions or inspect-class admin commands gets actionable slash alternatives.
 	for _, input := range []string{"/projects", "/models", "/agents", "/unbind", "/context", "/context show", "/project list", "/env", "/model", "/agent"} {
 		got := send("group", "alice", input)
-		if !strings.Contains(got, "仅管理员可用") || !strings.Contains(got, "/status") || !strings.Contains(got, "/faq list") {
-			t.Fatalf("non-admin %q missing friendly alternative guidance:\n%s", input, got)
+		if !strings.Contains(got, "仅管理员可用") || !strings.Contains(got, "/status") || !strings.Contains(got, "/faq list") || strings.Contains(got, "发“状态”") {
+			t.Fatalf("non-admin %q missing clean slash guidance:\n%s", input, got)
 		}
 	}
 	if len(adp.snapshotCalls()) != 0 {
 		t.Fatal("non-admin management command guidance invoked model")
 	}
 
-	// 3. Inline spoken topic resets + trailing punctuation on replay/reset.
+	// 3. Explicit slash topic resets work, while bare spoken phrases never trigger control actions or lose original session.
 	send("group", "alice", "第一轮问题")
 	if calls := adp.snapshotCalls(); len(calls) != 1 || calls[0].ThreadID != "" {
 		t.Fatalf("expected 1 fresh turn, got %d", len(calls))
 	}
-	if got := send("group", "alice", "上一条！"); !strings.Contains(got, "ok:第一轮问题") || len(adp.snapshotCalls()) != 1 {
-		t.Fatalf("上一条！ failed to replay cached answer at zero token cost: %q", got)
+	if got := send("group", "alice", "/last"); !strings.Contains(got, "ok:第一轮问题") || len(adp.snapshotCalls()) != 1 {
+		t.Fatalf("/last failed to replay cached answer at zero token cost: %q", got)
 	}
-	for i, phrase := range []struct{ raw, wantQ string }{
-		{"换个话题：查库存", "查库存"},
-		{"换个问题 查优惠券", "查优惠券"},
-		{"另起话题：查结算", "查结算"},
-		{"新话题：查对账", "查对账"},
+	gBefore, err := b.store.GetGroup("room")
+	if err != nil || gBefore == nil || !gBefore.Enabled {
+		t.Fatalf("expected enabled group before spoken inputs: %+v %v", gBefore, err)
+	}
+	epochBefore := gBefore.Epoch
+
+	// Admin sending bare "关闭", "关闭？", "关闭?", "关闭？！" or "/off？", "/stop？" must NOT toggle group or bump Epoch!
+	for _, q := range []string{"/off？", "/stop？", "/off?!"} {
+		got := send("group", "admin1", q)
+		if !strings.Contains(got, "未执行指令") {
+			t.Fatalf("punctuated slash %q should only suggest, got %q", q, got)
+		}
+	}
+	prevAdminCalls := len(adp.snapshotCalls())
+	for _, spokenAdmin := range []string{"关闭", "关闭？", "关闭?", "关闭？！", "拉代码", "测试视角", "切Claude"} {
+		send("group", "admin1", spokenAdmin)
+	}
+	if len(adp.snapshotCalls()) != prevAdminCalls+7 {
+		t.Fatalf("expected admin bare spoken inputs to go to ordinary dialogue, got %d -> %d calls", prevAdminCalls, len(adp.snapshotCalls()))
+	}
+	gAfter, err := b.store.GetGroup("room")
+	if err != nil || gAfter == nil || !gAfter.Enabled || gAfter.Epoch != epochBefore || gAfter.Role != gBefore.Role {
+		t.Fatalf("spoken inputs mutated group state: before=%+v after=%+v", gBefore, gAfter)
+	}
+
+	// Member sending bare spoken phrases keeps the original ThreadID (never resets, replays, or outputs FAQ).
+	baseCalls := len(adp.snapshotCalls())
+	for i, spokenMember := range []string{
+		"看FAQ", "已知结论", "上一条", "继续", "重来", "重来？", "取消？", "换话题：查库存", "换个话题：查优惠券", "另起话题！",
 	} {
+		got := send("group", "alice", spokenMember)
+		calls := adp.snapshotCalls()
+		if len(calls) != baseCalls+i+1 {
+			t.Fatalf("bare phrase %q was intercepted as a command instead of normal turn: reply=%q", spokenMember, got)
+		}
+		last := calls[len(calls)-1]
+		if last.ThreadID == "" {
+			t.Fatalf("bare phrase %q unexpectedly lost alice's active session thread!", spokenMember)
+		}
+	}
+
+	// Explicit "/new 查库存" and "/新问题：查结算" start fresh threads, and "/new" resets only caller.
+	for _, phrase := range []struct{ raw, wantQ string }{
+		{"/new 查库存", "查库存"},
+		{"/新问题：查结算", "查结算"},
+	} {
+		beforeN := len(adp.snapshotCalls())
 		send("group", "alice", phrase.raw)
 		calls := adp.snapshotCalls()
 		last := calls[len(calls)-1]
-		if len(calls) != i+2 || last.ThreadID != "" || last.PromptInput.Question != phrase.wantQ {
-			t.Fatalf("%q did not trigger fresh inline reset: thread=%q q=%q", phrase.raw, last.ThreadID, last.PromptInput.Question)
+		if len(calls) != beforeN+1 || last.ThreadID != "" || last.PromptInput.Question != phrase.wantQ {
+			t.Fatalf("%q did not trigger explicit inline reset: thread=%q q=%q", phrase.raw, last.ThreadID, last.PromptInput.Question)
 		}
 	}
-	if got := send("group", "alice", "另起话题！"); !strings.Contains(got, "已清空") || len(adp.snapshotCalls()) != 5 {
-		t.Fatalf("standalone 另起话题！ did not reset session: %q", got)
+	beforeResetCalls := len(adp.snapshotCalls())
+	if got := send("group", "alice", "/new"); !strings.Contains(got, "已清空") || len(adp.snapshotCalls()) != beforeResetCalls {
+		t.Fatalf("standalone /new did not reset session: %q", got)
 	}
 
-	// 4. Dynamic Engine.Aliases() shortcuts (/qwen, /qw, 切qw) without hardcoded CLI switches.
-	for _, cmdText := range []string{"/qw", "切qwen-code", "/qwen"} {
+	// 4. Dynamic Engine.Aliases() slash shortcuts (/qwen, /qw) work, while bare "切..." is NOT a command.
+	for _, cmdText := range []string{"/qw", "/qwen-code", "/qwen"} {
 		parsed, ok := b.parseCommand(cmdText)
 		if !ok || parsed.name != "/agent" || parsed.arg != "qwen" {
-			t.Fatalf("dynamic alias %q parsed as (%+v, %v), want (/agent qwen)", cmdText, parsed, ok)
+			t.Fatalf("dynamic slash alias %q parsed as (%+v, %v), want (/agent qwen)", cmdText, parsed, ok)
 		}
 	}
 	for _, builtinAlias := range []struct{ raw, want string }{
 		{"/cc", "claude"},
-		{"切cc！", "claude"},
 		{"/oc", "opencode"},
 		{"/gpt", "codex"},
 	} {
 		parsed, ok := b.parseCommand(builtinAlias.raw)
 		if !ok || parsed.name != "/agent" || parsed.arg != builtinAlias.want {
-			t.Fatalf("builtin adapter alias %q parsed as (%+v, %v), want (/agent %s)", builtinAlias.raw, parsed, ok, builtinAlias.want)
+			t.Fatalf("builtin adapter slash alias %q parsed as (%+v, %v), want (/agent %s)", builtinAlias.raw, parsed, ok, builtinAlias.want)
+		}
+	}
+	for _, bareSwitch := range []string{"切qw", "切qwen-code", "切cc！", "切Claude"} {
+		if parsed, ok := b.parseCommand(bareSwitch); ok {
+			t.Fatalf("bare switch %q must not parse as command, got %+v", bareSwitch, parsed)
 		}
 	}
 }

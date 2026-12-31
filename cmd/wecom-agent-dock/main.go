@@ -235,7 +235,10 @@ func cmdStats(args []string) int {
 	fmt.Printf("  排查总数: %d (成功 %d / 失败 %d / 超时 %d, 成功率 %.1f%%)\n", sum.TotalRequests, sum.SuccessCount, sum.ErrorCount, sum.TimeoutCount, rate)
 	fmt.Printf("  耗时分布: 平均 %.1f 秒 / P50 %.1f 秒 / P95 %.1f 秒\n",
 		float64(sum.AvgDurationMS)/1000.0, float64(sum.P50DurationMS)/1000.0, float64(sum.P95DurationMS)/1000.0)
-	fmt.Printf("  Token:    输入 %d / 输出 %d\n", sum.InputTokens, sum.OutputTokens)
+	fmt.Printf("  问答 Token: 输入 %d / 输出 %d\n", sum.InputTokens, sum.OutputTokens)
+	if sum.DraftCalls > 0 || sum.DraftInputTokens > 0 || sum.DraftOutputTokens > 0 {
+		fmt.Printf("  整理命令 Token: 输入 %d / 输出 %d (%d 次)\n", sum.DraftInputTokens, sum.DraftOutputTokens, sum.DraftCalls)
+	}
 	fmt.Printf("  活跃范围: %d 个群 / %d 位成员\n", sum.ActiveGroups, sum.ActiveUsers)
 	fmt.Printf("  质量反馈: 👍 %d / 👎 %d\n", sum.Likes, sum.Dislikes)
 	if len(sum.ByAgent) > 0 {

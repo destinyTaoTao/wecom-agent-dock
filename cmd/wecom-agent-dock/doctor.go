@@ -14,11 +14,13 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/agent"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"github.com/destinyTaoTao/wecom-agent-dock/internal/observability"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/store"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/wecom"
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/workspace"
@@ -91,22 +93,28 @@ type checkSurfaceReport struct {
 }
 
 type checkSmokeReport struct {
-	InstanceRunning bool             `json:"instance_running"`
-	WeComSkipped    bool             `json:"wecom_skipped,omitempty"`
-	WeComNote       string           `json:"wecom_note,omitempty"`
-	Bots            []checkBotSmoke  `json:"bots,omitempty"`
-	DefaultAgent    *checkAgentSmoke `json:"default_agent,omitempty"`
+	InstanceRunning bool              `json:"instance_running"`
+	ConfigSynced    bool              `json:"config_synced,omitempty"`
+	WeComSkipped    bool              `json:"wecom_skipped,omitempty"`
+	WeComNote       string            `json:"wecom_note,omitempty"`
+	Bots            []checkBotSmoke   `json:"bots,omitempty"`
+	DefaultAgent    *checkAgentSmoke  `json:"default_agent,omitempty"`
+	Agents          []checkAgentSmoke `json:"agents,omitempty"`
 }
 
 type checkBotSmoke struct {
-	Index   int    `json:"index"`
-	Source  string `json:"source"`
-	OK      bool   `json:"ok"`
-	Summary string `json:"summary"`
+	Index        int    `json:"index"`
+	Source       string `json:"source"`
+	Online       bool   `json:"online,omitempty"`
+	ConfigSynced bool   `json:"config_synced,omitempty"`
+	Probed       bool   `json:"probed,omitempty"`
+	OK           bool   `json:"ok"`
+	Summary      string `json:"summary"`
 }
 
 type checkAgentSmoke struct {
 	Agent      string `json:"agent"`
+	Bots       []int  `json:"bots,omitempty"`
 	OK         bool   `json:"ok"`
 	DurationMS int64  `json:"duration_ms"`
 	Summary    string `json:"summary"`
@@ -317,15 +325,24 @@ func cmdCheck(args []string) int {
 	fmt.Fprintln(out, strings.Repeat("-", 56))
 	smokeRep, smokeOK := runSmokeChecks(context.Background(), out, *cfgPath, cfg, eng, defaults)
 	report.Smoke = smokeRep
-	if smokeRep.WeComSkipped && cfg.Observability.HealthAddr != "" && smokeRep.WeComNote != "" {
+	if smokeRep.WeComSkipped && smokeRep.WeComNote != "" {
 		report.Warnings = append(report.Warnings, smokeRep.WeComNote)
+		if len(smokeRep.Bots) == 0 {
+			report.Errors = append(report.Errors, fmt.Sprintf("企微冒烟：%s", smokeRep.WeComNote))
+		}
 	}
 	for _, b := range smokeRep.Bots {
 		if !b.OK {
 			report.Errors = append(report.Errors, fmt.Sprintf("企微冒烟 #%d：%s", b.Index, b.Summary))
 		}
 	}
-	if smokeRep.DefaultAgent != nil && !smokeRep.DefaultAgent.OK {
+	if len(smokeRep.Agents) > 0 {
+		for _, a := range smokeRep.Agents {
+			if !a.OK {
+				report.Errors = append(report.Errors, fmt.Sprintf("模型冒烟 (%s)：%s", a.Agent, a.Summary))
+			}
+		}
+	} else if smokeRep.DefaultAgent != nil && !smokeRep.DefaultAgent.OK {
 		report.Errors = append(report.Errors, fmt.Sprintf("模型冒烟 (%s)：%s", smokeRep.DefaultAgent.Agent, smokeRep.DefaultAgent.Summary))
 	}
 
@@ -384,83 +401,214 @@ func buildAgentReports(checks []agent.ScopeChecks) []checkAgentReport {
 	return out
 }
 
+type smokeAgentTarget struct {
+	agentName string
+	profile   agent.Profile
+	bots      []int
+}
+
+func effectiveBotAgent(cfg *config.Config, bc config.BotConfig) string {
+	if a := config.NormalizeAgent(bc.DefaultAgent); a != "" {
+		return a
+	}
+	if cfg != nil {
+		if a := config.NormalizeAgent(cfg.DefaultAgent); a != "" {
+			return a
+		}
+	}
+	return config.DefaultAgent
+}
+
+func collectSmokeAgentTargets(cfg *config.Config, eng *agent.Engine) []smokeAgentTarget {
+	type key struct {
+		agent, model, effort string
+	}
+	if cfg == nil || len(cfg.Bots) == 0 {
+		name := config.DefaultAgent
+		if cfg != nil && config.NormalizeAgent(cfg.DefaultAgent) != "" {
+			name = config.NormalizeAgent(cfg.DefaultAgent)
+		}
+		return []smokeAgentTarget{{agentName: name, profile: eng.ResolveProfile(name, "", "")}}
+	}
+	idxByKey := make(map[key]int, len(cfg.Bots))
+	var out []smokeAgentTarget
+	for i, bc := range cfg.Bots {
+		name := effectiveBotAgent(cfg, bc)
+		prof := eng.ResolveProfile(name, "", "")
+		k := key{agent: name, model: prof.Model, effort: prof.Effort}
+		if idx, exists := idxByKey[k]; exists {
+			out[idx].bots = append(out[idx].bots, i+1)
+			continue
+		}
+		idxByKey[k] = len(out)
+		out = append(out, smokeAgentTarget{agentName: name, profile: prof, bots: []int{i + 1}})
+	}
+	return out
+}
+
+func formatBotRefs(bots []int) string {
+	if len(bots) == 0 {
+		return "全局默认"
+	}
+	parts := make([]string, len(bots))
+	for i, idx := range bots {
+		parts[i] = "#" + strconv.Itoa(idx)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func runSmokeChecks(ctx context.Context, out io.Writer, cfgPath string, cfg *config.Config, eng *agent.Engine, defaults map[string]bool) (*checkSmokeReport, bool) {
 	smoke := &checkSmokeReport{}
 	wecomOK := true
 
-	// Anti-displacement check MUST check both loopback /status and the OS file
-	// lock on <data_dir>/wecom-agent-dock.lock before ever dialing WeCom WS.
-	// Never call wecom.ProbeSubscription against a running instance.
+	// Anti-displacement check MUST verify loopback /status identity first, never
+	// probe on port conflict/timeout, and hold an exclusive instance lock on
+	// <data_dir>/wecom-agent-dock.lock throughout any offline WeCom WS probe.
 	statusProbe := fetchLocalStatus(ctx, cfgPath, cfg)
-	locked := instanceLockHeld(cfg)
-	if statusProbe.Matched {
+	switch {
+	case statusProbe.Matched:
 		smoke.InstanceRunning = true
+		syncState := inspectRunningConfigSync(cfgPath, cfg, statusProbe.State)
+		verified := syncState.Verified()
+		smoke.ConfigSynced = verified
+		if !verified {
+			smoke.WeComSkipped = true
+			wecomOK = false
+		}
 		for i, bc := range cfg.Bots {
 			online, exists := statusProbe.State.Bots[bc.Name]
 			switch {
-			case exists && online:
-				msg := "实例运行中，回环 /status 确认企微长连接在线（已跳过重复握手防互踢）。"
-				smoke.Bots = append(smoke.Bots, checkBotSmoke{Index: i + 1, Source: "running_status", OK: true, Summary: msg})
+			case exists && online && verified:
+				msg := "实例运行中，磁盘配置与已加载版本一致，回环 /status 确认企微长连接在线（已跳过重复握手防互踢）。"
+				smoke.Bots = append(smoke.Bots, checkBotSmoke{
+					Index: i + 1, Source: "running_status", Online: true, ConfigSynced: true, OK: true, Summary: msg,
+				})
 				fmt.Fprintf(out, "[OK]   企微冒烟 #%d: %s\n", i+1, msg)
+			case exists && online && !verified:
+				var msg string
+				switch {
+				case syncState.MissingEvidence:
+					msg = "当前旧连接在线，但回环 /status 缺少已加载配置版本信息，无法确认磁盘配置或凭据已生效（未执行新握手，未验证）。"
+				case syncState.CredsChanged || syncState.RestartRequired:
+					msg = "当前旧连接在线，但磁盘凭据或需重启配置尚未生效（未执行新握手；请确认空闲后重启再验收）。"
+				case syncState.BotsChanged:
+					msg = "当前旧连接在线，但机器人列表有变更尚未重启生效（未执行新握手；请确认空闲后重启再验收）。"
+				default:
+					msg = "当前旧连接在线，但磁盘配置文件有变更尚未重载或重启生效（未执行新握手；请先发 /reload 或空闲重启后再验收）。"
+				}
+				smoke.Bots = append(smoke.Bots, checkBotSmoke{
+					Index: i + 1, Source: "running_status", Online: true, ConfigSynced: false, OK: false, Summary: msg,
+				})
+				fmt.Fprintf(out, "[WARN] 企微冒烟 #%d: %s\n", i+1, msg)
+				wecomOK = false
 			case !exists:
-				msg := "实例运行中，但机器人配置已变更尚未重启生效（请确认空闲后在管理中心选 3 重启）。"
-				smoke.Bots = append(smoke.Bots, checkBotSmoke{Index: i + 1, Source: "running_status", OK: false, Summary: msg})
+				msg := "实例运行中，但机器人配置已变更尚未重启生效（未执行新握手，请确认空闲后在管理中心选 3 重启再验收）。"
+				smoke.Bots = append(smoke.Bots, checkBotSmoke{
+					Index: i + 1, Source: "running_status", Online: false, ConfigSynced: false, OK: false, Summary: msg,
+				})
 				fmt.Fprintf(out, "[FAIL] 企微冒烟 #%d: %s\n", i+1, msg)
 				wecomOK = false
 			default:
 				msg := "实例运行中，但企微长连接当前离线。请在管理中心选 11 查看连接记录，或选 4 → 2 核对 Bot ID / Secret 后重启。"
-				smoke.Bots = append(smoke.Bots, checkBotSmoke{Index: i + 1, Source: "running_status", OK: false, Summary: msg})
+				smoke.Bots = append(smoke.Bots, checkBotSmoke{
+					Index: i + 1, Source: "running_status", Online: false, ConfigSynced: verified, OK: false, Summary: msg,
+				})
 				fmt.Fprintf(out, "[FAIL] 企微冒烟 #%d: %s\n", i+1, msg)
 				wecomOK = false
 			}
 		}
-	} else if locked {
-		smoke.InstanceRunning = true
+
+	case statusProbe.InvalidAddr || statusProbe.TimedOut || statusProbe.Reachable:
+		smoke.InstanceRunning = instanceLockHeld(cfg)
 		smoke.WeComSkipped = true
-		if cfg.Observability.HealthAddr == "" {
-			note := "检测到实例正在运行（状态端口已关闭），已跳过企微长连接握手以避免互踢。可在管理中心选 11 查看连接记录。"
-			smoke.WeComNote = note
-			fmt.Fprintf(out, "[OK]   企微冒烟: %s\n", note)
-		} else {
-			note := "检测到数据目录实例锁已被持有（实例运行中），已跳过企微长连接握手以避免互踢。请在运行实例的管理中心或回环 /status 核对在线状态。"
-			smoke.WeComNote = note
-			fmt.Fprintf(out, "[WARN] 企微冒烟: %s\n", note)
+		wecomOK = false
+		var note string
+		switch {
+		case statusProbe.InvalidAddr:
+			note = "状态端口地址无效，无法确认运行实例归属，未执行企微长连接握手（未验证）。"
+		case statusProbe.TimedOut:
+			note = "状态端口响应超时，无法确认运行状态与凭据归属，已跳过企微长连接握手以避免互踢（未验证）。"
+		default:
+			note = "状态端口返回了其他实例或旧版数据（身份冲突，无法确认归属），未执行企微长连接握手以避免互踢（未验证）。"
 		}
-	} else {
-		for i, bc := range cfg.Bots {
-			if instanceLockHeld(cfg) {
+		smoke.WeComNote = note
+		fmt.Fprintf(out, "[FAIL] 企微冒烟: %s\n", note)
+
+	default:
+		func() {
+			lockPath := ""
+			if cfg != nil && strings.TrimSpace(cfg.DataDir) != "" {
+				lockPath = filepath.Join(cfg.DataDir, "wecom-agent-dock.lock")
+			}
+			var probeLock *observability.InstanceLock
+			var lockErr error
+			if lockPath == "" {
+				lockErr = errors.New("missing data_dir")
+			} else {
+				probeLock, lockErr = observability.AcquireInstanceLock(lockPath)
+			}
+			if lockErr != nil {
 				smoke.InstanceRunning = true
 				smoke.WeComSkipped = true
-				smoke.WeComNote = "探测期间检测到实例启动，已跳过剩余企微长连接握手以避免互踢。"
-				fmt.Fprintf(out, "[WARN] 企微冒烟: %s\n", smoke.WeComNote)
-				break
-			}
-			pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := wecomProbeFn(pCtx, bc.WSURL, bc.BotID, bc.BotSecret)
-			cancel()
-			if err == nil {
-				msg := "企微长连接一次性握手验权通过（已即刻安全断开）。"
-				smoke.Bots = append(smoke.Bots, checkBotSmoke{Index: i + 1, Source: "handshake_probe", OK: true, Summary: msg})
-				fmt.Fprintf(out, "[OK]   企微冒烟 #%d: %s\n", i+1, msg)
-			} else {
-				msg := smokeWeComPrescription(err)
-				smoke.Bots = append(smoke.Bots, checkBotSmoke{Index: i + 1, Source: "handshake_probe", OK: false, Summary: msg})
-				fmt.Fprintf(out, "[FAIL] 企微冒烟 #%d: %s\n", i+1, msg)
 				wecomOK = false
+				var note string
+				if cfg != nil && cfg.Observability.HealthAddr == "" {
+					note = "检测到同目录实例或并发自检持有锁（状态端口已关闭，连接状态未知），已跳过企微长连接握手以避免互踢（未验证）。"
+				} else {
+					note = "检测到同目录并发实例或自检持有锁，无法通过状态端口确认连接，已跳过企微长连接握手以避免互踢（未验证）。"
+				}
+				smoke.WeComNote = note
+				fmt.Fprintf(out, "[WARN] 企微冒烟: %s\n", note)
+				return
 			}
-		}
+			defer probeLock.Release()
+
+			for i, bc := range cfg.Bots {
+				pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := wecomProbeFn(pCtx, bc.WSURL, bc.BotID, bc.BotSecret)
+				cancel()
+				if err == nil {
+					msg := "企微长连接一次性握手验权通过（已即刻安全断开）。"
+					smoke.Bots = append(smoke.Bots, checkBotSmoke{
+						Index: i + 1, Source: "handshake_probe", Probed: true, OK: true, Summary: msg,
+					})
+					fmt.Fprintf(out, "[OK]   企微冒烟 #%d: %s\n", i+1, msg)
+				} else {
+					msg := smokeWeComPrescription(err)
+					smoke.Bots = append(smoke.Bots, checkBotSmoke{
+						Index: i + 1, Source: "handshake_probe", Probed: true, OK: false, Summary: msg,
+					})
+					fmt.Fprintf(out, "[FAIL] 企微冒烟 #%d: %s\n", i+1, msg)
+					wecomOK = false
+				}
+			}
+		}()
 	}
 
+	targets := collectSmokeAgentTargets(cfg, eng)
+	plannedCalls := 0
+	planParts := make([]string, 0, len(targets))
+	for _, t := range targets {
+		if defaults[t.agentName] {
+			plannedCalls++
+		}
+		planParts = append(planParts, fmt.Sprintf("%s (机器人 %s)", t.agentName, formatBotRefs(t.bots)))
+	}
+	fmt.Fprintf(out, "[INFO] 模型冒烟计划: 生效默认引擎 %s，预计发起 %d 次隔离最小推理。\n", strings.Join(planParts, "、"), plannedCalls)
+
 	agentOK := true
-	if !defaults[cfg.DefaultAgent] {
-		msg := "默认引擎未通过本机 CLI 参数检查，已跳过最小推理探针。请在管理中心 6 → 1 更换引擎或修复 CLI。"
-		smoke.DefaultAgent = &checkAgentSmoke{Agent: cfg.DefaultAgent, OK: false, Summary: msg}
-		fmt.Fprintf(out, "[FAIL] 模型冒烟 (%s): %s\n", cfg.DefaultAgent, msg)
-		agentOK = false
-	} else {
-		p := eng.ResolveProfile(cfg.DefaultAgent, "", "")
-		sel := agent.Selection{Agent: cfg.DefaultAgent, Model: p.Model, Effort: p.Effort}
-		drop := collectSmokeDropEnvVars(cfg)
+	drop := collectSmokeDropEnvVars(cfg)
+	for _, t := range targets {
+		refs := formatBotRefs(t.bots)
+		if !defaults[t.agentName] {
+			msg := fmt.Sprintf("机器人 %s 的默认引擎未通过本机 CLI 参数检查，已跳过最小推理探针。请在管理中心 6 → 1 更换引擎或修复 CLI。", refs)
+			item := checkAgentSmoke{Agent: t.agentName, Bots: slices.Clone(t.bots), OK: false, Summary: msg}
+			smoke.Agents = append(smoke.Agents, item)
+			fmt.Fprintf(out, "[FAIL] 模型冒烟 (%s · 机器人 %s): %s\n", t.agentName, refs, msg)
+			agentOK = false
+			continue
+		}
+		sel := agent.Selection{Agent: t.agentName, Model: t.profile.Model, Effort: t.profile.Effort}
 		dCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		start := time.Now()
 		res, err := agentSmokeDraft(dCtx, eng, sel, "连通性冒烟自检：请仅回复大写字母 OK，不要输出其他任何内容。", "OK", drop)
@@ -468,15 +616,39 @@ func runSmokeChecks(ctx context.Context, out io.Writer, cfgPath string, cfg *con
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(dCtx.Err(), context.DeadlineExceeded)
 		cancel()
 		if err == nil && res != nil && strings.TrimSpace(res.Answer) != "" {
-			msg := "隔离无工具最小推理通过。"
-			smoke.DefaultAgent = &checkAgentSmoke{Agent: cfg.DefaultAgent, OK: true, DurationMS: durMS, Summary: msg}
-			fmt.Fprintf(out, "[OK]   模型冒烟 (%s): %s (%dms)\n", cfg.DefaultAgent, msg, durMS)
+			msg := fmt.Sprintf("隔离无工具最小推理通过（适用机器人 %s）。", refs)
+			item := checkAgentSmoke{Agent: t.agentName, Bots: slices.Clone(t.bots), OK: true, DurationMS: durMS, Summary: msg}
+			smoke.Agents = append(smoke.Agents, item)
+			fmt.Fprintf(out, "[OK]   模型冒烟 (%s · 机器人 %s): %s (%dms)\n", t.agentName, refs, msg, durMS)
 		} else {
-			msg := smokeAgentPrescription(err, timedOut, p)
-			smoke.DefaultAgent = &checkAgentSmoke{Agent: cfg.DefaultAgent, OK: false, DurationMS: durMS, Summary: msg}
-			fmt.Fprintf(out, "[FAIL] 模型冒烟 (%s): %s\n", cfg.DefaultAgent, msg)
+			msg := smokeAgentPrescription(err, timedOut, t.profile)
+			item := checkAgentSmoke{Agent: t.agentName, Bots: slices.Clone(t.bots), OK: false, DurationMS: durMS, Summary: msg}
+			smoke.Agents = append(smoke.Agents, item)
+			fmt.Fprintf(out, "[FAIL] 模型冒烟 (%s · 机器人 %s): %s\n", t.agentName, refs, msg)
 			agentOK = false
 		}
+	}
+
+	if len(smoke.Agents) > 0 {
+		chosen := smoke.Agents[0]
+		foundFailed := false
+		for _, a := range smoke.Agents {
+			if !a.OK {
+				chosen = a
+				foundFailed = true
+				break
+			}
+		}
+		if !foundFailed && cfg != nil {
+			for _, a := range smoke.Agents {
+				if a.Agent == cfg.DefaultAgent {
+					chosen = a
+					break
+				}
+			}
+		}
+		copyChosen := chosen
+		smoke.DefaultAgent = &copyChosen
 	}
 
 	return smoke, wecomOK && agentOK
@@ -554,6 +726,9 @@ func (r *checkReport) sanitize(cfg *config.Config, cfgPath string) {
 		}
 		if r.Smoke.DefaultAgent != nil {
 			r.Smoke.DefaultAgent.Summary = clean(r.Smoke.DefaultAgent.Summary)
+		}
+		for i := range r.Smoke.Agents {
+			r.Smoke.Agents[i].Summary = clean(r.Smoke.Agents[i].Summary)
 		}
 	}
 }

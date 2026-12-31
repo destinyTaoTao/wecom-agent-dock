@@ -100,64 +100,14 @@ var knownCommands = map[string]string{
 	"/技能授权":     "/grants",
 }
 
-// Bare Chinese aliases that work even without leading "/" (strict exact match to avoid false positives).
-var bareAliases = map[string]string{
-	"帮助":        "/help",
-	"怎么用":       "/help",
-	"状态":        "/status",
-	"群状态":       "/status",
-	"背景":        "/status",
-	"这个群绑了什么项目": "/status",
-	"本群绑了什么项目":  "/status",
-	"当前什么环境":    "/status",
-	"这个群什么环境":   "/status",
-	"本群什么环境":    "/status",
-	"我是谁":       "/whoami",
-	"我的id":      "/whoami",
-	"查id":       "/whoami",
-	"开启":        "/on",
-	"关闭":        "/off",
-	"新问题":       "/reset",
-	"新话题":       "/reset",
-	"换话题":       "/reset",
-	"换个话题":      "/reset",
-	"换个问题":      "/reset",
-	"另起话题":      "/reset",
-	"重来":        "/reset",
-	"继续":        "/continue",
-	"上一条":       "/last",
-	"重发":        "/last",
-	"补发":        "/last",
-	"取消":        "/stop",
-	"停":         "/stop",
-	"看faq":      "/faq",
-	"查faq":      "/faq",
-	"高频结论":      "/faq",
-	"常见问题":      "/faq:list",
-	"已知结论":      "/faq:list",
-	"有哪些faq":    "/faq:list",
-	"有哪些已知结论":   "/faq:list",
-	"群文档":       "/doc",
-	"看文档":       "/doc",
-	"有哪些群文档":    "/doc",
-	"同步代码":      "/sync",
-	"拉代码":       "/sync",
-	"存文档":       "/doc",
-	"产品视角":      "/role:pm",
-	"测试视角":      "/role:qa",
-	"研发视角":      "/role:dev",
-}
-
-const trailingCommandPunct = "。！？?!，,、；;：:~～…"
-
-// extractInlineReset detects one-step reset-and-ask prefixes such as
-// "新问题 帮我看下商品下单报错" or "换话题：查一下领券规则".
+// extractInlineReset detects explicit one-step reset-and-ask prefixes such as
+// "/new 帮我看下商品下单报错" or "/新问题：查一下领券规则".
 func extractInlineReset(raw string) (string, bool) {
 	text := commandText(raw)
 	if text == "" {
 		return "", false
 	}
-	for _, prefix := range []string{"/new", "/新问题", "换个话题", "换个问题", "另起话题", "新问题", "新话题", "换话题", "重来"} {
+	for _, prefix := range []string{"/new", "/新问题"} {
 		if len(text) < len(prefix) || !strings.EqualFold(text[:len(prefix)], prefix) {
 			continue
 		}
@@ -253,15 +203,6 @@ func parseCommand(raw string) (parsedCmd, bool) {
 
 func parseCommandWithEngine(eng *agent.Engine, raw string) (parsedCmd, bool) {
 	text := commandText(raw)
-	bareKey := strings.TrimSpace(strings.TrimRight(strings.ToLower(text), trailingCommandPunct))
-	if bare, ok := bareAliases[bareKey]; ok {
-		return expandShortcut(bare, ""), true
-	}
-	if target, ok := strings.CutPrefix(bareKey, "切"); ok {
-		if name := resolveAgentTarget(eng, target); name != "" {
-			return expandShortcut("/agent:"+name, ""), true
-		}
-	}
 	if !strings.HasPrefix(text, "/") {
 		return parsedCmd{}, false
 	}
@@ -293,15 +234,6 @@ func expandShortcut(canonical, arg string) parsedCmd {
 			return parsedCmd{name: "/agent", arg: target + " " + strings.TrimSpace(arg)}
 		}
 		return parsedCmd{name: "/agent", arg: target}
-	}
-	if target, ok := strings.CutPrefix(canonical, "/role:"); ok {
-		return parsedCmd{name: "/role", arg: target}
-	}
-	if target, ok := strings.CutPrefix(canonical, "/faq:"); ok {
-		if strings.TrimSpace(arg) != "" {
-			return parsedCmd{name: "/faq", arg: target + " " + strings.TrimSpace(arg)}
-		}
-		return parsedCmd{name: "/faq", arg: target}
 	}
 	return parsedCmd{name: canonical, arg: arg}
 }
@@ -385,7 +317,7 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 				if isAdminInspectCommand(sugCanon) {
 					return nonAdminAdminCommandReply(sugCanon)
 				}
-				return "🔒 该指令仅管理员可用。发“帮助”（或 `/help`）查看普通成员常用功能；如需向 AI 提问，请在斜杠前写明问题。"
+				return "🔒 该指令仅管理员可用。发 `/help` 查看可用功能；如需向 AI 提问，请在斜杠前写明问题。"
 			}
 		}
 		return "未执行指令。你想用 `" + cmd.arg + "` 吗？发 `/help` 查看用法。如需向 AI 提问，请在斜杠前写明问题。"
@@ -470,15 +402,20 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 		return b.handlePairCommand(msg.UserID, cmd.arg)
 
 	case "/help":
+		var g *store.Group
+		if isGroup {
+			var err error
+			g, err = b.store.GetGroup(msg.ChatID)
+			if err != nil && !isAdmin {
+				return "暂时无法确认本群权限，请稍后再试。"
+			}
+		}
 		if !isAdmin {
 			if !isGroup && !b.allowDM(msg.UserID, false) {
 				return "当前账号未开放私聊提问。请在已开启的群中 @我 提问。可在这里发送 `/whoami` 核对 UserID，首次管理员配对请按本机提示发送 `/pair`。"
 			}
 			if isGroup {
-				g, err := b.store.GetGroup(msg.ChatID)
 				switch {
-				case err != nil:
-					return "暂时无法确认本群权限，请稍后再试。"
 				case g == nil:
 					return "本群尚未初始化，请联系管理员 @我 发送 `/init`。"
 				case !g.Enabled:
@@ -488,8 +425,12 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 				}
 			}
 		}
-		if isAdmin && !strings.EqualFold(cmd.arg, "all") && cmd.arg != "全部" {
-			return b.adminQuickHelp(isGroup)
+		full := strings.EqualFold(strings.TrimSpace(cmd.arg), "all") || strings.TrimSpace(cmd.arg) == "全部"
+		if !full {
+			if isAdmin {
+				return b.adminQuickHelp(isGroup, g)
+			}
+			return b.memberQuickHelp(isGroup)
 		}
 		return b.formatHelp(isAdmin, isGroup)
 
@@ -612,30 +553,66 @@ func (b *Bot) handleCommand(ctx context.Context, msg *wecom.IncomingMessage, cmd
 	}
 }
 
-func (b *Bot) adminQuickHelp(group bool) string {
+func (b *Bot) memberQuickHelp(group bool) string {
 	var out strings.Builder
+	out.WriteString("**怎么问**\n")
 	if group {
-		out.WriteString("**群管理常用命令**（回复全群可见）\n")
+		out.WriteString("@我 直接提问，追问不用重复背景。发截图时把问题和图片放在同一条消息里。群内回复全群可见。\n")
 		if mode := b.config().NativeGroupMode(); mode != "" {
 			out.WriteString("⚠️ " + mode.Notice() + "\n")
 		}
-		out.WriteString("- `/init` 开群，`/off` 暂停，`/on` 恢复\n")
-		out.WriteString("- `/project list` 看绑定，`/project add orders@main` 追加分支\n")
-		out.WriteString("- `/context` 看背景，`/context 补充验收要求……` 修改，`/env SIT3` 切环境\n")
-		out.WriteString("- `/allow list` 查名单。首次 `/allow <userid>` 会限制其他成员提问，仅解禁用 `/unblock <userid>`\n")
-		out.WriteString("- `/status` 看本群设置和名单人数，私聊 `/groups` 查群概览\n")
-	} else {
-		out.WriteString("**私聊管理常用命令**\n")
-		out.WriteString("- `/groups` 查群概览，`/member list` 看后备角色，`/member <userid>` 查角色来源\n")
-		out.WriteString("- `/whoami` 核对身份，`/member <userid> qa` 设置后备角色\n")
-		if cfg := b.config(); cfg != nil && cfg.Access.WeComCLI == "" {
-			out.WriteString("- 如需查询通讯录或扫码，请在本机管理中心选 8（或 `configure` 第 10 项）启用企微工具\n")
-		} else {
-			out.WriteString("- `/member find <姓名>` 查 UserID，`/auth contact` 检查通讯录，`/auth <服务>` 处理指定授权请求\n")
-		}
+		out.WriteString("\n`/new 你的问题`　换个话题\n")
+		out.WriteString("`/stop`　停止自己在本群的任务\n")
+		out.WriteString("`/status`　查看当前项目和环境\n\n")
+		out.WriteString("`/help all`　查看补发、续接、群资料等更多用法")
+		return out.String()
 	}
-	out.WriteString("- `/agent list` 查引擎，`/model` 看模型，`/effort` 看思考强度\n")
-	out.WriteString("- `/status` 看状态，`/new <问题>` 换话题，`/stop` 取消，`/last` 补发\n")
+	out.WriteString("直接发送问题、截图或文件即可，追问不用重复背景。\n\n")
+	out.WriteString("`/new 你的问题`　换个话题\n")
+	out.WriteString("`/stop`　停止当前任务\n")
+	out.WriteString("`/status`　查看当前状态和视角\n\n")
+	out.WriteString("`/help all`　查看补发、续接、身份查询等更多用法")
+	return out.String()
+}
+
+func (b *Bot) adminQuickHelp(group bool, g *store.Group) string {
+	var out strings.Builder
+	if group {
+		out.WriteString("**群管理**\n")
+		out.WriteString("@我 直接提问。换话题用 `/new 你的问题`，停止自己的任务用 `/stop`。\n")
+		if mode := b.config().NativeGroupMode(); mode != "" {
+			out.WriteString("⚠️ " + mode.Notice() + "\n")
+		}
+		switch {
+		case g == nil:
+			out.WriteString("本群尚未初始化：只开放给指定成员时，先用 `/allow <userid>` 设置并用 `/allow list` 核对名单，再发 `/init` 开群。\n")
+			out.WriteString("`/init`　初始化并开启本群问答（如 `/init orders@main`）\n")
+			out.WriteString("`/status`　查看群设置和权限\n")
+			out.WriteString("`/help all`　查看项目、成员和引擎管理")
+		case !g.Enabled:
+			out.WriteString("本群当前已关闭普通成员提问，无需重复初始化。\n")
+			out.WriteString("`/on`　恢复本群成员提问（可用 `/allow list` 先核对名单）\n")
+			out.WriteString("`/status`　查看群设置和权限\n")
+			out.WriteString("`/project list`　查看绑定项目\n")
+			out.WriteString("`/help all`　查看项目、成员和引擎管理")
+		default:
+			out.WriteString("`/status`　查看群设置和权限\n")
+			out.WriteString("`/project list`　查看绑定项目\n")
+			out.WriteString("`/review`　查看群反馈\n")
+			out.WriteString("`/help all`　查看项目、成员和引擎管理")
+		}
+		return out.String()
+	}
+	out.WriteString("**私聊管理**\n")
+	out.WriteString("直接提问。换话题用 `/new 你的问题`，停止任务用 `/stop`。\n")
+	out.WriteString("- `/groups` 查全部项目群概览（开群、项目绑定与名单指令请去目标群执行）\n")
+	out.WriteString("- `/whoami` 核对身份，`/member list` 看后备角色，`/member <userid> qa` 设置后备角色\n")
+	if cfg := b.config(); cfg != nil && cfg.Access.WeComCLI == "" {
+		out.WriteString("- 如需查询通讯录或扫码，请在本机管理中心选 8（或 `configure` 第 10 项）启用企微工具\n")
+	} else {
+		out.WriteString("- `/member find <姓名>` 查 UserID，`/auth contact` 检查通讯录，`/auth <服务>` 处理指定授权请求\n")
+	}
+	out.WriteString("- `/status` 看状态，`/agent list` 查引擎，`/model` 看模型，`/effort` 看思考强度\n")
 	out.WriteString("发 `/help all` 或 `/帮助 全部` 查看完整命令。")
 	return out.String()
 }
@@ -652,12 +629,14 @@ func (b *Bot) formatHelp(isAdmin, isGroup bool) string {
 		out.WriteString("⚠️ " + mode.Notice() + "\n")
 	}
 	out.WriteString("\n**追问和进度**\n")
-	out.WriteString("- 另起话题写“换话题：你的问题”（或 `/new 你的问题`），发“重来”或 `/reset` 清空自己的会话\n")
-	out.WriteString("- 复杂长耗时排查发 `/long 你的问题`（单次最长 60 分钟，随时可发“停”或 `/stop` 取消）\n")
-	out.WriteString("- 发“上一条”（或 `/last`）重发最近答案；超时收到续接提示后可发“继续”（或 `/continue`）\n")
-	out.WriteString("- 发“状态”（或 `/status`）看当前项目和环境，发“已知结论”（或 `/faq list`）看结论，发“群文档”（或 `/doc`）看资料，`/whoami` 查账号\n")
+	out.WriteString("- `/new 你的问题` 换个话题（单发 `/new` 或 `/reset` 清空自己的会话）\n")
+	out.WriteString("- `/stop` 停止当前任务；复杂长耗时排查发 `/long 你的问题`（单次最长 60 分钟）\n")
+	out.WriteString("- `/last` 重发最近答案；超时收到续接提示后可发 `/continue`\n")
 	if isGroup {
+		out.WriteString("- `/status` 看当前项目和环境，`/faq list` 看已知结论目录，`/doc` 看归档资料，`/whoami` 查账号\n")
 		out.WriteString("- 收到回复后可直接点击气泡下方的 👍 / 👎 评价（也可发 `/feedback good`、`/feedback bad` 或 `/feedback clear`）\n")
+	} else {
+		out.WriteString("- `/status` 看当前状态和视角，`/whoami` 查账号\n")
 	}
 	if !isAdmin {
 		return strings.TrimSpace(out.String())
@@ -863,10 +842,37 @@ func (b *Bot) handleContextCommand(msg *wecom.IncomingMessage, arg string) strin
 	return "✅ 群背景已更新。发 `/context` 查看，发 `/context rollback` 恢复上一版。"
 }
 
+func (b *Bot) normalizePinQuoteText(s string) string {
+	s = stripReplyDecorations(s)
+	s = b.replyText(s, false)
+	s = strings.ReplaceAll(s, "**", "")
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
 func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, arg string) string {
-	var question, conclusion, code string
+	var question, conclusion, code, extraNote string
 	manualSummary := false
+	partialQuote := false
 	trimmedArg := strings.TrimSpace(arg)
+
+	room := b.room(msg.ChatID)
+	room.mu.Lock()
+	if ctx.Err() != nil || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
+		room.mu.Unlock()
+		return "🔒 使用权限已变更，未执行指令。"
+	}
+	cfg := b.config()
+	g0, err := b.store.GetGroup(msg.ChatID)
+	if err != nil {
+		room.mu.Unlock()
+		return "操作失败：" + err.Error()
+	}
+	capturedGroup := cloneGroup(g0)
+	var capturedEpoch int64
+	if capturedGroup != nil {
+		capturedEpoch = capturedGroup.Epoch
+	}
+
 	if strings.TrimSpace(msg.QuoteText) != "" {
 		conclusion = stripReplyDecorations(msg.QuoteText)
 		if trimmedArg != "" {
@@ -876,11 +882,32 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		if recent, err := b.store.ListRecentRepliesInChat(msg.ChatID, time.Now().AddDate(0, 0, -30), 50); err == nil && len(recent) > 0 {
 			if idx := uniqueQuote(recent, msg.QuoteText); idx >= 0 {
 				matched := recent[idx]
-				if question == "" && strings.TrimSpace(matched.Question) != "" {
-					question = matched.Question
-				}
+				matchedCode := ""
 				if len(matched.StreamID) >= 10 && reviewCode.MatchString(matched.StreamID[:10]) {
-					code = matched.StreamID[:10]
+					matchedCode = matched.StreamID[:10]
+				}
+				isTruncated := strings.HasSuffix(strings.TrimSpace(matched.Answer), "…")
+				normQuote := b.normalizePinQuoteText(msg.QuoteText)
+				normAns := b.normalizePinQuoteText(matched.Answer)
+				switch {
+				case !manualSummary && !isTruncated && normQuote != "" && normQuote == normAns:
+					if strings.TrimSpace(matched.Question) != "" {
+						question = matched.Question
+					}
+					conclusion = stripReplyDecorations(matched.Answer)
+					code = matchedCode
+				case manualSummary && !isTruncated && normQuote != "" && normQuote == normAns:
+					code = matchedCode
+				case isTruncated && (normQuote == normAns || strings.Contains(normAns, normQuote) || strings.Contains(normQuote, normAns)):
+					partialQuote = true
+					extraNote = "原历史记录已截断，仅按所引用的片段保存（未占用原回答复盘编号）。"
+				case normQuote != "" && strings.Contains(normAns, normQuote):
+					partialQuote = true
+					if matchedCode != "" {
+						extraNote = fmt.Sprintf("仅收录所引用的片段（未占用原回答复盘编号，仍可用 /review pin %s 收录完整回答）。", matchedCode)
+					} else {
+						extraNote = "仅收录所引用的片段（未占用原回答复盘编号，仍可用 /review pin <id> 收录完整回答）。"
+					}
 				}
 			}
 		}
@@ -890,7 +917,12 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 	} else {
 		latest, err := b.store.LatestReplyInChat(msg.ChatID)
 		if err != nil || latest == nil || strings.TrimSpace(latest.Answer) == "" {
+			room.mu.Unlock()
 			return "未找到可沉淀的回复。请**引用一条机器人答案**发送 `/pin`，或直接发 `/pin <summary>`。"
+		}
+		if strings.HasSuffix(strings.TrimSpace(latest.Answer), "…") {
+			room.mu.Unlock()
+			return "最近一条回答记录已截断，请核对原文后发 `/pin <summary>` 保存。"
 		}
 		question = latest.Question
 		conclusion = stripReplyDecorations(latest.Answer)
@@ -899,35 +931,77 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		}
 	}
 
-	cfg := b.config()
-	g0, _ := b.store.GetGroup(msg.ChatID)
-	conclusion, summarized := b.maybeSummarizeFAQ(ctx, msg, cfg, g0, question, conclusion, manualSummary)
-	snapshot, env := b.faqSnapshotTag(ctx, cfg, g0)
+	if strings.TrimSpace(conclusion) == "" {
+		room.mu.Unlock()
+		return "未找到可沉淀的内容。请引用一条机器人答案发送 `/pin`，或直接发 `/pin <summary>`。"
+	}
+	if code != "" && slices.Contains(workspace.PinnedReviewCodes(b.ws.ReadFAQ(msg.ChatID)), code) {
+		room.mu.Unlock()
+		return faqAlreadyPinned
+	}
+	room.mu.Unlock()
 
-	room := b.room(msg.ChatID)
+	conclusion, sumOutcome, sumErr := b.maybeSummarizeFAQ(ctx, msg, cfg, capturedGroup, question, conclusion, manualSummary)
+	var snapshot string
+	if sumErr == nil {
+		snapshot, _ = b.faqSnapshotTag(ctx, cfg, capturedGroup)
+	}
+	if b.pinPreCommitHook != nil {
+		b.pinPreCommitHook()
+	}
+
 	room.mu.Lock()
 	defer room.mu.Unlock()
-	if ctx.Err() != nil || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
+	if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
 		return "🔒 使用权限已变更，未执行指令。"
 	}
-	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
+	curGroup, err := b.store.GetGroup(msg.ChatID)
 	if err != nil {
 		return "操作失败：" + err.Error()
 	}
-	env = strings.ToUpper(strings.TrimSpace(g.DefaultEnv))
-	if snapshot == "" {
-		snapshot = b.replyText(strings.Join(bindingNames(contextRevision(b.config(), g, "").Projects), "、"), false)
+	if capturedGroup == nil {
+		if curGroup != nil {
+			return faqWorkspaceChanged
+		}
+	} else if curGroup == nil || curGroup.Epoch != capturedEpoch || curGroup.Enabled != capturedGroup.Enabled || !samePinWorkspace(curGroup, capturedGroup) {
+		return faqWorkspaceChanged
 	}
-	if err := b.commitFAQ(msg, g, question, conclusion, code, snapshot, env); err != nil {
+	if errors.Is(sumErr, context.Canceled) || ctx.Err() != nil {
+		return faqCancelledReply
+	}
+
+	g := curGroup
+	if g == nil {
+		g, err = b.ensureGroupRecord(msg.ChatID, msg.BotName)
+		if err != nil {
+			return "操作失败：" + err.Error()
+		}
+	}
+	env := strings.ToUpper(strings.TrimSpace(g.DefaultEnv))
+	if snapshot == "" {
+		if names := bindingNames(contextRevision(b.config(), g, "").Projects); len(names) > 0 {
+			snapshot = b.replyText(strings.Join(names, "、"), false)
+		}
+	}
+	num, err := b.commitFAQ(msg, g, question, conclusion, code, snapshot, env)
+	if err != nil {
 		if errors.Is(err, workspace.ErrAlreadyPinned) {
-			return "已收录过这条结论，未重复写入。"
+			return faqAlreadyPinned
 		}
 		return "保存 FAQ.md 失败：" + err.Error()
 	}
-	if summarized {
-		return "✅ 已将该排查结论提炼紧凑摘要并沉淀至本群 `FAQ.md`，全群后续排查将自动复用。"
+	modeTag := ""
+	switch {
+	case partialQuote:
+		modeTag = "仅收录引用片段"
+	case manualSummary:
+		modeTag = "手写结论"
+	case sumOutcome == faqSummarized:
+		modeTag = "已提炼紧凑摘要"
+	case sumOutcome == faqFallbackOriginal:
+		modeTag = "摘要未完成，已回退保存原文"
 	}
-	return "✅ 已将该排查结论沉淀至本群 `FAQ.md`，全群后续排查将自动复用。"
+	return b.formatFAQPinReceipt(num, conclusion, modeTag, extraNote, snapshot, env)
 }
 
 func (b *Bot) handleFAQCommand(msg *wecom.IncomingMessage, arg string, isAdmin bool) string {
@@ -976,7 +1050,7 @@ func (b *Bot) handleFAQCommand(msg *wecom.IncomingMessage, arg string, isAdmin b
 			return b.store.UpsertGroup(g)
 		}
 		if clearAll {
-			if err = b.ws.CommitFAQ(msg.ChatID, nil, save); err != nil {
+			if _, err = b.ws.CommitFAQ(msg.ChatID, nil, save); err != nil {
 				return "清空 FAQ 失败，请在本机检查文件和数据库。"
 			}
 			return "✅ 本会话 `FAQ.md` 已清空。"
@@ -1522,7 +1596,7 @@ func (b *Bot) handleStatusCommand(ctx context.Context, msg *wecom.IncomingMessag
 	faqCount := workspace.CountFAQ(faqText)
 	out.WriteString(fmt.Sprintf("- 群资料库：归档文档 %d 份（`/doc`）| FAQ %d 条（`/faq`）\n", len(docs), faqCount))
 	if isAdmin && msg.ChatType == "group" {
-		if pending, err := b.store.PendingPositiveReviewCount(msg.ChatID, time.Now().AddDate(0, 0, -7)); err == nil && pending > 0 {
+		if pending, err := b.store.PendingPositiveReviewCount(msg.ChatID, time.Now().AddDate(0, 0, -7), workspace.PinnedReviewCodes(faqText)...); err == nil && pending > 0 {
 			fmt.Fprintf(&out, "- 待复盘好评 %d 条（`/review`）\n", pending)
 		}
 		if len(faqText) > 4096 {
@@ -1584,12 +1658,17 @@ func (b *Bot) handleStatsCommand(arg string) string {
 		"📊 **近 %d 天运行统计**\n"+
 			"- 排查总数：%d（成功 %d / 失败 %d / 超时 %d，成功率 %.1f%%）\n"+
 			"- 耗时分布：平均 %.1fs · P50 %.1fs · P95 %.1fs\n"+
-			"- Token 消耗：输入 %d / 输出 %d\n"+
-			"- 活跃范围：%d 个群 / %d 位成员\n"+
-			"- 质量反馈：👍 %d / 👎 %d",
+			"- 问答 Token 消耗：输入 %d / 输出 %d\n",
 		days, st.TotalRequests, st.SuccessCount, st.ErrorCount, st.TimeoutCount, rate,
 		float64(st.AvgDurationMS)/1000.0, float64(st.P50DurationMS)/1000.0, float64(st.P95DurationMS)/1000.0,
 		st.InputTokens, st.OutputTokens,
+	)
+	if st.DraftCalls > 0 || st.DraftInputTokens > 0 || st.DraftOutputTokens > 0 {
+		fmt.Fprintf(&out, "- 整理命令 Token：输入 %d / 输出 %d（%d 次）\n", st.DraftInputTokens, st.DraftOutputTokens, st.DraftCalls)
+	}
+	fmt.Fprintf(&out,
+		"- 活跃范围：%d 个群 / %d 位成员\n"+
+			"- 质量反馈：👍 %d / 👎 %d",
 		st.ActiveGroups, st.ActiveUsers,
 		st.Likes, st.Dislikes,
 	)

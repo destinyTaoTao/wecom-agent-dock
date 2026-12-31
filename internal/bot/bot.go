@@ -55,18 +55,19 @@ type Bot struct {
 	cachedStats7d     *store.StatsSummary
 	cachedStatsExpiry time.Time
 
-	adminMu       sync.RWMutex
-	configAdmins  map[string]bool
-	pairedAdmins  map[string]bool
-	positions     positionCache
-	grants        grantState
-	takeovers     takeoverState
-	skillGrants   skillGrantManager
-	pairCode      string
-	pairExpiresAt time.Time
-	pairFailures  int
-	pairNow       func() time.Time
-	pairNotify    func(newCode string)
+	adminMu          sync.RWMutex
+	configAdmins     map[string]bool
+	pairedAdmins     map[string]bool
+	positions        positionCache
+	grants           grantState
+	takeovers        takeoverState
+	skillGrants      skillGrantManager
+	pairCode         string
+	pairExpiresAt    time.Time
+	pairFailures     int
+	pairNow          func() time.Time
+	pairNotify       func(newCode string)
+	pinPreCommitHook func()
 
 	batches  sync.Map // (bot, chat, user) -> waiting attachment
 	rooms    sync.Map // chat ID -> *roomState
@@ -707,7 +708,7 @@ func (b *Bot) HandleEnterChat(ctx context.Context, tr wecom.WelcomeTransport, ev
 	case !b.allowDM(userID, false):
 		text = fmt.Sprintf("👋 你好！你的企微 UserID 是：%s\n当前私聊未开放直接提问。可复制上方 UserID 发给群管理员开通权限，随后在已开启的项目群中 @我 提问。", userID)
 	default:
-		text = fmt.Sprintf("👋 你好！你的企微 UserID 是：%s\n你可直接在此私聊向我提问，或去已开启的项目群 @我 协同排查（发“帮助”查看常用口令）。", userID)
+		text = fmt.Sprintf("👋 你好！你的企微 UserID 是：%s\n你可直接在此私聊向我提问，或去已开启的项目群 @我 协同排查（发 /help 查看用法）。", userID)
 	}
 	// Redact credentials without masking the user's own UserID, matching /whoami.
 	snap := b.credentialFilter.snapshot()
@@ -852,7 +853,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		// A single ordinary question, never a second command dispatch.
 		_, shortcut := b.parseCommand(cmd.arg)
 		_, reset := extractInlineReset(cmd.arg)
-		if cmd.arg == "" || shortcut || reset || cmd.arg == "继续" || strings.HasPrefix(cmd.arg, "/") || strings.HasPrefix(cmd.arg, "／") {
+		if cmd.arg == "" || shortcut || reset || strings.HasPrefix(cmd.arg, "/") || strings.HasPrefix(cmd.arg, "／") {
 			b.quickReply(ctx, tr, msg.ReplyCtx, "用法：/long <question>，请直接输入问题，不能嵌套命令。")
 			return
 		}
@@ -1012,6 +1013,25 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 		}
 	}
 
+	if !longTurn && !forceFresh && elevatedMode != "exec" && !msg.FromVoice && !msg.HasQuote && msg.QuoteText == "" && !msg.HasMedia() {
+		if trimmed := strings.TrimSpace(msg.Text); (trimmed == "停" || trimmed == "取消") &&
+			(b.sched.HasUserTask(msg.ChatID, msg.UserID) || b.room(msg.ChatID).hasSyncForUser(msg.UserID)) {
+			const stopHint = "任务仍在运行，请单独发 /stop 停止。"
+			b.quickReply(ctx, tr, msg.ReplyCtx, stopHint)
+			handled = true
+			b.recordAudit(&store.AuditLog{
+				BotName:      msg.BotName,
+				ChatID:       msg.ChatID,
+				UserID:       msg.UserID,
+				MsgID:        msg.MsgID,
+				Prompt:       trimmed,
+				ReplyPreview: stopHint,
+				Status:       "command",
+			})
+			return
+		}
+	}
+
 	if !forceFresh && elevatedMode != "exec" {
 		if rest, ok := extractInlineReset(msg.Text); ok {
 			forceFresh = true
@@ -1023,7 +1043,7 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	if !adminElevated {
 		if raw, ok := b.batches.LoadAndDelete(batchKey); ok {
 			batch := raw.(*pendingMedia)
-			if !longTurn && !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && msg.Text != "" && !strings.HasPrefix(msg.Text, "/") && !strings.HasPrefix(msg.Text, "／") && msg.Text != "继续" && batch.epoch == g.Epoch && time.Now().Before(batch.until) {
+			if !longTurn && !forceFresh && !msg.HasMedia() && !msg.HasQuote && !msg.FromVoice && msg.Text != "" && !strings.HasPrefix(msg.Text, "/") && !strings.HasPrefix(msg.Text, "／") && batch.epoch == g.Epoch && time.Now().Before(batch.until) {
 				if batch.offer(msg.Text) {
 					b.quickReply(ctx, tr, msg.ReplyCtx, "已合并到上一条附件。")
 					return
@@ -1078,9 +1098,13 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 	audit.Details.StreamID = stream.StreamID()
 	// A plain /last needs no checkout. Keep it in the same per-user FIFO
 	// and apply the usual rate, group and global limits.
+	var queueReason scheduler.QueueReason
 	opts := scheduler.SubmitOptions{
 		QueueTimeout:    queueTimeout,
 		SerializeInChat: nativeMode != "" && len(projects(g)) > 0 && recoveryCommand(msg, forceFresh, elevatedMode) != "/last",
+		OnQueueReason: func(reason scheduler.QueueReason) {
+			queueReason = reason
+		},
 	}
 	schedErr := b.sched.SubmitWithOptions(ctx, msg.ChatID, msg.UserID, isAdmin, opts,
 		func(pos int) {
@@ -1091,13 +1115,20 @@ func (b *Bot) HandleMessage(ctx context.Context, tr wecom.Transport, msg *wecom.
 			}
 			msg.Admitted()
 			if pos > 0 {
-				log.Info("turn queued", "agent", auditAgent, "position", pos)
+				log.Info("turn queued", "agent", auditAgent, "position", pos, "reason", queueReason)
 			}
 			recorded = b.recordAudit(audit)
-			if pos > 0 {
-				stream.Start(fmt.Sprintf("⏳ 已排队（当前第 %d 位），轮到你时会自动处理。发 `/stop` 可取消。", pos))
-			} else {
+			switch {
+			case pos <= 0:
 				stream.Start(startStage)
+			case queueReason == scheduler.QueueSameUser:
+				if isGroup {
+					stream.Start("你的上一条问题还在处理，这条会按顺序继续。发 /stop 可停止你在本群的任务。")
+				} else {
+					stream.Start("你的上一条问题还在处理，这条会按顺序继续。发 /stop 可停止你的任务。")
+				}
+			default:
+				stream.Start("当前任务较多，已为你排队。轮到你时会自动处理，发 /stop 可取消。")
 			}
 		},
 		func(slotCtx context.Context) {
