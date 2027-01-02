@@ -293,7 +293,10 @@ func (w *setupWizard) retryAgentDetection(cfg *config.Config) ([]string, error) 
 	fmt.Fprintln(w.out, "未发现兼容引擎。用运行机器人的账号安装并登录一个 CLI，在终端确认它能回答问题。")
 	fmt.Fprintln(w.out, "  codex --version     https://learn.chatgpt.com/docs/codex/cli")
 	fmt.Fprintln(w.out, "  claude --version    https://code.claude.com/docs/zh-CN/quickstart")
-	fmt.Fprintln(w.out, "  opencode --version  https://opencode.ai/docs/ （v2 仅支持受控群）")
+	fmt.Fprintln(w.out, "  opencode --version  https://opencode.ai/docs/ （需要 v2）")
+	if cfg.NativeGroupMode() != "" {
+		fmt.Fprintln(w.out, "  也可使用 pi、dsh、codebuddy（WorkBuddy Code）或 zcode 的命令行版。")
+	}
 	fmt.Fprintln(w.out, "安装后输入 retry 重新检测，back 重选群权限。若刚修改 PATH，请退出后重新打开启动入口。")
 	for {
 		label, options := "选择下一步", []string{"retry", "cancel"}
@@ -641,6 +644,9 @@ func (w *setupWizard) save(ctx context.Context, path string, cfg *config.Config)
 			"opencode": map[string]string{"model": cfg.Agents.OpenCode.Model},
 		},
 		"access": map[string]string{"wecom_cli": cfg.Access.WeComCLI},
+	}
+	if cli := cfg.Agents.NativeCLI(cfg.DefaultAgent); cli != nil && (cli.Model != "" || cli.Effort != "") {
+		fields["agents"].(map[string]any)[cfg.DefaultAgent] = map[string]string{"model": cli.Model, "effort": cli.Effort}
 	}
 	if err = ctx.Err(); err != nil {
 		return err

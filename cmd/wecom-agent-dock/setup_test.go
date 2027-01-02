@@ -252,8 +252,8 @@ func TestWizardOpenCodeOnlyRetriesInControlledMode(t *testing.T) {
 	var modes []string
 	w.detect = func(_ context.Context, cfg *config.Config) []agent.CheckStatus {
 		modes = append(modes, cfg.GroupMode)
-		// Even a working OpenCode binary must not qualify for native groups.
-		return []agent.CheckStatus{{Name: "opencode", Available: true}}
+		// Simulate a CLI missing the additional native-full approval flag.
+		return []agent.CheckStatus{{Name: "opencode", Available: cfg.NativeGroupMode() == ""}}
 	}
 	if err := w.run(path); err != nil {
 		t.Fatal(err)

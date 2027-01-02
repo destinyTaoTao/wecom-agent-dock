@@ -103,13 +103,7 @@ func ScopedWarnings(cfg *config.Config, available map[string]bool) []string {
 		if !available[a.Name()] {
 			continue
 		}
-		da, ok := a.(interface {
-			CredentialSpec(*config.Config, string) CredentialSpec
-		})
-		if !ok {
-			continue
-		}
-		spec := da.CredentialSpec(cfg, user)
+		spec := a.CredentialSpec(cfg, user)
 		warnings = append(warnings, spec.Warnings...)
 		needLinks = needLinks || spec.NeedLinks
 	}

@@ -18,15 +18,33 @@ func EffortLevels(name string) []string {
 	switch name {
 	case "codex":
 		return []string{"none", "minimal", "low", "medium", "high", "xhigh"}
+	case "pi":
+		return []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+	case "workbuddy":
+		return []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+	case "dsh":
+		return []string{"off", "low", "high", "max"}
 	case "claude":
 		return []string{"low", "medium", "high", "xhigh", "max"}
 	}
 	return nil
 }
 
+// ZCode's headless mode always uses the local model selection.
+func SupportsModelOverride(name string) bool { return name != "zcode" }
+
 func ValidateModel(name, model, effort string) error {
 	if strings.Contains(model, "://") || strings.HasPrefix(strings.ToLower(model), "sk-") || strings.Contains(strings.ToLower(model), "/sk-") {
 		return errors.New("这里只填写模型 ID，请勿填写服务地址或密钥")
+	}
+	if !SupportsModelOverride(name) && (model != "" || effort != "") {
+		return errors.New("ZCode 使用本机 CLI 的模型和推理设置，请在本机切换")
+	}
+	if name == "dsh" && (model != "" || effort != "") {
+		provider, route, _ := strings.Cut(model, "/")
+		if provider == "" || route == "" {
+			return errors.New("DSH 覆盖模型或强度时需指定 provider/model")
+		}
 	}
 	id := model
 	if name == "opencode" {
@@ -42,6 +60,10 @@ func ValidateModel(name, model, effort string) error {
 	if model != "" && !modelID.MatchString(id) {
 		return errors.New("模型名无效，请填写模型 ID 或 default")
 	}
+	return ValidateEffort(name, effort)
+}
+
+func ValidateEffort(name, effort string) error {
 	if effort == "" {
 		return nil
 	}
@@ -60,6 +82,10 @@ func (c AgentsConfig) validateModels() error {
 		{"codex", c.Codex.Model, c.Codex.Effort},
 		{"claude", c.Claude.Model, c.Claude.Effort},
 		{"opencode", c.OpenCode.Model, ""},
+		{"pi", c.Pi.Model, c.Pi.Effort},
+		{"workbuddy", c.WorkBuddy.Model, c.WorkBuddy.Effort},
+		{"dsh", c.DSH.Model, c.DSH.Effort},
+		{"zcode", c.ZCode.Model, c.ZCode.Effort},
 	} {
 		if err := ValidateModel(spec.name, spec.model, spec.effort); err != nil {
 			return fmt.Errorf("agents.%s: %w", spec.name, err)

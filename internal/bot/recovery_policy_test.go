@@ -15,7 +15,7 @@ import (
 )
 
 func TestRecoveryRechecksDataAccess(t *testing.T) {
-	for _, change := range []string{"grant", "admin", "mcp", "model", "pending", "codex_home", "codex_model"} {
+	for _, change := range []string{"grant", "admin", "mcp", "model", "pending", "codex_home", "codex_model", "codex_home_dm"} {
 		t.Run(change, func(t *testing.T) {
 			const marker = "prior-private-answer"
 			homeA := filepath.Join(t.TempDir(), "codex-a")
@@ -28,7 +28,7 @@ func TestRecoveryRechecksDataAccess(t *testing.T) {
 			}, func(c *config.Config) {
 				c.DMPolicy = "open"
 				c.DelegableSkills = []string{"query-details"}
-				if change == "codex_home" || change == "codex_model" {
+				if change == "codex_home" || change == "codex_model" || change == "codex_home_dm" {
 					c.GroupMode = "trusted"
 					c.Agents.Codex.CodexHome = homeA
 				}
@@ -51,7 +51,7 @@ func TestRecoveryRechecksDataAccess(t *testing.T) {
 			}
 			reload()
 			chat, kind, user := "g", "group", "alice"
-			if change == "admin" {
+			if change == "admin" || change == "codex_home_dm" {
 				chat, kind, user = "admin1", "single", "admin1"
 			} else {
 				sendMsg(b, tr, chat, kind, "admin1", "init", "/init", "")
@@ -89,7 +89,7 @@ func TestRecoveryRechecksDataAccess(t *testing.T) {
 			case "model":
 				cfg.Agents.Claude.Model = "next"
 				reload()
-			case "codex_home":
+			case "codex_home", "codex_home_dm":
 				cfg.Agents.Codex.CodexHome = homeB
 				reload()
 			case "codex_model":
@@ -97,11 +97,11 @@ func TestRecoveryRechecksDataAccess(t *testing.T) {
 				reload()
 			}
 			sendMsg(b, tr, chat, kind, user, "recover", cmd, "")
-			wantReplay := change == "model" || change == "codex_model"
+			wantReplay := change == "model" || change == "codex_model" || change == "codex_home_dm"
 			if calls := len(a.snapshotCalls()); calls != 1 || strings.Contains(tr.latest(), marker) != wantReplay {
 				t.Fatalf("mismatched replay or CLI invocation count for %s: %d, %s", change, calls, tr.latest())
 			}
-			if change == "codex_home" || change == "codex_model" {
+			if change == "codex_home" || change == "codex_model" || change == "codex_home_dm" {
 				sendMsg(b, tr, chat, kind, user, "followup", "继续排查订单", "")
 				calls := a.snapshotCalls()
 				if len(calls) != 2 {
@@ -110,8 +110,8 @@ func TestRecoveryRechecksDataAccess(t *testing.T) {
 				if change == "codex_home" && calls[1].ThreadID != "" {
 					t.Fatalf("expected old Claude ThreadID to be invalidated after codex_home change, got %q", calls[1].ThreadID)
 				}
-				if change == "codex_model" && calls[1].ThreadID != "original" {
-					t.Fatalf("expected Claude ThreadID preserved after unrelated codex model change, got %q", calls[1].ThreadID)
+				if (change == "codex_model" || change == "codex_home_dm") && calls[1].ThreadID != "original" {
+					t.Fatalf("expected Claude ThreadID preserved after %s, got %q", change, calls[1].ThreadID)
 				}
 			}
 		})
@@ -130,8 +130,6 @@ func TestClaudeTrustedGroupCodexHomeReloadCancelsInFlightTurn(t *testing.T) {
 		c.GroupMode = "trusted"
 		c.Agents.Codex.CodexHome = homeA
 	})
-	// Register a real ClaudeAdapter under another check or keep scenarioAdapter?
-	// Note: dataPolicy uses agent.ExecutionPolicy(cfg.Agents, engine) for "claude"!
 	path := filepath.Join(t.TempDir(), "test.yaml")
 	b.SetConfigPath(path)
 	cfg := *b.config()

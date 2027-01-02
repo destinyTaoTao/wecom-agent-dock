@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,16 +57,11 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 	var addition string
 	root := doc.Content[0]
 	for key, change := range changes {
+		if !slices.Contains(settingKeys, key) {
+			return nil, errEditYAML
+		}
 		var value string
 		switch key {
-		case "default_agent", "default_role", "group_mode", "project_root", "dm_policy",
-			"agents.codex.model", "agents.codex.effort", "agents.claude.model", "agents.claude.effort",
-			"agents.opencode.model", "access.wecom_cli":
-			v, ok := change.(string)
-			if !ok || strings.ContainsAny(v, "\r\n\x00") || (key != "project_root" && !strings.Contains(key, ".") && strings.TrimSpace(v) == "") {
-				return nil, errEditYAML
-			}
-			value = strconv.Quote(v)
 		case "sync.ttl_minutes", "concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds":
 			v, ok := change.(int)
 			if !ok || v < 0 || (key != "sync.ttl_minutes" && (v == 0 || int64(v) > config.MaxTimeoutSec)) {
@@ -79,7 +75,11 @@ func editConfigYAML(before []byte, changes map[string]any) ([]byte, error) {
 			}
 			value = strconv.FormatBool(v)
 		default:
-			return nil, errEditYAML
+			v, ok := change.(string)
+			if !ok || strings.ContainsAny(v, "\r\n\x00") || (key != "project_root" && !strings.Contains(key, ".") && strings.TrimSpace(v) == "") {
+				return nil, errEditYAML
+			}
+			value = strconv.Quote(v)
 		}
 		parent := root
 		parts := strings.Split(key, ".")

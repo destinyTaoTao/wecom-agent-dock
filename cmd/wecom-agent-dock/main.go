@@ -61,7 +61,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`WeCom Agent Dock (wecom-agent-dock) - Go gateway for Codex / Claude Code / OpenCode
+	fmt.Println(`WeCom Agent Dock (wecom-agent-dock) - Go gateway for Codex / Claude Code / OpenCode / Pi / DSH / WorkBuddy Code / ZCode
 
 Usage:
   wecom-agent-dock setup [-config config.yaml]      Detect agents and configure a new installation

@@ -150,7 +150,8 @@ func RunProcessStream(
 	}
 	res, parseErr := parseFn(stdout)
 	grace := spec.resultExitGrace
-	if errors.Is(parseErr, errOversizedEvent) {
+	fatalFrame := errors.Is(parseErr, errOversizedEvent) || errors.Is(parseErr, errSessionMismatch)
+	if fatalFrame {
 		guard.Kill()
 		if stderr != nil {
 			closePipes()
@@ -166,12 +167,12 @@ func RunProcessStream(
 		return res, ctx.Err()
 	}
 
-	if errors.Is(parseErr, errOversizedEvent) {
+	if fatalFrame {
 		return res, parseErr
 	}
 	stderrStr := strings.TrimSpace(stderrBuf.String())
 	isStale := func(msg string) bool {
-		return isResume && !res.hasGrants() && spec.StaleErrorCheck != nil && spec.StaleErrorCheck(msg, stderrStr)
+		return isResume && !res.hasToolActivity() && spec.StaleErrorCheck != nil && spec.StaleErrorCheck(msg, stderrStr)
 	}
 
 	if parseErr != nil {

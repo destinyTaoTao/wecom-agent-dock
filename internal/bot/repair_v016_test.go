@@ -229,6 +229,23 @@ func TestPinCancelInFlightQueuedStopAllAndOtherUserIsolation(t *testing.T) {
 		assertBaselineUnchanged("queued-"+cmdText, baseFAQ, baseHash)
 	}
 
+	for i, cmd := range []string{"/pin", "/review pin " + code} {
+		da.setDraftHandler(nil)
+		stop := []string{"/stop", "/stop all"}[i]
+		b.pinPreCommitHook = func() {
+			if out := send("group", "admin1", stop); !strings.Contains(out, "已请求停止") {
+				t.Errorf("%s before commit: %s", stop, out)
+			}
+		}
+		trPin := &mockTransport{}
+		sendMsg(b, trPin, "room", "group", "admin1", "late-"+cmd, cmd, "")
+		b.pinPreCommitHook = nil
+		if trPin.latest() != faqCancelledReply {
+			t.Fatalf("%s after summary: %s", cmd, trPin.latest())
+		}
+		assertBaselineUnchanged(cmd, baseFAQ, baseHash)
+	}
+
 	// 5. Stopping OTHER user's task (alice /stop) must NOT harm admin1's in-flight /pin!
 	enteredOther := make(chan struct{})
 	releaseOther := make(chan struct{})
@@ -673,7 +690,7 @@ func TestFAQReviewDeductionZeroTokenDedupStatsAndPartialQuote(t *testing.T) {
 
 	sendMsg(b, tr, "room", "group", "admin1", "pin-partial", "/pin", "该场景涉及优惠券支付限额需要排查。")
 	partialOut := tr.latest()
-	if !strings.Contains(partialOut, "仅收录所引用的片段") || !strings.Contains(partialOut, "/review pin "+twoCode) {
+	if !strings.Contains(partialOut, "仅收录所引用的片段") || !strings.Contains(partialOut, "引用完整回答发送 /pin") || strings.Contains(partialOut, "/review pin") {
 		t.Fatalf("partial quote /pin missing clear snippet notice:\n%s", partialOut)
 	}
 	// Now /review pin <twoCode> MUST succeed and preserve the second paragraph!
@@ -838,4 +855,26 @@ func TestQueueReasonMessagesAndLayeredHelp(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
+}
+
+func TestPinRawAndMaskedQuoteMatchSameReview(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	body := "订单通知发往 qa@example.com 后退信，请核查地址是否正确。" + strings.Repeat("只有满足资格才能申请。", 63)
+	b, a, tr := newScenarioHarness(t, func(context.Context, agent.TurnRequest, agent.EventFunc) (*agent.TurnResult, error) {
+		return &agent.TurnResult{ThreadID: "th", Answer: body}, nil
+	}, func(c *config.Config) { c.GroupMode = "trusted"; c.Access.RawRoles = []string{"admin"} })
+	d := &blockingDraftAdapter{scenarioAdapter: a}
+	b.engine.Register(d)
+	send := chatCommandSender(t, b, tr)
+	send("group", "admin1", "/init")
+	got := send("group", "admin1", "订单通知为何失败")
+	r, err := b.store.LatestReplyInChat("room")
+	if err != nil || r == nil || !strings.Contains(got, "qa@example.com") || strings.Contains(r.Answer, "qa@example.com") {
+		t.Fatal("expected a masked history and original delivered answer")
+	}
+	send("group", "admin1", "/feedback good")
+	sendMsg(b, tr, "room", "group", "admin1", "raw-quote", "/pin", got)
+	if out := send("group", "admin1", "/review pin "+r.StreamID[:10]); out != faqAlreadyPinned || workspace.CountFAQ(b.ws.ReadFAQ("room")) != 1 || d.draftHits.Load() != 1 {
+		t.Fatalf("duplicate: %s, calls %d", out, d.draftHits.Load())
+	}
 }

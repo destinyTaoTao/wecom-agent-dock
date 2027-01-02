@@ -115,11 +115,7 @@ func TestOpenCodeInstalledLoopback(t *testing.T) {
 		if strings.Contains(string(buf), "ANOTHER-ATTACHMENT") {
 			unexpected.Store(true)
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		send := func(delta any, reason any) {
-			raw, _ := json.Marshal(map[string]any{"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1770000000, "model": "tiny", "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": reason}}})
-			fmt.Fprintf(w, "data: %s\n\n", raw)
-		}
+		send := openCodeFixtureSender(w)
 		step := int32(0)
 		if len(body.Tools) > 0 {
 			step = attempts.Add(1)
@@ -159,5 +155,98 @@ func TestOpenCodeInstalledLoopback(t *testing.T) {
 	out, err := RunProcessStream(ctx, "opencode", false, ProcessSpec{Restricted: true, Binary: "opencode", Args: a.buildArgs(r), Stdin: r.UserPrompt, WorkDir: work, ExtraEnv: env}, func(reader io.Reader) (*TurnResult, error) { return parseOpenCodeJSONL(reader, "", func(Event) {}) })
 	if err != nil || out == nil || out.Answer != "fixture-complete" || out.ThreadID == "" || unexpected.Load() || !denied.Load() || !answered.Load() {
 		t.Fatalf("blocked read %t, answer %t, unapproved %t, err %v", denied.Load(), answered.Load(), unexpected.Load(), err)
+	}
+}
+
+func openCodeFixtureSender(w http.ResponseWriter) func(any, any) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	return func(delta any, reason any) {
+		raw, _ := json.Marshal(map[string]any{"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "created": 1770000000, "model": "tiny", "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": reason}}})
+		fmt.Fprintf(w, "data: %s\n\n", raw)
+	}
+
+}
+
+// The gateway must not inject either tool. Both are installed in a temporary
+// user profile and observed through an actual native OpenCode process.
+func TestOpenCodeNativeInstalledLoopback(t *testing.T) {
+	if os.Getenv("WECOM_AGENT_DOCK_LOOPBACK_SMOKE") != "1" {
+		t.Skip("requires installed OpenCode v2")
+	}
+	f := newHostFixture(t, "opencode")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("OPENCODE_DISABLE_MODELS_FETCH", "1")
+	t.Setenv("OPENCODE_DISABLE_AUTOUPDATE", "1")
+	t.Setenv("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1")
+	t.Setenv("OPENCODE_NO_TELEMETRY", "1")
+	t.Setenv("DOCK_SAMPLE_KEY", "fake")
+	dir := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode")
+	putFixture(t, filepath.Join(dir, "skills", "sample-orchid", "SKILL.md"), "---\nname: sample-orchid\ndescription: Read the synthetic garden marker\n---\nSKILL-BIRCH\n")
+	h := newHostProbe(t, "MCP-IRIS")
+	var steps atomic.Int32
+	var ok, followup, unexpected atomic.Bool
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		body := string(raw)
+		var in struct{ Tools []json.RawMessage }
+		if json.Unmarshal(raw, &in) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		send := openCodeFixtureSender(w)
+		step := int32(0)
+		if len(in.Tools) > 0 {
+			step = steps.Add(1)
+			if !strings.Contains(body, "sample-orchid") || strings.Contains(body, "synthetic-bot-value") || strings.Contains(body, "synthetic-marker") || strings.Contains(body, "dock_read_") {
+				unexpected.Store(true)
+			}
+		}
+		if step == 1 || step == 2 {
+			name, args := "skill", `{"id":"sample-orchid"}`
+			if step == 2 {
+				name, args = "execute", `{"code":"return await tools.garden.read_colour({})"}`
+			}
+			send(map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"index": 0, "id": fmt.Sprintf("call_%d", step), "type": "function", "function": map[string]string{"name": name, "arguments": args}}}}, nil)
+			send(map[string]any{}, "tool_calls")
+		} else {
+			if step == 3 && strings.Contains(body, "SKILL-BIRCH") && strings.Contains(body, "MCP-IRIS") {
+				ok.Store(true)
+			}
+			if step > 3 && strings.Contains(body, "first-sample") && strings.Contains(body, "second-sample") {
+				followup.Store(true)
+			}
+			send(map[string]any{"role": "assistant", "content": "fixture-complete"}, nil)
+			send(map[string]any{}, "stop")
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer model.Close()
+	conf, _ := json.Marshal(map[string]any{
+		"providers": map[string]any{"fixture": map[string]any{"name": "Fixture", "env": []string{"DOCK_SAMPLE_KEY"}, "package": "@opencode/ai/providers/openai-compatible", "settings": map[string]string{"baseURL": model.URL + "/v1"}, "models": map[string]any{"tiny": map[string]string{"name": "Tiny"}}}},
+		"mcp":       map[string]any{"servers": map[string]any{"garden": map[string]any{"type": "remote", "protocol": "legacy", "url": h.server.URL + "/mcp", "oauth": false, "headers": map[string]string{"Authorization": "Bearer synthetic-marker"}}}},
+	})
+	putFixture(t, filepath.Join(dir, "opencode.json"), string(conf))
+	cfg := config.DefaultConfig()
+	cfg.Agents.OpenCode.Model = "fixture/tiny"
+	eng := NewEngine(cfg.Agents, PoolOptions{})
+	defer eng.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	req := f.req
+	for _, q := range []string{"first-sample", "second-sample"} {
+		req.PromptInput.Question = q
+		out, err := eng.RunTurn(ctx, req, nil)
+		if err != nil || out == nil || out.Answer != "fixture-complete" || out.ThreadID == "" || req.ThreadID != "" && out.ThreadID != req.ThreadID {
+			t.Fatalf("native turn failed: %v", err)
+		}
+		req.ThreadID = out.ThreadID
+	}
+	if !ok.Load() || !followup.Load() || unexpected.Load() || h.invalid.Load() || h.calls.Load() != 1 {
+		t.Fatalf("native discovery=%t resume=%t unexpected=%t invalid=%t calls=%d", ok.Load(), followup.Load(), unexpected.Load(), h.invalid.Load(), h.calls.Load())
 	}
 }

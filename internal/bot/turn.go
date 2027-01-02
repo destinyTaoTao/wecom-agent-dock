@@ -96,7 +96,7 @@ func (b *Bot) executeTurn(
 
 	// Limit invalidation to changes in the actual access policy. A model-only
 	// reload must not discard an answer that has already been computed.
-	policy := dataPolicy(cfg, effAgent)
+	policy := dataPolicy(cfg, effAgent, scopedTurn)
 	sameAccess := func() bool {
 		current := b.config()
 		if current == cfg {
@@ -105,7 +105,7 @@ func (b *Bot) executeTurn(
 		if b.IsAdmin(msg.UserID) != isAdmin || !reflect.DeepEqual(current.Access, cfg.Access) {
 			return false
 		}
-		if !reflect.DeepEqual(dataPolicy(current, effAgent), policy) {
+		if !reflect.DeepEqual(dataPolicy(current, effAgent, scopedTurn), policy) {
 			return false
 		}
 		if adminElevated && !current.AdminGroupTakeover {
@@ -131,11 +131,15 @@ func (b *Bot) executeTurn(
 	}
 	if admittedCfg != nil && admittedCfg != cfg {
 		if !reflect.DeepEqual(admittedCfg.Access, cfg.Access) ||
-			!reflect.DeepEqual(dataPolicy(admittedCfg, effAgent), policy) ||
+			!reflect.DeepEqual(dataPolicy(admittedCfg, effAgent, scopedTurn), policy) ||
 			(adminElevated && !cfg.AdminGroupTakeover) {
 			finish("cancelled", "排队期间群执行权限已变更，未调用模型。请重新提问。")
 			return
 		}
+	}
+	if scopedTurn && caps.RequiresNativeGroup {
+		finish("rejected", "当前引擎无法用于受控会话，请管理员用 /agent list 查看兼容引擎。")
+		return
 	}
 	if nativeMode != "" && !caps.SupportsNativeGroup {
 		finish("rejected", "当前引擎不支持本机原生群模式，请管理员用 /agent 切换引擎。")
@@ -1253,8 +1257,11 @@ func turnLimitReached(s *store.Session, cfg config.SyncConfig) bool {
 // a single event. Do not mark new context as seen or advance the turn meter
 // solely because the ID was echoed. A newly issued ID is itself evidence.
 func failedTurnHasProgress(r *agent.TurnResult, requestedID string) bool {
-	return r != nil && r.ThreadID != "" && (r.ThreadID != requestedID || r.Answer != "" ||
-		r.ToolCalls > 0 || len(r.Tools) > 0 || r.Usage.InputTokens > 0 || r.Usage.OutputTokens > 0)
+	if r == nil || r.ThreadID == "" || requestedID != "" && r.ThreadID != requestedID {
+		return false
+	}
+	return requestedID == "" || r.Answer != "" || r.ToolCalls > 0 || len(r.Tools) > 0 ||
+		r.Usage.InputTokens > 0 || r.Usage.OutputTokens > 0
 }
 
 func formatTimeoutDuration(seconds int) string {

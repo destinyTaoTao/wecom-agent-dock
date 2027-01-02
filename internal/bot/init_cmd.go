@@ -359,8 +359,8 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		if ctx.Err() != nil || !current {
 			return contextChangedReply
 		}
-		if mode != "" && !b.engine.Capabilities(b.effectiveAgent(update.group, msg.BotName)).SupportsNativeGroup {
-			return "当前引擎不支持原生群模式，请先用 /agent 切换。"
+		if issue := b.engine.Capabilities(b.effectiveAgent(update.group, msg.BotName)).GroupIssue(mode); msg.ChatType == "group" && issue != "" {
+			return issue + "，请先用 /agent 切换。"
 		}
 	}
 	if _, err := b.ws.EnsureGroupLayout(msg.ChatID); err != nil {
@@ -453,9 +453,9 @@ func (b *Bot) runInitPlan(ctx context.Context, msg *wecom.IncomingMessage, spec 
 		room.mu.Unlock()
 		return "引擎设置已变化，未修改群配置。请用 /agent 核对后重试。"
 	}
-	if mode != "" && spec.agentRaw == "" && !b.engine.Capabilities(b.effectiveAgent(g, msg.BotName)).SupportsNativeGroup {
+	if issue := b.engine.Capabilities(b.effectiveAgent(g, msg.BotName)).GroupIssue(mode); msg.ChatType == "group" && spec.agentRaw == "" && issue != "" {
 		room.mu.Unlock()
-		return "当前引擎不支持原生群模式，请用 /agent 切换。未修改群配置。"
+		return issue + "，请用 /agent 切换。未修改群配置。"
 	}
 	if spec.bare && (g.RepoOriginPath != "" || b.ws.ReadContext(msg.ChatID) != "") {
 		reply := b.handleToggleCommand(msg, true)

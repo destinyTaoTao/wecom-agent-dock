@@ -2,7 +2,7 @@
 
 # WeCom Agent Dock
 
-在企业微信群里 **@ 机器人**，让运行在你电脑上的 **Codex、Claude Code 或 OpenCode v2** 比较分支、解释代码、整理测试用例。管理员为群设置项目和背景，成员直接提问，各自续聊。
+在企业微信群里 **@ 机器人**，让运行在你电脑上的 **Codex、Claude Code、OpenCode v2、Pi、DSH、WorkBuddy Code 或 ZCode** 比较分支、解释代码、整理测试用例。管理员为群设置项目和背景，成员直接提问，各自续聊。
 
 [下载最新版](https://github.com/destinyTaoTao/wecom-agent-dock/releases/latest) · [快速开始](#快速开始) · [群里怎么用](#群里怎么用) · [整体架构](#整体架构) · [使用指南](docs/GETTING_STARTED.md) · [常见问题](docs/GETTING_STARTED.md#常见问题)
 
@@ -16,7 +16,7 @@
 
 ### 1. 准备账号
 
-1. 用将来运行机器人的系统账号安装并登录 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)、[Claude Code](https://code.claude.com/docs/zh-CN/quickstart) 或 [OpenCode v2](https://opencode.ai/docs/)，在终端先问一个简单问题。指定分支或查看提交历史时还需要 Git。
+1. 用将来运行机器人的系统账号安装并登录 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)、[Claude Code](https://code.claude.com/docs/zh-CN/quickstart)、[OpenCode v2](https://opencode.ai/docs/) 或[其他原生 CLI](docs/GETTING_STARTED.md#原生引擎对照)，在终端先问一个简单问题。指定分支或查看提交历史时还需要 Git。
 2. 在企业微信进入 **工作台 → 智能机器人 → 创建机器人 → 手动创建 → API 模式创建**，选择 **使用长连接**。将可见范围限制到试用成员，保存 Bot ID 和 Secret。[创建步骤](docs/GETTING_STARTED.md#企业微信与-cli)
 3. 凭据只在运行机器上填写。试用阶段无需准备代码仓库，也无需为普通问答扫码授权。
 
@@ -32,7 +32,7 @@
 
 **首次启动**会自动打开向导，保存后自检并连接企微。下次双击同一个文件，程序沿用已有配置。只生成配置可用 `setup.cmd` 或 `setup.command`。
 
-**首次启动时，群权限回车默认选 `native-full`**，直接使用 Codex 或 Claude Code 的本机技能和 MCP。使用 OpenCode v2 或只想开放受控工具时，输入 `restricted`。
+**首次启动时，群权限回车默认选 `native-full`**，使用所选 CLI 的本机技能和 MCP。仅向完全可信的群开放。只想开放受控工具时，输入 `restricted`。
 
 > [!WARNING]
 > **同一实例的所有群共用群权限。** `native-full` 请求跳过 CLI 审批和 Codex 沙箱，获准提问的成员可能以运行账号的权限写入本机和远端。请只向完全信任的成员开放。代码目录不能限制原生工具。
@@ -189,14 +189,14 @@
 | --- | --- |
 | `restricted` | 受控文件读取、搜索和 Git 历史，支持的引擎可接入只读 MCP |
 | `trusted` | 在受控能力上添加已授权的技能和经过审核的查询脚本 |
-| `native` | Codex 或 Claude Code 使用本机 CLI 的非交互权限，可能写入 |
+| `native` | 使用所选 CLI 的非交互权限，可能写入 |
 | `native-full` | 请求跳过 CLI 审批和 Codex 沙箱，限完全可信的团队 |
 
-OpenCode v2 支持受控模式下的本地只读工具，不接入外部 MCP 或原生群工具。默认仅管理员能私聊。管理员私聊使用单独的 CLI 权限设置，开放给普通成员的私聊仍受控。`/role` 改变回答视角，不授予权限。**群回复对全群可见，提问白名单不能限制谁能看到答案。**
+原生群支持全部七个引擎。受控群和普通成员私聊可选 Codex、Claude Code、OpenCode v2，其中 OpenCode 仅接入本地只读工具。默认仅管理员能私聊。管理员私聊使用单独的 CLI 权限设置，开放给普通成员的私聊仍受控。`/role` 改变回答视角，不授予权限。**群回复对全群可见，提问白名单不能限制谁能看到答案。**
 
 ### 复用本机技能和 MCP
 
-首次向导选择 `native-full` 后已启用本机工具。先核对全局、机器人和群选用的引擎，确保都使用 Codex 或 Claude Code。若希望沿用 CLI 自身的非交互审批规则，可将 `config.yaml` 已有的 `group_mode` 改为下面的值。
+首次向导选择 `native-full` 后已启用本机工具。管理员发 `/agent list` 查看本群可用的引擎，发 `/agent opencode` 或 `/agent pi` 等指令切换。每个引擎使用各自的登录、技能和 MCP 配置。若希望沿用 CLI 自身的非交互审批规则，可将 `config.yaml` 已有的 `group_mode` 改为下面的值。
 
 ```yaml
 group_mode: native

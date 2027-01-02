@@ -176,9 +176,18 @@ func (r TurnRequest) journalBinding(dir, tool string, q config.TrustedQuery, par
 		}
 	}
 	base := filepath.Dir(filepath.Dir(r.GroupDir))
-	// Bind notebook location to (GroupDir, UserID, Skill, tool, site, MCPSource, Script, IsAdmin, OriginalBusiness),
-	// decoupled from CLI agent name (SessionKey suffix) and reviewed CodeSHA256 updates, while isolating data source changes.
-	root := skillJournalPath(base, r.GroupDir, userID, q.Skill, tool, site, q.MCPSource, q.Script, r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness)
+	// A service name can be rebound to another endpoint or permission set.
+	// Use the original service configuration before the per-turn proxy is installed.
+	source := q.MCPSource
+	if source != "" {
+		server, ok := r.ReadOnlyMCP[source]
+		if !ok {
+			return journalBinding{}, false
+		}
+		identity, _ := json.Marshal([]any{source, server})
+		source = string(identity)
+	}
+	root := skillJournalPath(base, r.GroupDir, userID, q.Skill, tool, site, source, q.Script, r.PromptInput.IsAdmin, r.PromptInput.OriginalBusiness)
 
 	var legacyRoot string
 	if r.SessionKey != "" {

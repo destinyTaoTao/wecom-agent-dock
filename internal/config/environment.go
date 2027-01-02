@@ -17,7 +17,8 @@ import (
 // Child processes must not inherit credentials for this or a sibling bot.
 var privateBotKeys sync.Map
 
-func rememberBotKeys(n *yaml.Node) {
+func rememberBotKeys(n *yaml.Node) bool {
+	usesEnv := false
 	if n.Kind == yaml.MappingNode {
 		for i := 0; i < len(n.Content); i += 2 {
 			k, v := n.Content[i].Value, n.Content[i+1]
@@ -26,14 +27,18 @@ func rememberBotKeys(n *yaml.Node) {
 					v = v.Alias
 				}
 				for _, m := range envPattern.FindAllStringSubmatch(v.Value, -1) {
+					usesEnv = true
 					privateBotKeys.Store(strings.ToUpper(m[1]), struct{}{})
 				}
 			}
 		}
 	}
 	for _, v := range n.Content {
-		rememberBotKeys(v)
+		if rememberBotKeys(v) {
+			usesEnv = true
+		}
 	}
+	return usesEnv
 }
 
 func expandValues(n *yaml.Node) {

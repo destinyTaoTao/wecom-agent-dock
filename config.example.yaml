@@ -37,7 +37,7 @@ allowed_dm_users: []
 # - restricted（模板及缺省值）只开放限定范围的文件、搜索和 read_only_mcp。
 # 首次交互式 setup 预选 native-full。手写配置和本模板默认 restricted。
 # - trusted 附加获准的技能、飞书读取和经过审查的查询脚本。
-# - native 直接复用运行账号的 Codex 或 Claude Code，权限跟随本机 CLI。
+# - native 直接使用运行账号的本机技能和 MCP，工具权限取决于所选 CLI。
 # - native-full 还请求跳过 CLI 审批和 Codex 沙箱。仅限完全可信的团队。
 # 两种原生模式都可能写入本地和远端。技能按自身流程共享经验，网关不筛选工具。
 # 原生模式不用配置 trusted_*、技能包、脚本或群 MCP。项目绑定和 /env 仅提供背景。
@@ -97,7 +97,7 @@ delegable_skills: []
 trusted_drop_env_vars: []
 # trusted_drop_env_vars: ["INTERNAL_ADMIN_SECRET", "CLOUD_ACCESS_KEY"]
 
-# 默认引擎可选 codex、claude、opencode。原生群只支持前两种。群管理员用 /agent 切换。
+# 受控群、普通成员私聊可选 codex、claude、opencode。原生群另可选 pi、dsh、workbuddy、zcode。
 default_agent: "codex"
 
 # 新群默认视角（dev 研发 | pm 产品 | qa 测试）。/role 只改当前会话，/role default 恢复此值。
@@ -201,13 +201,30 @@ agents:
     extra_args: []
     env: {}
 
-  # OpenCode 仅支持 v2 受限会话，使用本地只读工具，不挂载外部 MCP。
+  # OpenCode v2 原生群使用本机配置，受控群只挂载网关的本地只读工具。
   opencode:
     binary: "opencode"
     model: ""                 # provider/model 或 provider/model#variant，取决于本机 CLI 和提供商
     # agent_name: ""          # 可选指定 OpenCode 内置/自定义 agent 名
     extra_args: []
     env: {}
+
+  # 以下四个端支持原生群和管理员会话。作为默认引擎时需使用 admin_only。
+  # 只需安装实际使用的 CLI。命令不在 PATH 时将 binary 改为绝对路径。
+  pi:
+    binary: "pi"
+    model: ""                 # provider/model
+    effort: ""                # off | minimal | low | medium | high | xhigh | max
+  dsh:
+    binary: "dsh"             # DeepSeek Harness 的 headless 配置
+    model: ""                 # 覆盖时填 provider/model
+    effort: ""                # off | low | high | max，需同时指定 model
+  workbuddy:
+    binary: "codebuddy"       # WorkBuddy Code CLI
+    model: ""
+    effort: ""
+  zcode:
+    binary: "zcode"           # CLI 或随桌面版提供的 zcode.cjs 绝对路径。沿用本机模型设置。
 
 observability:
   health_addr: "127.0.0.1:18900" # 本机回环只读健康/状态监控（/healthz 与 /status），填 "off" 关闭

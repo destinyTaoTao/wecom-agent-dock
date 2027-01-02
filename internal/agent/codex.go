@@ -311,8 +311,9 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 		}
 		switch kind {
 		case "thread.started":
-			if tid, ok := evt["thread_id"].(string); ok && tid != "" {
-				res.ThreadID = tid
+			if tid, _ := evt["thread_id"].(string); !res.bindThread(tid, initialThreadID) {
+				turnErr = errSessionMismatch
+				return true
 			}
 		case "item.started":
 			if item, ok := evt["item"].(map[string]any); ok {
@@ -394,6 +395,9 @@ func parseCodexJSONL(r io.Reader, initialThreadID string, emit EventFunc) (*Turn
 		return res, err
 	}
 
+	if turnErr == errSessionMismatch {
+		return nil, turnErr
+	}
 	if len(finalMsgs) > 0 {
 		res.Answer = strings.TrimSpace(strings.Join(finalMsgs, "\n\n"))
 	}

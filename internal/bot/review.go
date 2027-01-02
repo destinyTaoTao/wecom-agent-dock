@@ -277,8 +277,14 @@ func (b *Bot) reviewEntry(ctx context.Context, msg *wecom.IncomingMessage, code 
 	}
 
 	room := b.room(msg.ChatID)
+	ctx, finish := room.trackPin(ctx, msg)
+	defer finish()
 	room.mu.Lock()
-	if ctx.Err() != nil || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
+	if ctx.Err() != nil {
+		room.mu.Unlock()
+		return faqCancelledReply
+	}
+	if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
 		room.mu.Unlock()
 		return "🔒 使用权限已变更，未执行指令。"
 	}
@@ -307,11 +313,57 @@ func (b *Bot) reviewEntry(ctx context.Context, msg *wecom.IncomingMessage, code 
 		return "无法读取本群配置。"
 	}
 	capturedGroup := cloneGroup(g0)
-	capturedEpoch := capturedGroup.Epoch
 	room.mu.Unlock()
+	return b.saveFAQ(ctx, msg, cfg, capturedGroup, faqPin{
+		question: item.Question, conclusion: stripReplyDecorations(item.Answer), code: code, review: true,
+	})
+}
 
-	clean := stripReplyDecorations(item.Answer)
-	conclusion, sumOutcome, sumErr := b.maybeSummarizeFAQ(ctx, msg, cfg, capturedGroup, item.Question, clean, false)
+type faqPin struct {
+	question, conclusion, code, note string
+	manual, partial, review          bool
+}
+
+// The scheduler owns only the draft. Keep cancellation available during the
+// snapshot and room lock wait too. Removing the entry starts the commit.
+func (r *roomState) cancelPins(user string) bool {
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	stopped := false
+	for msg, cancel := range r.pins {
+		if user == "" || msg.UserID == user {
+			cancel()
+			delete(r.pins, msg)
+			stopped = true
+		}
+	}
+	return stopped
+}
+
+func (r *roomState) trackPin(ctx context.Context, msg *wecom.IncomingMessage) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	r.syncMu.Lock()
+	if r.pins == nil {
+		r.pins = make(map[*wecom.IncomingMessage]context.CancelFunc)
+	}
+	r.pins[msg] = cancel
+	r.syncMu.Unlock()
+	return ctx, func() {
+		r.untrackPin(msg)
+		cancel()
+	}
+}
+
+func (r *roomState) untrackPin(msg *wecom.IncomingMessage) {
+	r.syncMu.Lock()
+	delete(r.pins, msg)
+	r.syncMu.Unlock()
+}
+
+func (b *Bot) saveFAQ(ctx context.Context, msg *wecom.IncomingMessage, cfg *config.Config, capturedGroup *store.Group, pin faqPin) string {
+	room := b.room(msg.ChatID)
+	question, code := pin.question, pin.code
+	conclusion, sumOutcome, sumErr := b.maybeSummarizeFAQ(ctx, msg, cfg, capturedGroup, question, pin.conclusion, pin.manual)
 	var snapshot string
 	if sumErr == nil {
 		snapshot, _ = b.faqSnapshotTag(ctx, cfg, capturedGroup)
@@ -325,23 +377,33 @@ func (b *Bot) reviewEntry(ctx context.Context, msg *wecom.IncomingMessage, code 
 	if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
 		return "🔒 使用权限已变更，未执行指令。"
 	}
-	g, err := b.store.GetGroup(msg.ChatID)
-	if err != nil || g == nil {
-		return "无法读取本群配置。"
+	curGroup, err := b.store.GetGroup(msg.ChatID)
+	if err != nil {
+		return "操作失败：" + err.Error()
 	}
-	if g.Epoch != capturedEpoch || g.Enabled != capturedGroup.Enabled || !samePinWorkspace(g, capturedGroup) {
+	if !samePinWorkspace(curGroup, capturedGroup) {
 		return faqWorkspaceChanged
 	}
 	if errors.Is(sumErr, context.Canceled) || ctx.Err() != nil {
 		return faqCancelledReply
 	}
-	// Re-check under room.mu in case votes changed while summarizing.
-	latestItems, err := b.store.ReviewEntries(msg.ChatID, time.Now().AddDate(0, 0, -30), code)
-	if err != nil || len(latestItems) != 1 {
-		return "未找到本群唯一有效的复盘记录，请重新发送 `/review`。"
+
+	if pin.review {
+		// Re-check under room.mu in case votes changed while summarizing.
+		latestItems, err := b.store.ReviewEntries(msg.ChatID, time.Now().AddDate(0, 0, -30), code)
+		if err != nil || len(latestItems) != 1 {
+			return "未找到本群唯一有效的复盘记录，请重新发送 `/review`。"
+		}
+		if latestItems[0].Dislikes != 0 || latestItems[0].Likes == 0 {
+			return "这条回答仍待核实。请核实后用 `/pin <summary>` 保存。"
+		}
 	}
-	if latestItems[0].Dislikes != 0 || latestItems[0].Likes == 0 {
-		return "这条回答仍待核实。请核实后用 `/pin <summary>` 保存。"
+	g := curGroup
+	if g == nil {
+		g, err = b.ensureGroupRecord(msg.ChatID, msg.BotName)
+		if err != nil {
+			return "操作失败：" + err.Error()
+		}
 	}
 	env := strings.ToUpper(strings.TrimSpace(g.DefaultEnv))
 	if snapshot == "" {
@@ -349,7 +411,12 @@ func (b *Bot) reviewEntry(ctx context.Context, msg *wecom.IncomingMessage, code 
 			snapshot = b.replyText(strings.Join(names, "、"), false)
 		}
 	}
-	num, err := b.commitFAQ(msg, g, item.Question, conclusion, code, snapshot, env)
+	// /stop and the start of the write are ordered by syncMu.
+	room.untrackPin(msg)
+	if ctx.Err() != nil {
+		return faqCancelledReply
+	}
+	num, err := b.commitFAQ(msg, g, question, conclusion, code, snapshot, env)
 	if err != nil {
 		if errors.Is(err, workspace.ErrAlreadyPinned) {
 			return faqAlreadyPinned
@@ -357,11 +424,15 @@ func (b *Bot) reviewEntry(ctx context.Context, msg *wecom.IncomingMessage, code 
 		return "保存 FAQ.md 失败，请检查群目录和状态库。"
 	}
 	modeTag := ""
-	switch sumOutcome {
-	case faqSummarized:
+	switch {
+	case pin.partial:
+		modeTag = "仅收录引用片段"
+	case pin.manual:
+		modeTag = "手写结论"
+	case sumOutcome == faqSummarized:
 		modeTag = "已提炼紧凑摘要"
-	case faqFallbackOriginal:
+	case sumOutcome == faqFallbackOriginal:
 		modeTag = "摘要未完成，已回退保存原文"
 	}
-	return b.formatFAQPinReceipt(num, conclusion, modeTag, "", snapshot, env)
+	return b.formatFAQPinReceipt(num, conclusion, modeTag, pin.note, snapshot, env)
 }

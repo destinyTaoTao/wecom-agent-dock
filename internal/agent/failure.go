@@ -1,6 +1,9 @@
 package agent
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
 
 const (
 	modelHint  = "请管理员使用 /model 核对模型 ID、路由和访问权限。"
@@ -38,6 +41,9 @@ func FailureHint(err error) string {
 	if err == nil {
 		return ""
 	}
+	if errors.Is(err, errSessionMismatch) {
+		return errSessionMismatch.Error()
+	}
 	text := strings.ToLower(err.Error())
 	matches := func(options ...string) bool {
 		for _, s := range options {
@@ -48,6 +54,8 @@ func FailureHint(err error) string {
 		return false
 	}
 	switch {
+	case matches("permission prompts are not available", "requires approval but", "permission denied in non-interactive"):
+		return "本机 CLI 需要人工批准，当前会话无法确认。请管理员在运行机器核对该工具的授权。"
 	case matches("binary not found", "executable file not found", "unknown option", "unexpected argument", "unrecognized option", "unknown flag"):
 		return "请管理员用 /agent list 查看兼容引擎，并在运行机器执行 check 核对 CLI 安装和版本。"
 	case matches("invalid api key", "invalid_api_key", "invalid x-api-key", "authentication_error", "authentication failed", "not logged in", "login required", "please log in", "please run /login", "unauthorized", "token expired", "认证失败", "模型设置缺少认证"):

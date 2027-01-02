@@ -469,8 +469,8 @@ func (b *Bot) commitBackground(ctx context.Context, msg *wecom.IncomingMessage, 
 		return contextChangedReply
 	}
 	mode := d.cfg.NativeGroupMode()
-	if d.open && mode != "" && !b.engine.Capabilities(b.effectiveAgent(d.group, msg.BotName)).SupportsNativeGroup {
-		return "当前引擎不支持原生群模式，请先用 /agent 切换。"
+	if issue := b.engine.Capabilities(b.effectiveAgent(d.group, msg.BotName)).GroupIssue(mode); d.open && msg.ChatType == "group" && issue != "" {
+		return issue + "，请先用 /agent 切换。"
 	}
 	g, err := b.ensureGroupRecord(msg.ChatID, msg.BotName)
 	if err != nil {

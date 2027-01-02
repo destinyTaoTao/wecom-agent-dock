@@ -24,11 +24,17 @@ func FriendlyToolStage(toolName, input string) string {
 		}
 		return "🔧 正在查询外部工具"
 	case lower == "skill":
-		var args struct{ Skill string }
-		if json.Unmarshal([]byte(input), &args) == nil && stageName.MatchString(args.Skill) {
-			return "🧩 正在加载技能 " + args.Skill
+		var args struct{ Skill, ID, Name string }
+		if json.Unmarshal([]byte(input), &args) == nil {
+			for _, name := range []string{args.Skill, args.ID, args.Name} {
+				if stageName.MatchString(name) {
+					return "🧩 正在加载技能 " + name
+				}
+			}
 		}
 		return "🧩 正在加载排查技能"
+	case lower == "execute":
+		return "🔧 正在调用本机工具"
 	case lower == "toolsearch":
 		return "🔎 正在按需检索可用工具"
 	case lower == "read" || lower == "view_file" || lower == "read_file":
@@ -37,7 +43,7 @@ func FriendlyToolStage(toolName, input string) string {
 		return "🔍 正在检索相关代码与配置"
 	case lower == "websearch" || lower == "web_search" || lower == "webfetch":
 		return "🌐 正在检索外部参考资料"
-	case lower == "bash" || lower == "shell" || lower == "command_execution" || lower == "exec_command" || lower == "powershell":
+	case lower == "bash" || lower == "shell" || lower == "command_execution" || lower == "exec_command" || lower == "powershell" || lower == "pwsh":
 		inLow := strings.ToLower(input)
 		if match := larkCommand.FindStringSubmatch(inLow); match != nil {
 			switch match[1] {

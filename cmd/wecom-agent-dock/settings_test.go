@@ -145,7 +145,7 @@ func TestConfigurePermissionAndAgent(t *testing.T) {
 			if c.GroupMode != "native-full" {
 				t.Fatal("checked wrong mode")
 			}
-			return []agent.CheckStatus{{Name: "claude", Available: true}, {Name: "opencode", Available: true}}
+			return []agent.CheckStatus{{Name: "claude", Available: true}, {Name: "opencode", Available: true}, {Name: "scoped-only", Available: true}}
 		}
 		err := w.settings(path, "configure", nil)
 		if (err == nil) != tc.wantOK {
@@ -183,8 +183,8 @@ func TestConfigureIncompatibleAgentKeepsChanges(t *testing.T) {
 				t.Fatal(err)
 			}
 			w, out := newTestWizard(t, wizardLines("2", "qa", "3", "native-full")+tc.input)
-			w.detect = func(_ context.Context, _ *config.Config) []agent.CheckStatus {
-				return []agent.CheckStatus{{Name: "claude", Available: tc.claudeAvailable}, {Name: "opencode", Available: true}}
+			w.detect = func(_ context.Context, c *config.Config) []agent.CheckStatus {
+				return []agent.CheckStatus{{Name: "claude", Available: tc.claudeAvailable}, {Name: "opencode", Available: c.NativeGroupMode() == ""}}
 			}
 			if err := w.settings(path, "configure", nil); err != nil {
 				t.Fatalf("failed to correct settings: %v\n%s", err, out)

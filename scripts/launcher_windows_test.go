@@ -316,7 +316,7 @@ function Get-ScheduledTask {
             $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = ''; WorkingDirectory = $r }
             return [pscustomobject]@{ Actions = @($act); State = 'Running' }
         }
-        'owned_bg_running' {
+        { $_ -in @('owned_bg_running','running_unknown_parent','running_manual','running_noninteractive') } {
             $act = [pscustomobject]@{ Execute = 'conhost.exe'; Arguments = "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File «"$r\scripts\run.ps1«" -ConfigPath «"$r\config.yaml«""; WorkingDirectory = $r }
             $st = if ($script:SimStopTaskCalls -gt 0) { 'Ready' } else { 'Running' }
             return [pscustomobject]@{ Actions = @($act); State = $st }
@@ -375,7 +375,18 @@ function Get-CimInstance {
             CommandLine = "«"$r\wecom-agent-dock.exe«" run -config «"$r\config.yaml«""
         }
         if (-not $script:SimKilledPids[3101]) { $procs += @($psParent, $fgBot) }
-    } elseif ($mode -eq 'ready_fg_direct') {
+    } elseif ($mode -in @('running_manual','running_noninteractive')) {
+        $flag = if ($mode -eq 'running_noninteractive') { '-NonInteractive' } else { '' }
+        $procs += [pscustomobject]@{
+            ProcessId = 3100; ParentProcessId = 2000; Name = 'powershell.exe'; CreationDate = '20261231010000'
+            CommandLine = "powershell.exe $flag -File «"$r\scripts\run.ps1«""
+        }
+        $procs += [pscustomobject]@{
+            ProcessId = 3101; ParentProcessId = 3100; Name = 'wecom-agent-dock.exe'; CreationDate = '20261231010001'
+            ExecutablePath = "$r\wecom-agent-dock.exe"
+            CommandLine = "«"$r\wecom-agent-dock.exe«" run -config «"$r\config.yaml«""
+        }
+    } elseif ($mode -in @('ready_fg_direct','running_unknown_parent')) {
         $fgDirect = [pscustomobject]@{
             ProcessId = 3201; ParentProcessId = 9999; Name = 'wecom-agent-dock.exe'; CreationDate = '20261231010001'
             ExecutablePath = "$r\wecom-agent-dock.exe"
@@ -421,6 +432,9 @@ function Get-CimInstance {
 		{"ready_fg_direct", true, "unreg;", "已保留"},
 		{"foreign_task", false, "", "拒绝卸载"},
 		{"unknown_task", false, "", "拒绝卸载"},
+		{"running_unknown_parent", true, "stoptask;unreg;", "已保留"},
+		{"running_manual", true, "stoptask;unreg;", "已保留"},
+		{"running_noninteractive", true, "stoptask;unreg;", "已保留"},
 		{"owned_bg_running", true, "stoptask;kill:4101;unreg;", "已卸载登录自启任务"},
 		{"owned_bg_stop_fail", false, "stoptask;", "错误"},
 		{"owned_bg_kill_fail", false, "stoptask;kill:4101;kill:4101;", "错误"},

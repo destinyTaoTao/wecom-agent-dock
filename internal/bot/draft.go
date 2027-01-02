@@ -73,6 +73,9 @@ func (b *Bot) draftText(ctx context.Context, msg *wecom.IncomingMessage, expecte
 		return "", errors.New("无法读取当前群配置")
 	}
 	name := b.effectiveAgent(g, msg.BotName)
+	if !b.engine.Capabilities(name).SupportsDraft {
+		return "", fmt.Errorf("%s 不支持隔离的 AI 整理，请手动填写或用 /agent 切换引擎", b.engine.DisplayName(name))
+	}
 	s := groupSelection(g)
 	p := agent.ResolveProfile(cfg.Agents, name, s.Model, s.Effort)
 	selection := agent.Selection{Agent: name, Model: p.Model, Effort: p.Effort}

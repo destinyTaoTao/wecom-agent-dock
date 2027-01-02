@@ -149,6 +149,7 @@ func TestNativeCommandsReportActualPolicy(t *testing.T) {
 		c.DelegableSkills = []string{"demo"}
 	})
 	b.engine.Register(&scenarioAdapter{name: "codex"})
+	b.engine.Register(&scenarioAdapter{name: "scoped-only"})
 	for i, tc := range []struct{ who, text, want string }{
 		{"admin1", "/init", "native-full"},
 		{"admin1", "/env staging-eu", "STAGING-EU"},
@@ -158,8 +159,8 @@ func TestNativeCommandsReportActualPolicy(t *testing.T) {
 		{"admin1", "/help", "原生"},
 		{"admin1", "/grant demo", "不生效"},
 		{"admin1", "/grants", "不生效"},
-		{"admin1", "/agent opencode", "不支持"},
-		{"admin1", "/init 引擎：opencode", "不支持"},
+		{"admin1", "/agent scoped-only", "不支持"},
+		{"admin1", "/init 引擎：scoped-only", "不支持"},
 		{"admin1", "/agent", "claude"},
 		{"admin1", "/off", "关闭"},
 		{"admin1", "/on", "native-full"},
@@ -352,5 +353,54 @@ func TestNativeDirtyWorktreeDoesNotBrickGroupAndPrunesOnSwitch(t *testing.T) {
 	sendMsg(b, tr, "room", "group", "admin1", "dirreset", "/dir reset", "")
 	if _, err := os.Stat(wtV2); !os.IsNotExist(err) {
 		t.Fatal("detached worktree was not pruned after /dir reset")
+	}
+}
+
+func TestFailedResumeNeverReplacesOriginalThread(t *testing.T) {
+	r := &agent.TurnResult{ThreadID: "new", ToolCalls: 1}
+	if failedTurnHasProgress(r, "original") || !failedTurnHasProgress(r, "") || !failedTurnHasProgress(r, "new") {
+		t.Fatal("interrupted turns should recover only a fresh or matching thread")
+	}
+}
+
+func TestNativeUnsupportedDraftExplainsManualAlternative(t *testing.T) {
+	b, _, tr := newScenarioHarness(t, nil, func(c *config.Config) { c.GroupMode = "native" })
+	for _, name := range []string{"dsh", "zcode"} {
+		if err := b.store.UpsertGroup(&store.Group{ChatID: name, Agent: name, Enabled: true, Epoch: 1}); err != nil {
+			t.Fatal(err)
+		}
+		sendMsg(b, tr, name, "group", "admin1", "draft-"+name, "/init ai 这个群用于查询订单详情", "")
+		if reply := tr.latest(); !strings.Contains(reply, "不支持") || !strings.Contains(reply, "/init template") || strings.Contains(reply, "登录") {
+			t.Fatalf("%s gave misleading advice: %s", name, reply)
+		}
+	}
+}
+
+func TestNativeOnlyRoomAfterSwitchToControlledMode(t *testing.T) {
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) { c.GroupMode = "restricted" })
+	send := func(id, text string) { sendMsg(b, tr, "room", "group", "admin1", id, text, "") }
+	send("init", "/init")
+	g, err := b.store.GetGroup("room")
+	if err != nil || g == nil {
+		t.Fatal(err)
+	}
+	g.Agent = "pi"
+	if err := b.store.UpsertGroup(g); err != nil {
+		t.Fatal(err)
+	}
+	for id, body := range []string{"/status", "/agent pi", "/on", "/init"} {
+		send(string(rune('a'+id)), body)
+		if !strings.Contains(tr.latest(), "不支持受控群模式") {
+			t.Fatalf("%s did not explain the incompatible selection: %.140s", body, tr.latest())
+		}
+	}
+	send("no-native", "test question")
+	if !strings.Contains(tr.latest(), "无法用于受控会话") || len(a.snapshotCalls()) != 0 {
+		t.Fatal("unsafe fallback", tr.latest())
+	}
+	send("switch", "/agent claude")
+	send("recover", "test question")
+	if len(a.snapshotCalls()) != 1 {
+		t.Fatalf("unable to recover through /agent: %.160s", tr.latest())
 	}
 }

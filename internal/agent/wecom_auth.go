@@ -13,7 +13,7 @@ var wecomService = regexp.MustCompile(`(?i)(?:^|[\s'"\\/])wecom-cli(?:\.(?:cmd|e
 
 func cliService(tool string, input any) string {
 	switch strings.ToLower(tool) {
-	case "bash", "powershell", "shell", "command_execution":
+	case "bash", "powershell", "pwsh", "shell", "command_execution":
 	default:
 		return ""
 	}

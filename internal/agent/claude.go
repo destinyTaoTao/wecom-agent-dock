@@ -266,7 +266,6 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 	cfg, codexHome := a.getState()
 	args := a.coreArgs(cfg, req, mcpFile, bidirectional, true)
 
-	seenDirs := map[string]bool{strings.ToLower(req.WorkDir): true}
 	addDirs := append(append([]string{req.GroupDir}, req.ExtraDirs...), req.SkillDirs...)
 	if req.nativeGroup() {
 		// Grant access to group docs/attachments and extra bound repos without
@@ -278,18 +277,24 @@ func (a *ClaudeAdapter) buildBaseArgsWithMCP(req TurnRequest, promptFile, mcpFil
 			addDirs = req.trustedSkillAddDirsFrom(codexHome)
 		}
 	}
+	args = appendCLIDirs(args, req.WorkDir, addDirs)
+	if promptFile != "" {
+		args = append(args, "--append-system-prompt-file", promptFile)
+	}
+	if !req.scoped() && !req.nativeGroup() {
+		args = append(args, cfg.ExtraArgs...)
+	}
+	return args
+}
+
+func appendCLIDirs(args []string, work string, addDirs []string) []string {
+	seenDirs := map[string]bool{strings.ToLower(work): true}
 	for _, d := range addDirs {
 		d = strings.TrimSpace(d)
 		if d != "" && !seenDirs[strings.ToLower(d)] {
 			args = append(args, "--add-dir", d)
 			seenDirs[strings.ToLower(d)] = true
 		}
-	}
-	if promptFile != "" {
-		args = append(args, "--append-system-prompt-file", promptFile)
-	}
-	if !req.scoped() && !req.nativeGroup() {
-		args = append(args, cfg.ExtraArgs...)
 	}
 	return args
 }
@@ -477,7 +482,9 @@ func (a *ClaudeAdapter) SessionFingerprint(req TurnRequest) string {
 	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimSpace(cfg.Binary)))
 	h.Write([]byte{0})
-	h.Write([]byte(strings.TrimSpace(codexHome)))
+	if req.scoped() {
+		h.Write([]byte(strings.TrimSpace(codexHome)))
+	}
 	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimSpace(cfg.PermissionMode)))
 	h.Write([]byte{0})
@@ -731,6 +738,7 @@ func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest,
 	}
 
 	dec := &claudeTurnDecoder{
+		requestedID: req.ThreadID,
 		res: &TurnResult{
 			ThreadID: s.ThreadID(),
 			Model:    s.defaultModel,
@@ -738,66 +746,54 @@ func (s *claudePersistentSession) SendTurn(ctx context.Context, req TurnRequest,
 		emit: emit,
 	}
 
+	stale := func(message string) bool {
+		return s.ThreadID() != "" && dec.res.Answer == "" && !dec.res.hasToolActivity() && isStaleClaudeError(message, "")
+	}
 	for {
+		var line []byte
 		select {
 		case <-ctx.Done():
 			dec.clearTransient()
 			_ = s.Close()
 			return dec.res, ctx.Err()
-		case line := <-s.lines:
-			done, derr := dec.consume(line)
-			if dec.res.ThreadID != "" {
-				s.threadID.Store(dec.res.ThreadID)
-			}
-			if done {
-				if derr != nil {
-					if !dec.res.hasGrants() && isStaleClaudeError(derr.Error(), "") && s.ThreadID() != "" && dec.res.Answer == "" {
-						return nil, fmt.Errorf("%w: %v", ErrStaleSession, derr)
-					}
-					return dec.res, derr
-				}
-				if strings.TrimSpace(dec.res.Answer) == "" {
-					return dec.res, errors.New("claude returned empty answer")
-				}
-				return dec.res, nil
-			}
+		case line = <-s.lines:
 		case <-s.eofCh:
-			// Drain any buffered lines emitted right before EOF.
-			for {
-				select {
-				case line := <-s.lines:
-					done, derr := dec.consume(line)
-					if dec.res.ThreadID != "" {
-						s.threadID.Store(dec.res.ThreadID)
-					}
-					if done {
-						if derr != nil {
-							if !dec.res.hasGrants() && isStaleClaudeError(derr.Error(), "") && s.ThreadID() != "" && dec.res.Answer == "" {
-								return nil, fmt.Errorf("%w: %v", ErrStaleSession, derr)
-							}
-							return dec.res, derr
-						}
-						if strings.TrimSpace(dec.res.Answer) == "" {
-							return dec.res, errors.New("claude returned empty answer")
-						}
-						return dec.res, nil
-					}
-				default:
-					dec.finalize()
-					if s.readErr != nil {
-						return dec.res, s.readErr
-					}
-					stderrMsg := strings.TrimSpace(s.stderrBuf.String())
-					if !dec.res.hasGrants() && isStaleClaudeError(stderrMsg, "") && s.ThreadID() != "" {
-						return nil, fmt.Errorf("%w: %s", ErrStaleSession, sanitizeDiagnosticText(stderrMsg, 400))
-					}
-					if safeStderr := sanitizeDiagnosticText(stderrMsg, 400); safeStderr != "" {
-						return dec.res, fmt.Errorf("warm claude exited unexpectedly: %s", safeStderr)
-					}
-					return dec.res, errors.New("warm claude exited before result")
+			// EOF may race the terminal frame. Decode buffered lines exactly as
+			// live ones before interpreting the exit status.
+			select {
+			case line = <-s.lines:
+			default:
+				dec.finalize()
+				if s.readErr != nil {
+					return dec.res, s.readErr
 				}
+				stderrMsg := strings.TrimSpace(s.stderrBuf.String())
+				if stale(stderrMsg) {
+					return nil, fmt.Errorf("%w: %s", ErrStaleSession, sanitizeDiagnosticText(stderrMsg, 400))
+				}
+				if safeStderr := sanitizeDiagnosticText(stderrMsg, 400); safeStderr != "" {
+					return dec.res, fmt.Errorf("warm claude exited unexpectedly: %s", safeStderr)
+				}
+				return dec.res, errors.New("warm claude exited before result")
 			}
 		}
+		done, err := dec.consume(line)
+		if dec.res.ThreadID != "" {
+			s.threadID.Store(dec.res.ThreadID)
+		}
+		if !done {
+			continue
+		}
+		if err != nil {
+			if stale(err.Error()) {
+				return nil, fmt.Errorf("%w: %v", ErrStaleSession, err)
+			}
+			return dec.res, err
+		}
+		if strings.TrimSpace(dec.res.Answer) == "" {
+			return dec.res, errors.New("claude returned empty answer")
+		}
+		return dec.res, nil
 	}
 }
 
@@ -1332,6 +1328,9 @@ type streamMatchResult struct {
 
 // claudeTurnDecoder parses Claude stream-json events uniformly for both one-shot and warm modes.
 type claudeTurnDecoder struct {
+	requestedID        string
+	fixedSession       bool
+	replacementID      string
 	pendingTools       map[string]bool
 	cliServices        map[string]string
 	streamedToolIDs    map[string]bool
@@ -1931,11 +1930,32 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 	isSubagent := isSubagentEvent(evt)
 	if !isSubagent {
 		if sid, ok := evt["session_id"].(string); ok && sid != "" {
-			d.res.ThreadID = sid
+			switch {
+			case d.fixedSession && !d.res.bindThread(sid, d.requestedID):
+				d.clearTransient()
+				d.res = &TurnResult{}
+				d.finalized, d.resultErr = true, errSessionMismatch
+				return true, d.resultErr
+			case d.requestedID != "" && sid != d.requestedID:
+				// Claude may rotate the main session. Trust the replacement only
+				// after a successful main result, never on a preview or early EOF.
+				d.emit = nil
+				d.res.ThreadID, d.replacementID = "", sid
+			default:
+				d.res.ThreadID, d.replacementID = sid, ""
+			}
 		}
 	}
 	kind, _ := evt["type"].(string)
 	switch kind {
+	case "error":
+		// Some stream-json CLIs report a rejected resume as a single error
+		// frame and still exit successfully, without a result frame.
+		if msg, ok := evt["error"].(string); ok && !isSubagent && !d.res.observedTool && strings.HasPrefix(msg, "No conversation found with session ID:") {
+			d.hasResultErr, d.resultErrRaw = true, msg
+			d.finalize()
+			return true, d.finalErr()
+		}
 	case "stream_event":
 		// Only stream top-level assistant prose (never subagent text).
 		if isSubagent {
@@ -2221,6 +2241,9 @@ func (d *claudeTurnDecoder) consume(line []byte) (done bool, err error) {
 			}
 		}
 		d.finalize()
+		if d.replacementID != "" && !d.hasResultErr && d.res.Answer != "" {
+			d.res.ThreadID = d.replacementID
+		}
 		// Legacy CLIs can omit fields on a normal exit. Only an explicit
 		// success may survive forced cleanup of a stalled one-shot process.
 		d.res.confirmedResult = subtype == "success" && hasErrorFlag && !isErr &&
@@ -2270,9 +2293,14 @@ func (d *claudeTurnDecoder) finalErr() error {
 
 func parseClaudeStreamJSON(r io.Reader, initialSessionID string, emit EventFunc) (*TurnResult, error) {
 	dec := &claudeTurnDecoder{
-		res:  &TurnResult{ThreadID: initialSessionID},
-		emit: emit,
+		requestedID: initialSessionID,
+		res:         &TurnResult{ThreadID: initialSessionID},
+		emit:        emit,
 	}
+	return dec.readOneShot(r)
+}
+
+func (dec *claudeTurnDecoder) readOneShot(r io.Reader) (*TurnResult, error) {
 	var completed bool
 	if err := ReadJSONLines(r, func(line []byte) bool {
 		completed, _ = dec.consume(line)

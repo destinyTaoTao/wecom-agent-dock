@@ -126,7 +126,7 @@ func (f *replyCredentials) snapshot() replySnapshot {
 		return replySnapshot{}
 	}
 	// Even an in-place rewrite may preserve file size and modification time.
-	// Read bounded JSON outside the lock. Never publish a stale scan across
+	// Read bounded files outside the lock. Never publish a stale scan across
 	// a configuration change or rebuild the matcher on every preview.
 	for {
 		f.mu.Lock()

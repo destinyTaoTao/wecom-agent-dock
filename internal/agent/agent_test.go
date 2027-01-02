@@ -257,8 +257,8 @@ func TestResolveLocalCLIs(t *testing.T) {
 	eng := NewEngine(config.DefaultConfig().Agents, DefaultPoolOptions())
 	defer eng.Close()
 	checks := eng.CheckAll(context.Background())
-	if len(checks) != 3 {
-		t.Fatalf("expected 3 adapter checks, got %d", len(checks))
+	if len(checks) != 7 {
+		t.Fatalf("expected 7 adapter checks, got %d", len(checks))
 	}
 	for _, c := range checks {
 		t.Logf("agent=%s available=%v version=%q", c.Name, c.Available, c.Version)
@@ -547,6 +547,13 @@ func TestClaudeSessionFingerprintConfigFields(t *testing.T) {
 	baseFP := a.SessionFingerprint(req)
 	if len(baseFP) != 16 {
 		t.Fatalf("expected 16-char hex fingerprint, got %q", baseFP)
+	}
+	otherHome := NewClaudeAdapter(baseCfg)
+	otherHome.codexHome = t.TempDir()
+	dm := req
+	dm.PromptInput.IsAdmin = true
+	if otherHome.SessionFingerprint(dm) != a.SessionFingerprint(dm) || otherHome.SessionFingerprint(req) == baseFP {
+		t.Fatal("Codex home should only affect scoped Claude sessions")
 	}
 	// Stability check across repeated calls with multi-key Env map.
 	for i := 0; i < 10; i++ {

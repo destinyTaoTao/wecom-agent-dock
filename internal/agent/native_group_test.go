@@ -134,11 +134,12 @@ func TestNativeGroupDispatchAndBoundaries(t *testing.T) {
 	if _, err := eng.RunTurn(t.Context(), req, nil); !errors.Is(err, ErrStaleSession) || len(a.seen) != 3 {
 		t.Fatal("write-capable native request replayed")
 	}
+	eng.Register(&customDescribedAdapter{name: "scoped-only"})
 	for _, bad := range []TurnRequest{
 		{Agent: "claude", NativeMode: config.NativeFull},
 		{Agent: "claude", NativeMode: "typo", PromptInput: PromptInput{IsGroup: true}},
 		{Agent: "claude", NativeMode: config.Native, AdminElevated: true, PromptInput: PromptInput{IsGroup: true, IsAdmin: true}},
-		{Agent: "opencode", NativeMode: config.NativeFull, PromptInput: PromptInput{IsGroup: true}},
+		{Agent: "scoped-only", NativeMode: config.NativeFull, PromptInput: PromptInput{IsGroup: true}},
 	} {
 		if _, err := eng.RunTurn(t.Context(), bad, nil); err == nil || errors.Is(err, ErrStaleSession) {
 			t.Fatal("accepted incompatible native policy")
@@ -146,5 +147,32 @@ func TestNativeGroupDispatchAndBoundaries(t *testing.T) {
 	}
 	if len(a.seen) != 3 {
 		t.Fatal("invalid request dispatched")
+	}
+}
+
+func TestOpenCodeNativeCLIContract(t *testing.T) {
+	cfg := config.OpenCodeConfig{Binary: "opencode", AgentName: "local", ExtraArgs: []string{"--admin-only"}, Env: map[string]string{"HOST_SETTING": "yes"}}
+	a := NewOpenCodeAdapter(cfg)
+	if !a.Capabilities().SupportsNativeGroup {
+		t.Fatal("OpenCode missing native support")
+	}
+	for _, mode := range []config.NativeMode{config.Native, config.NativeFull} {
+		req := TurnRequest{NativeMode: mode, WorkDir: t.TempDir(), ThreadID: "ses_example", Model: "provider/small", ImagePaths: []string{"img.png"}, PromptInput: PromptInput{IsGroup: true}}
+		args := a.buildArgs(req)
+		for _, arg := range []string{"--standalone", "--session", "ses_example", "--model", "provider/small", "--file", "img.png", "--agent", "local"} {
+			if !slices.Contains(args, arg) {
+				t.Fatalf("missing %s in %v", arg, args)
+			}
+		}
+		if slices.Contains(args, "--auto") != (mode == config.NativeFull) || slices.Contains(args, "--admin-only") {
+			t.Fatal(args)
+		}
+		work, env, err := a.buildEnv(req)
+		if err != nil || work != req.WorkDir || env["HOST_SETTING"] != "yes" || env["HOME"] != "" || env["OPENCODE_CONFIG_CONTENT"] != "" || env["OPENCODE_DISABLE_PROJECT_CONFIG"] != "" {
+			t.Fatalf("native profile not preserved: %v", err)
+		}
+	}
+	if _, err := a.RunOneShot(t.Context(), TurnRequest{NativeMode: config.NativeFull}, nil); err == nil {
+		t.Fatal("non-group native request accepted")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 // Selection contains only explicit group overrides. Empty fields follow the
@@ -60,7 +61,8 @@ func (e *Engine) ParseSelectionFor(text string, prior Selection) (Selection, err
 	if len(fields) == 3 && !reset(fields[2]) {
 		s.Effort = strings.ToLower(fields[2])
 	}
-	if err := config.ValidateModel(s.Agent, s.Model, s.Effort); err != nil {
+	effective := e.ResolveProfile(s.Agent, s.Model, s.Effort)
+	if err := config.ValidateModel(s.Agent, effective.Model, effective.Effort); err != nil {
 		return Selection{}, err
 	}
 	return s, nil
@@ -81,7 +83,10 @@ func override(value, fallback string) string {
 
 // ResolveProfile is shared by status, session invalidation and dispatch.
 func ResolveProfile(cfg config.AgentsConfig, name, model, effort string) Profile {
-	return NewEngine(cfg, PoolOptions{}).ResolveProfile(name, model, effort)
+	if a := configuredAdapter(cfg, name); a != nil {
+		return a.ResolveProfile(model, effort)
+	}
+	return Profile{Model: model, Effort: effort, AdminMode: "本机原生配置"}
 }
 
 func (p Profile) Label() string {
@@ -96,8 +101,15 @@ func (p Profile) Label() string {
 
 // ExecutionPolicy returns the CLI settings that may change the effective data
 // access of a turn. Use only for in-memory comparisons or hashing, never log it.
-func ExecutionPolicy(cfg config.AgentsConfig, name string) any {
-	return NewEngine(cfg, PoolOptions{}).ExecutionPolicy(name)
+func ExecutionPolicy(cfg config.AgentsConfig, name string, scoped bool) any {
+	// Only scoped Claude turns load skills from the Codex home.
+	if !scoped && config.NormalizeAgent(name) == "claude" {
+		cfg.Codex.CodexHome = ""
+	}
+	if a := configuredAdapter(cfg, name); a != nil {
+		return a.ExecutionPolicy()
+	}
+	return nil
 }
 
 // ProviderSecrets is used only to construct a reply redactor, never logged.
@@ -112,7 +124,13 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 		if value == "" {
 			return
 		}
-		if isSecretKeyName(key) {
+		if strings.EqualFold(key, "Authorization") {
+			// MCP tools may echo the bare credential without the HTTP scheme.
+			if parts := strings.Fields(value); len(parts) == 2 && (strings.EqualFold(parts[0], "Bearer") || strings.EqualFold(parts[0], "Basic")) {
+				value = parts[1]
+			}
+			values = append(values, value)
+		} else if isSecretKeyName(key) {
 			values = append(values, value)
 		}
 	}
@@ -124,13 +142,7 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 	var paths []string
 	seenPaths := make(map[string]bool)
 	for _, a := range adapters {
-		da, ok := a.(interface {
-			CredentialSpec(*config.Config, string) CredentialSpec
-		})
-		if !ok {
-			continue
-		}
-		spec := da.CredentialSpec(nil, user)
+		spec := a.CredentialSpec(nil, user)
 		for key, value := range spec.Env {
 			add(key, value)
 		}
@@ -143,7 +155,7 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 		}
 	}
 	for _, path := range paths {
-		collectJSONSecrets(path, add)
+		collectProviderSecrets(path, add)
 	}
 	return values
 }
@@ -159,7 +171,7 @@ func appendCredentialFiles(dst []string, home string, names ...string) []string 
 }
 
 func isSecretKeyName(key string) bool {
-	upper := strings.ToUpper(strings.TrimSpace(key))
+	upper := strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(key)), "-", "_")
 	if upper == "" || upper == "PWD" || upper == "OLDPWD" {
 		return false
 	}
@@ -184,7 +196,7 @@ func isSecretKeyName(key string) bool {
 	return false
 }
 
-func collectJSONSecrets(path string, add func(key, value string)) {
+func collectProviderSecrets(path string, add func(key, value string)) {
 	const maxCredentialBytes = 1 << 20
 	if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() || st.Size() > maxCredentialBytes {
 		return
@@ -199,10 +211,23 @@ func collectJSONSecrets(path string, add func(key, value string)) {
 		return
 	}
 	var root any
-	if json.Unmarshal(raw, &root) != nil {
+	providerAuth := filepath.Base(path) == "auth.json"
+	if filepath.Base(path) == ".credentials.yaml" {
+		// DSH refs are secret values even when the aliases are arbitrary.
+		var doc struct {
+			Refs    map[string]string
+			Records map[string]any
+		}
+		if yaml.Unmarshal(raw, &doc) != nil {
+			return
+		}
+		for _, value := range doc.Refs {
+			add("token", value)
+		}
+		root, providerAuth = doc.Records, true
+	} else if json.Unmarshal(raw, &root) != nil {
 		return
 	}
-	openCodeAuth := filepath.Base(path) == "auth.json" && filepath.Base(filepath.Dir(path)) == "opencode"
 	var walk func(v any, depth int)
 	walk = func(v any, depth int) {
 		if depth > 8 {
@@ -212,7 +237,7 @@ func collectJSONSecrets(path string, add func(key, value string)) {
 		case map[string]any:
 			for k, child := range node {
 				if s, ok := child.(string); ok {
-					if openCodeAuth && (k == "key" || k == "access" || k == "refresh") {
+					if providerAuth && (k == "key" || k == "access" || k == "refresh") {
 						add("token", s)
 						continue
 					}

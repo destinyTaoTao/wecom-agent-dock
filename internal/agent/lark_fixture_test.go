@@ -15,6 +15,9 @@ const fixtureDocument = "https://demo.feishu.cn/docx/SyntheticPage123"
 
 // When invoked via the synthetic executable, never fall back to a real CLI.
 func TestMain(m *testing.M) {
+	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "native-fixture" {
+		os.Exit(fakeNativeCLI(os.Args[1:]))
+	}
 	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "draft-fixture" {
 		os.Exit(fakeDraftCLI(os.Args[1:]))
 	}

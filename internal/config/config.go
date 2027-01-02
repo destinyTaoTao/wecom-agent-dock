@@ -54,6 +54,7 @@ type ReadOnlyServer struct {
 	Scopes        []string `yaml:"scopes"` // optional environment/context keywords (empty = always mounted in restricted mode)
 }
 type Config struct {
+	BotCredentialsFromEnv       bool                      `yaml:"-" json:"-"`
 	LoadedFiles                 FileRevisions             `yaml:"-" json:"-"`
 	RepoPatterns                []string                  `yaml:"repo_patterns"`
 	Access                      AccessConfig              `yaml:"access"`
@@ -78,7 +79,7 @@ type Config struct {
 	DMPolicy                    string                    `yaml:"dm_policy"`  // admin_only | allowlist | open
 	GroupMode                   string                    `yaml:"group_mode"` // restricted (default) | trusted | native | native-full
 	AllowedDMUsers              []string                  `yaml:"allowed_dm_users"`
-	DefaultAgent                string                    `yaml:"default_agent"` // codex | claude | opencode
+	DefaultAgent                string                    `yaml:"default_agent"` // canonical CLI name
 	DefaultRole                 string                    `yaml:"default_role"`  // dev | pm | qa
 	WorkOnly                    *bool                     `yaml:"work_only"`     // default true: politely refuse non-work chatter from non-admins in group chats
 	MentionMode                 string                    `yaml:"mention_mode"`  // always | detached | never
@@ -125,9 +126,35 @@ type SyncConfig struct {
 }
 
 type AgentsConfig struct {
-	Codex    CodexConfig    `yaml:"codex"`
-	Claude   ClaudeConfig   `yaml:"claude"`
-	OpenCode OpenCodeConfig `yaml:"opencode"`
+	Codex     CodexConfig     `yaml:"codex"`
+	Claude    ClaudeConfig    `yaml:"claude"`
+	OpenCode  OpenCodeConfig  `yaml:"opencode"`
+	Pi        NativeCLIConfig `yaml:"pi"`
+	DSH       NativeCLIConfig `yaml:"dsh"`
+	WorkBuddy NativeCLIConfig `yaml:"workbuddy"`
+	ZCode     NativeCLIConfig `yaml:"zcode"`
+}
+
+// NativeCLIConfig is shared by CLIs that run under the local account only.
+type NativeCLIConfig struct {
+	Binary string            `yaml:"binary"`
+	Model  string            `yaml:"model,omitempty"`
+	Effort string            `yaml:"effort,omitempty"`
+	Env    map[string]string `yaml:"env,omitempty"`
+}
+
+func (c *AgentsConfig) NativeCLI(name string) *NativeCLIConfig {
+	switch name {
+	case "pi":
+		return &c.Pi
+	case "dsh":
+		return &c.DSH
+	case "workbuddy":
+		return &c.WorkBuddy
+	case "zcode":
+		return &c.ZCode
+	}
+	return nil
 }
 
 type CodexConfig struct {
@@ -259,6 +286,10 @@ func DefaultConfig() *Config {
 				Binary:         "claude",
 				PermissionMode: "dontAsk",
 			},
+			Pi:        NativeCLIConfig{Binary: "pi"},
+			DSH:       NativeCLIConfig{Binary: "dsh"},
+			WorkBuddy: NativeCLIConfig{Binary: "codebuddy"},
+			ZCode:     NativeCLIConfig{Binary: "zcode"},
 			OpenCode: OpenCodeConfig{
 				Binary: "opencode",
 			},
@@ -320,7 +351,7 @@ func Parse(raw []byte) (*Config, error) {
 	}
 	// Parse the structure first. A backslash, quote, #, or embedded newline
 	// from the environment must remain data, never a new YAML directive.
-	rememberBotKeys(&doc)
+	cfg.BotCredentialsFromEnv = rememberBotKeys(&doc)
 	expandValues(&doc)
 	if err := doc.Decode(cfg); err != nil {
 		// yaml.TypeError includes snippets of the input and expanded credentials.
@@ -455,6 +486,13 @@ func (c *Config) ApplyDefaults() {
 	}
 	if strings.TrimSpace(c.Agents.Claude.PermissionMode) == "" {
 		c.Agents.Claude.PermissionMode = "dontAsk"
+	}
+	for agent, binary := range map[*NativeCLIConfig]string{
+		&c.Agents.Pi: "pi", &c.Agents.DSH: "dsh", &c.Agents.WorkBuddy: "codebuddy", &c.Agents.ZCode: "zcode",
+	} {
+		if strings.TrimSpace(agent.Binary) == "" {
+			agent.Binary = binary
+		}
 	}
 	if strings.TrimSpace(c.Agents.OpenCode.Binary) == "" {
 		c.Agents.OpenCode.Binary = "opencode"
@@ -827,11 +865,16 @@ func (c *Config) ResolveRepoAlias(alias string) (string, bool) {
 }
 
 func NormalizeAgent(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
+	name := strings.ToLower(strings.TrimSpace(raw))
+	switch name {
 	case "codex", "gpt":
 		return "codex"
 	case "claude", "claude-code", "claudecode", "cc":
 		return "claude"
+	case "pi", "dsh", "zcode":
+		return name
+	case "workbuddy", "codebuddy":
+		return "workbuddy"
 	case "opencode", "oc":
 		return "opencode"
 	default:

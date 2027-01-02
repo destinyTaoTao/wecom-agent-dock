@@ -71,6 +71,7 @@ func (a *OpenCodeAdapter) ExecutionPolicy() any {
 func (a *OpenCodeAdapter) Capabilities() Capabilities {
 	return Capabilities{
 		SupportsDraft:        true,
+		SupportsNativeGroup:  true,
 		NativeSystemPrompt:   false,
 		PersistentSession:    false,
 		SupportsWorkspaceMCP: true,
@@ -91,7 +92,9 @@ func (a *OpenCodeAdapter) CheckScope(ctx context.Context, surface CheckSurface, 
 		return checkFlags(ctx, CheckBinaryVersion(ctx, a.Name(), acfg.Binary), "run", flags...)
 	case SurfaceGroup:
 		if cfg != nil && cfg.NativeGroupMode() != "" {
-			return CheckStatus{Name: a.Name(), hint: "不支持原生群"}
+			req := TurnRequest{NativeMode: cfg.NativeGroupMode(), ThreadID: "probe", PromptInput: PromptInput{IsGroup: true}}
+			flags := extractCheckFlags(a.coreArgs(acfg, req))
+			return checkFlags(ctx, openCodeVersion(ctx, acfg.Binary), "run", append(flags, "--file")...)
 		}
 		fallthrough
 	default:
@@ -104,8 +107,10 @@ func (a *OpenCodeAdapter) CredentialSpec(cfg *config.Config, userHome string) Cr
 	acfg := a.getConfig()
 	var paths []string
 	if userHome != "" {
-		paths = appendCredentialFiles(paths, filepath.Join(userHome, ".local", "share"), filepath.Join("opencode", "auth.json"))
+		paths = appendCredentialFiles(paths, userHome, ".local/share/opencode/auth.json", ".config/opencode/opencode.json")
 	}
+	paths = appendCredentialFiles(paths, os.Getenv("XDG_CONFIG_HOME"), "opencode/opencode.json")
+	paths = appendCredentialFiles(paths, acfg.Env["XDG_CONFIG_HOME"], "opencode/opencode.json")
 	paths = appendCredentialFiles(paths, os.Getenv("XDG_DATA_HOME"), filepath.Join("opencode", "auth.json"))
 	for name, home := range acfg.Env {
 		if envKeyNorm(name) == "XDG_DATA_HOME" {
@@ -150,7 +155,7 @@ func openCodeVersion(ctx context.Context, binary string) CheckStatus {
 	st := CheckBinaryVersion(ctx, "opencode", binary)
 	if st.Available && !openCodeV2(st.Version) {
 		st.Available = false
-		st.Error = "受限会话需要支持 permissions 规则的 OpenCode v2。"
+		st.Error = "群聊和受限会话需要 OpenCode v2。"
 		st.hint = st.Error
 	}
 	return st
@@ -163,9 +168,12 @@ func openCodeV2(raw string) bool {
 
 func (a *OpenCodeAdapter) coreArgs(cfg config.OpenCodeConfig, req TurnRequest) []string {
 	args := []string{"run", "--format", "json"}
-	if req.scoped() {
+	// Keep the process tree cancellable, including the native MCP clients.
+	// --standalone does not change the CLI's home or its skill discovery.
+	if req.scoped() || req.nativeGroup() {
 		args = append(args, "--standalone")
-	} else {
+	}
+	if !req.scoped() && (!req.nativeGroup() || req.NativeMode == config.NativeFull) {
 		args = append(args, "--auto")
 	}
 	if strings.TrimSpace(req.ThreadID) != "" {
@@ -189,7 +197,9 @@ func (a *OpenCodeAdapter) buildArgs(req TurnRequest) []string {
 				args = append(args, "--file", p)
 			}
 		}
-		args = append(args, cfg.ExtraArgs...)
+		if !req.nativeGroup() {
+			args = append(args, cfg.ExtraArgs...)
+		}
 	}
 	return args
 }
@@ -265,16 +275,18 @@ func (a *OpenCodeAdapter) buildEnv(req TurnRequest) (string, map[string]string, 
 }
 
 func (a *OpenCodeAdapter) RunOneShot(ctx context.Context, req TurnRequest, emit EventFunc) (*TurnResult, error) {
-	if req.NativeMode != "" {
+	if req.NativeMode != "" && !req.nativeGroup() {
 		return nil, errors.New("当前引擎不支持本机原生群模式")
 	}
 	cfg := a.getConfig()
-	if req.scoped() && req.draftRoot == "" {
+	if (req.scoped() || req.nativeGroup()) && req.draftRoot == "" {
 		// V1 and V2 have different permission semantics. Never run a scoped
 		// turn when the binary cannot interpret the V2 default-deny policy.
 		if st := openCodeVersion(ctx, cfg.Binary); !st.Available {
 			return nil, errors.New(st.Error)
 		}
+	}
+	if req.scoped() && req.draftRoot == "" {
 		req.TrustedGroup = false
 		req.ReadOnlyMCP = nil
 		stop, err := req.guardScopedTools("")
@@ -354,6 +366,9 @@ func mergeOpenCodeQuestionDeny(existing string) string {
 	if strings.TrimSpace(existing) != "" {
 		_ = json.Unmarshal([]byte(existing), &perms)
 	}
+	if perms == nil {
+		perms = map[string]any{}
+	}
 	perms["question"] = "deny"
 	b, err := json.Marshal(perms)
 	if err != nil {
@@ -374,14 +389,12 @@ func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*
 		if json.Unmarshal(trimmed, &evt) != nil {
 			return false
 		}
-		if sid, ok := evt["sessionID"].(string); ok && sid != "" {
-			res.ThreadID = sid
-		}
 		part, _ := evt["part"].(map[string]any)
-		if part != nil {
-			if sid, ok := part["sessionID"].(string); ok && sid != "" {
-				res.ThreadID = sid
-			}
+		sid, _ := evt["sessionID"].(string)
+		partID, _ := part["sessionID"].(string)
+		if !res.bindThread(sid, initialSessionID) || !res.bindThread(partID, initialSessionID) {
+			explicitErr = errSessionMismatch
+			return true
 		}
 		kind, _ := evt["type"].(string)
 		switch kind {
@@ -446,6 +459,9 @@ func parseOpenCodeJSONL(r io.Reader, initialSessionID string, emit EventFunc) (*
 	})
 	if err != nil {
 		return res, err
+	}
+	if explicitErr == errSessionMismatch {
+		return nil, explicitErr
 	}
 	if len(textParts) > 0 {
 		res.Answer = strings.TrimSpace(strings.Join(textParts, "\n\n"))

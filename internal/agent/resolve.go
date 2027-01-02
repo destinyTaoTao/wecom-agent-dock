@@ -11,13 +11,32 @@ import (
 
 var (
 	reCmdDirectExe  = regexp.MustCompile(`"%dp0%\\([^"]+\.exe)"\s+%\*`)
-	reCmdNodeScript = regexp.MustCompile(`"%_prog%"\s+"%dp0%\\([^"]+\.(?:js|mjs|cjs))"\s+%\*`)
+	reCmdNodeScript = regexp.MustCompile(`"%_prog%"\s+"%dp0%\\([^"]+(?:\.(?:js|mjs|cjs)|\\codebuddy))"\s+%\*`)
 )
+
+// A node.cmd shim can precede the real runtime on PATH. Resolve the executable
+// directly so help probes and actual turns use the same shell-free invocation.
+func nodeExecutable() (string, error) {
+	if runtime.GOOS == "windows" {
+		return exec.LookPath("node.exe")
+	}
+	return exec.LookPath("node")
+}
 
 // ResolveCommand resolves a CLI binary and, on Windows, unwraps npm .cmd shims
 // directly to their underlying .exe or [node.exe, script.js] to avoid cmd.exe
 // quoting bugs, 8191-char command line limits, and orphan child processes.
 func ResolveCommand(binary string) (exe string, prefixArgs []string, err error) {
+	// A desktop bundle may provide a Node entry point without a PATH shim.
+	if filepath.IsAbs(binary) && strings.EqualFold(filepath.Ext(binary), ".cjs") {
+		if info, err := os.Stat(binary); err != nil {
+			return "", nil, err
+		} else if !info.Mode().IsRegular() {
+			return "", nil, os.ErrInvalid
+		}
+		node, err := nodeExecutable()
+		return node, []string{binary}, err
+	}
 	path, err := exec.LookPath(binary)
 	if err != nil {
 		return "", nil, err
@@ -47,7 +66,7 @@ func ResolveCommand(binary string) (exe string, prefixArgs []string, err error) 
 		if info, statErr := os.Stat(script); statErr == nil && !info.IsDir() {
 			nodeBin := filepath.Join(dir, "node.exe")
 			if _, statErr := os.Stat(nodeBin); statErr != nil {
-				if looked, lookErr := exec.LookPath("node"); lookErr == nil {
+				if looked, lookErr := nodeExecutable(); lookErr == nil {
 					nodeBin = looked
 				} else {
 					return path, nil, nil

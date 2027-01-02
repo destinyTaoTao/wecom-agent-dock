@@ -157,8 +157,8 @@ func (w *setupWizard) afterSave(path, state string, run func(action, state strin
 }
 
 type localSchedulerStatus struct {
-	Active int `json:"active_global"`
-	Queued int `json:"queued_global"`
+	Active *int `json:"active_global"`
+	Queued *int `json:"queued_global"`
 }
 
 type localStatusResponse struct {
@@ -322,10 +322,10 @@ func probeStatus(ctx context.Context, path string, cfg *config.Config) managerSn
 	}
 	var out strings.Builder
 	var active, queued int
-	hasCounts := state.Scheduler != nil
+	hasCounts := state.Scheduler != nil && state.Scheduler.Active != nil && state.Scheduler.Queued != nil
 	if hasCounts {
-		active = state.Scheduler.Active
-		queued = state.Scheduler.Queued
+		active = *state.Scheduler.Active
+		queued = *state.Scheduler.Queued
 		fmt.Fprintf(&out, "运行中 · 企微在线 %d/%d · 执行 %d · 排队 %d", online, len(state.Bots), active, queued)
 	} else {
 		fmt.Fprintf(&out, "运行中 · 企微在线 %d/%d · 任务数未确认", online, len(state.Bots))

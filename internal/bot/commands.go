@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"crypto/subtle"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -763,8 +762,10 @@ func (b *Bot) handleToggleCommand(msg *wecom.IncomingMessage, enable bool) strin
 		return "操作失败：" + err.Error()
 	}
 	mode := b.config().NativeGroupMode()
-	if enable && msg.ChatType == "group" && mode != "" && !b.engine.Capabilities(b.effectiveAgent(g, msg.BotName)).SupportsNativeGroup {
-		return "当前引擎不支持原生群模式，请先用 /agent 切换。"
+	if enable && msg.ChatType == "group" {
+		if issue := b.engine.Capabilities(b.effectiveAgent(g, msg.BotName)).GroupIssue(mode); issue != "" {
+			return issue + "，请先用 /agent 切换。"
+		}
 	}
 	g.Enabled = enable
 	if !enable {
@@ -856,8 +857,14 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 	trimmedArg := strings.TrimSpace(arg)
 
 	room := b.room(msg.ChatID)
+	ctx, finish := room.trackPin(ctx, msg)
+	defer finish()
 	room.mu.Lock()
-	if ctx.Err() != nil || !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
+	if ctx.Err() != nil {
+		room.mu.Unlock()
+		return faqCancelledReply
+	}
+	if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
 		room.mu.Unlock()
 		return "🔒 使用权限已变更，未执行指令。"
 	}
@@ -868,10 +875,6 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 		return "操作失败：" + err.Error()
 	}
 	capturedGroup := cloneGroup(g0)
-	var capturedEpoch int64
-	if capturedGroup != nil {
-		capturedEpoch = capturedGroup.Epoch
-	}
 
 	if strings.TrimSpace(msg.QuoteText) != "" {
 		conclusion = stripReplyDecorations(msg.QuoteText)
@@ -880,7 +883,7 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 			manualSummary = true
 		}
 		if recent, err := b.store.ListRecentRepliesInChat(msg.ChatID, time.Now().AddDate(0, 0, -30), 50); err == nil && len(recent) > 0 {
-			if idx := uniqueQuote(recent, msg.QuoteText); idx >= 0 {
+			if idx := uniqueQuote(recent, msg.QuoteText, b.normalizePinQuoteText); idx >= 0 {
 				matched := recent[idx]
 				matchedCode := ""
 				if len(matched.StreamID) >= 10 && reviewCode.MatchString(matched.StreamID[:10]) {
@@ -903,11 +906,7 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 					extraNote = "原历史记录已截断，仅按所引用的片段保存（未占用原回答复盘编号）。"
 				case normQuote != "" && strings.Contains(normAns, normQuote):
 					partialQuote = true
-					if matchedCode != "" {
-						extraNote = fmt.Sprintf("仅收录所引用的片段（未占用原回答复盘编号，仍可用 /review pin %s 收录完整回答）。", matchedCode)
-					} else {
-						extraNote = "仅收录所引用的片段（未占用原回答复盘编号，仍可用 /review pin <id> 收录完整回答）。"
-					}
+					extraNote = "仅收录所引用的片段。如需收录全文，请引用完整回答发送 /pin。"
 				}
 			}
 		}
@@ -941,67 +940,10 @@ func (b *Bot) handlePinCommand(ctx context.Context, msg *wecom.IncomingMessage, 
 	}
 	room.mu.Unlock()
 
-	conclusion, sumOutcome, sumErr := b.maybeSummarizeFAQ(ctx, msg, cfg, capturedGroup, question, conclusion, manualSummary)
-	var snapshot string
-	if sumErr == nil {
-		snapshot, _ = b.faqSnapshotTag(ctx, cfg, capturedGroup)
-	}
-	if b.pinPreCommitHook != nil {
-		b.pinPreCommitHook()
-	}
-
-	room.mu.Lock()
-	defer room.mu.Unlock()
-	if !b.IsAdmin(msg.UserID) || !b.allowBotUser(msg.BotName, msg.UserID) {
-		return "🔒 使用权限已变更，未执行指令。"
-	}
-	curGroup, err := b.store.GetGroup(msg.ChatID)
-	if err != nil {
-		return "操作失败：" + err.Error()
-	}
-	if capturedGroup == nil {
-		if curGroup != nil {
-			return faqWorkspaceChanged
-		}
-	} else if curGroup == nil || curGroup.Epoch != capturedEpoch || curGroup.Enabled != capturedGroup.Enabled || !samePinWorkspace(curGroup, capturedGroup) {
-		return faqWorkspaceChanged
-	}
-	if errors.Is(sumErr, context.Canceled) || ctx.Err() != nil {
-		return faqCancelledReply
-	}
-
-	g := curGroup
-	if g == nil {
-		g, err = b.ensureGroupRecord(msg.ChatID, msg.BotName)
-		if err != nil {
-			return "操作失败：" + err.Error()
-		}
-	}
-	env := strings.ToUpper(strings.TrimSpace(g.DefaultEnv))
-	if snapshot == "" {
-		if names := bindingNames(contextRevision(b.config(), g, "").Projects); len(names) > 0 {
-			snapshot = b.replyText(strings.Join(names, "、"), false)
-		}
-	}
-	num, err := b.commitFAQ(msg, g, question, conclusion, code, snapshot, env)
-	if err != nil {
-		if errors.Is(err, workspace.ErrAlreadyPinned) {
-			return faqAlreadyPinned
-		}
-		return "保存 FAQ.md 失败：" + err.Error()
-	}
-	modeTag := ""
-	switch {
-	case partialQuote:
-		modeTag = "仅收录引用片段"
-	case manualSummary:
-		modeTag = "手写结论"
-	case sumOutcome == faqSummarized:
-		modeTag = "已提炼紧凑摘要"
-	case sumOutcome == faqFallbackOriginal:
-		modeTag = "摘要未完成，已回退保存原文"
-	}
-	return b.formatFAQPinReceipt(num, conclusion, modeTag, extraNote, snapshot, env)
+	return b.saveFAQ(ctx, msg, cfg, capturedGroup, faqPin{
+		question: question, conclusion: conclusion, code: code, manual: manualSummary,
+		partial: partialQuote, note: extraNote,
+	})
 }
 
 func (b *Bot) handleFAQCommand(msg *wecom.IncomingMessage, arg string, isAdmin bool) string {
@@ -1454,8 +1396,12 @@ func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin 
 	target := strings.TrimSpace(arg)
 	room := b.room(msg.ChatID)
 	if target == "" {
+		pinStopped := room.cancelPins(msg.UserID)
 		n := b.sched.CancelUser(msg.ChatID, msg.UserID) + room.cancelSync(msg.UserID)
 		b.engine.EvictUser(msg.ChatID, msg.UserID)
+		if pinStopped {
+			return "⏹️ 已请求停止你的任务，包括本次 FAQ 收录。"
+		}
 		if n == 0 {
 			return "你当前没有正在执行或排队的任务。"
 		}
@@ -1468,16 +1414,24 @@ func (b *Bot) handleStopCommand(msg *wecom.IncomingMessage, arg string, isAdmin 
 		return "私聊中请直接发送 `/stop` 停止自己的任务。管理群任务请在目标群中操作。"
 	}
 	if strings.EqualFold(target, "all") {
+		pinStopped := room.cancelPins("")
 		n := b.sched.CancelChat(msg.ChatID) + room.cancelSync("")
 		b.engine.EvictChat(msg.ChatID)
+		if pinStopped {
+			return "⏹️ 已请求停止本群全部任务，包括 FAQ 收录。"
+		}
 		return fmt.Sprintf("⏹️ 已请求停止本群全部 %d 个在途或排队任务。", n)
 	}
 	target, problem := b.groupMemberTarget(msg.ChatID, target)
 	if problem != "" {
 		return problem
 	}
+	pinStopped := room.cancelPins(target)
 	n := b.sched.CancelUser(msg.ChatID, target) + room.cancelSync(target)
 	b.engine.EvictUser(msg.ChatID, target)
+	if pinStopped {
+		return "⏹️ 已请求停止该成员的任务，包括 FAQ 收录。"
+	}
 	return fmt.Sprintf("⏹️ 已请求停止 `%s` 的 %d 个任务。", target, n)
 }
 
@@ -1552,9 +1506,6 @@ func (b *Bot) handleStatusCommand(ctx context.Context, msg *wecom.IncomingMessag
 	mode := cfg.NativeGroupMode()
 	if mode != "" && msg.ChatType == "group" {
 		out.WriteString("- ⚠️ " + mode.Notice() + "\n")
-		if !b.engine.Capabilities(effAgent).SupportsNativeGroup {
-			out.WriteString("- 当前引擎不支持原生群模式，请管理员用 /agent 切换。\n")
-		}
 	} else if isAdmin && msg.ChatType == "group" {
 		label := "严格只读隔离"
 		if cfg.IsTrustedGroupMode() {
@@ -1563,6 +1514,11 @@ func (b *Bot) handleStatusCommand(ctx context.Context, msg *wecom.IncomingMessag
 		out.WriteString("- 群安全模式：" + label + "\n")
 	} else if !isAdmin && msg.ChatType != "group" {
 		out.WriteString("- 私聊权限模式：受限\n")
+	}
+	if msg.ChatType == "group" {
+		if issue := b.engine.Capabilities(effAgent).GroupIssue(mode); issue != "" {
+			out.WriteString("- " + issue + "，请管理员用 /agent 切换。\n")
+		}
 	}
 	if isAdmin && msg.ChatType != "group" {
 		out.WriteString(fmt.Sprintf("- 工作目录：`%s`\n", b.resolveGroupWorkDir(g)))

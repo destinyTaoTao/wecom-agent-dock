@@ -59,6 +59,7 @@ func (c *Config) validateAccess() error {
 		".gcloud", ".aliyun", ".tencentcloud", ".terraform.d", ".helm", ".m2", ".gradle", ".cargo",
 		".netrc", ".git-credentials", ".password-store", ".1password",
 		".cursor", ".windsurf", ".gemini", ".opencode",
+		".pi", ".dsh", ".codebuddy", ".workbuddy", ".zcode",
 		".wecom-agent-dock", ".wecom-agent-bot",
 	}
 	dataDirBase := ""

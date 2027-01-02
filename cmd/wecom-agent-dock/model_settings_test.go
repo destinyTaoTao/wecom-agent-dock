@@ -13,6 +13,29 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/testcli"
 )
 
+func TestModelSettingsRespectAdapterLimits(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.GroupMode = "restricted"
+	w := &setupWizard{}
+	if w.modelLabel(cfg, "agents.pi.model") != "CLI 默认" || w.modelLabel(cfg, "agents.codex.model") != "受控会话默认" {
+		t.Error("native-only profiles must not advertise a controlled session")
+	}
+	raw := []byte("group_mode: restricted\n")
+	for _, key := range []string{"agents.pi.binary", "agents.pi.env", "agents.zcode.model", "agents.opencode.effort", "agents.unknown.model"} {
+		if _, err := settingValue(cfg, key, "high"); err == nil {
+			t.Error("config set accepted", key)
+		}
+		if _, err := editConfigYAML(raw, map[string]any{key: "high"}); err == nil {
+			t.Error("YAML editor accepted", key)
+		}
+	}
+	for key, value := range map[string]string{"agents.pi.model": "vendor/small", "agents.pi.effort": "high", "agents.dsh.model": "vendor/model", "agents.workbuddy.effort": "low"} {
+		if v, err := settingValue(cfg, key, value); err != nil || v != value {
+			t.Error("config set rejected", key)
+		}
+	}
+}
+
 func TestWizardRetriesEachFieldAndKeepsAgentSettings(t *testing.T) {
 	home := t.TempDir()
 	testcli.Isolate(t, home)
@@ -313,5 +336,42 @@ func TestClaudeProviderSettingsRequireExplicitOptIn(t *testing.T) {
 	}
 	if c, e := config.Load(path); e != nil || c.Agents.Claude.UseModelSettings {
 		t.Fatal("cannot turn provider settings off")
+	}
+}
+
+func TestNativeModelSettingsRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	testcli.Isolate(t, home)
+	for _, tc := range []struct{ name, model, effort string }{
+		{"pi", "fixture/pi", "off"}, {"workbuddy", "fixture/model", "minimal"}, {"dsh", "fixture/deepseek-flash", "high"}, {"zcode", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.GroupMode = "native-full"
+			cfg.DefaultAgent = tc.name
+			w, _ := newTestWizard(t, wizardLines(tc.model, tc.effort))
+			if err := w.setupProfile(cfg); err != nil {
+				t.Fatal(err)
+			}
+			got := cfg.Agents.NativeCLI(tc.name)
+			if got.Model != tc.model || got.Effort != tc.effort {
+				t.Fatalf("profile %+v", got)
+			}
+			if tc.name == "zcode" {
+				if err := config.ValidateModel(tc.name, "other", ""); err == nil {
+					t.Fatal("accepted unusable model")
+				}
+				return
+			}
+			path, raw := editFixture(t)
+			prefix := "agents." + tc.name + "."
+			if err := editConfigFile(path, raw, map[string]any{prefix + "model": tc.model, prefix + "effort": tc.effort}); err != nil {
+				t.Fatal(err)
+			}
+			round, err := config.Load(path)
+			if err != nil || currentSetting(round, prefix+"model") != tc.model || currentSetting(round, prefix+"effort") != tc.effort {
+				t.Fatal("profile not preserved", err)
+			}
+		})
 	}
 }

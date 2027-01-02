@@ -284,7 +284,7 @@ func (b *Bot) findRelatedGroupQA(chatID, userID, text, quoteText string) string 
 	if hasQuote {
 		recentQuote, err := b.store.ListRecentRepliesInChat(chatID, now.Add(-30*time.Minute), 12)
 		if err == nil && len(recentQuote) > 0 {
-			if idx := uniqueQuote(recentQuote, quoteText); idx >= 0 {
+			if idx := uniqueQuote(recentQuote, quoteText, normalizeQuote); idx >= 0 {
 				r := recentQuote[idx]
 				var parts []string
 				if r.Question != "" {
@@ -392,11 +392,12 @@ func extractBusinessRefs(text string) []string {
 
 // Quoting a common paragraph is not enough to attribute another person's
 // question. Compare the entire available fragment, not just its first line.
-func uniqueQuote(recent []*store.RecentReply, text string) int {
-	normalize := func(s string) string {
-		s = strings.ReplaceAll(stripReplyDecorations(s), "**", "")
-		return strings.ToLower(strings.Join(strings.Fields(s), " "))
-	}
+func normalizeQuote(s string) string {
+	s = strings.ReplaceAll(stripReplyDecorations(s), "**", "")
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func uniqueQuote(recent []*store.RecentReply, text string, normalize func(string) string) int {
 	meaningful := func(s string) bool {
 		n := 0
 		for _, r := range s {
@@ -486,9 +487,9 @@ func (b *Bot) watchAccess(parent context.Context, valid func() bool) (context.Co
 
 // Keep active-turn cancellation, answer recovery and CLI session reuse on
 // the same data policy. Display permissions are checked anew on each reply.
-func dataPolicy(cfg *config.Config, engine string) []any {
+func dataPolicy(cfg *config.Config, engine string, scoped bool) []any {
 	return []any{
-		agent.ExecutionPolicy(cfg.Agents, engine),
+		agent.ExecutionPolicy(cfg.Agents, engine, scoped),
 		cfg.ProjectRoot, cfg.Repos, cfg.RepoPatterns,
 		cfg.GroupMode, cfg.WorkOnlyEnabled(),
 		cfg.ReadOnlyMCP, cfg.TrustedQueries, cfg.TrustedLarkDocsAs, cfg.TrustedLarkTables,

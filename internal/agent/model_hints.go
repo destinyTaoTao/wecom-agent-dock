@@ -102,6 +102,35 @@ func LocalModelHints(cfg *config.Config, name string) ModelHints {
 				add(settings.Env.Fable)
 			}
 		}
+	case "pi":
+		for _, loc := range locations(".pi/agent", "PI_CODING_AGENT_DIR", cfg.Agents.Pi.Env) {
+			source = loc.label + "/models.json"
+			var catalog struct {
+				Providers map[string]struct{ Models []struct{ ID string } }
+			}
+			if json.Unmarshal(readModelFile(filepath.Join(loc.dir, "models.json")), &catalog) == nil {
+				var ids []string
+				for provider, p := range catalog.Providers {
+					for _, m := range p.Models {
+						if m.ID != "" {
+							ids = append(ids, provider+"/"+m.ID)
+						}
+					}
+				}
+				slices.Sort(ids)
+				for _, id := range ids {
+					add(id)
+				}
+			}
+		}
+	case "workbuddy":
+		source = "~/.codebuddy/models.json"
+		var catalog struct{ Models []struct{ ID string } }
+		if json.Unmarshal(readModelFile(filepath.Join(home, ".codebuddy", "models.json")), &catalog) == nil {
+			for _, m := range catalog.Models {
+				add(m.ID)
+			}
+		}
 	case "opencode":
 		dir := os.Getenv("XDG_CONFIG_HOME")
 		source = "XDG_CONFIG_HOME/opencode/opencode.json"

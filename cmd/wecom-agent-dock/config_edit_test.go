@@ -91,11 +91,12 @@ func TestEditConfigFileRejectsUnsafeWrites(t *testing.T) {
 
 func TestEditConfigFileAddsSyncAndHonorsBotOverrides(t *testing.T) {
 	path, raw := editFixture(t)
-	raw = bytes.Replace(raw[:bytes.Index(raw, []byte("sync:"))], []byte("    credentials_file:"), []byte("    default_agent: opencode\r\n    credentials_file:"), 1)
+	raw = bytes.Replace(raw[:bytes.Index(raw, []byte("sync:"))], []byte("    credentials_file:"), []byte("    default_agent: pi\r\n    credentials_file:"), 1)
+	raw = append(raw, []byte("group_mode: native-full\r\n")...)
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := editConfigFile(path, raw, map[string]any{"group_mode": "native-full"}); err == nil {
+	if err := editConfigFile(path, raw, map[string]any{"group_mode": "restricted"}); err == nil {
 		t.Fatal("ignored an incompatible bot-level agent")
 	}
 	if err := editConfigFile(path, raw, map[string]any{"sync.ttl_minutes": 11}); err != nil {

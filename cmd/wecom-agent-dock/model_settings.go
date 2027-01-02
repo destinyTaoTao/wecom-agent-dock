@@ -14,7 +14,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var profileAgents = []string{"codex", "claude", "opencode"}
+var profileAgents = agent.BuiltinNames()
+
+var modelKeys = func() []string {
+	var keys []string
+	for _, name := range profileAgents {
+		if !config.SupportsModelOverride(name) {
+			continue
+		}
+		prefix := "agents." + name + "."
+		keys = append(keys, prefix+"model")
+		if len(config.EffortLevels(name)) > 0 {
+			keys = append(keys, prefix+"effort")
+		}
+	}
+	return keys
+}()
 
 func currentSetting(c *config.Config, key string) any {
 	switch key {
@@ -49,6 +64,16 @@ func currentSetting(c *config.Config, key string) any {
 	case "access.wecom_cli":
 		return c.Access.WeComCLI
 	}
+	if name, field, ok := strings.Cut(strings.TrimPrefix(key, "agents."), "."); ok {
+		if cli := c.Agents.NativeCLI(name); cli != nil {
+			switch field {
+			case "model":
+				return cli.Model
+			case "effort":
+				return cli.Effort
+			}
+		}
+	}
 	return nil
 }
 
@@ -75,7 +100,8 @@ func (w *setupWizard) modelLabel(c *config.Config, key string) string {
 	}
 	s, _ := currentSetting(c, key).(string)
 	if s == "" {
-		if c.NativeGroupMode() == "" {
+		name, _, _ := strings.Cut(strings.TrimPrefix(key, "agents."), ".")
+		if c.NativeGroupMode() == "" && c.Agents.NativeCLI(name) == nil {
 			return "受控会话默认"
 		}
 		return "CLI 默认"
@@ -88,6 +114,10 @@ func (w *setupWizard) modelLabel(c *config.Config, key string) string {
 
 func (w *setupWizard) profileSummary(cfg *config.Config) {
 	for _, name := range profileAgents {
+		if !config.SupportsModelOverride(name) {
+			fmt.Fprintf(w.out, "  %-13s 使用本机 CLI 设置\n", name)
+			continue
+		}
 		key := "agents." + name + "."
 		fmt.Fprintf(w.out, "  %-13s 模型 %s", name, w.modelLabel(cfg, key+"model"))
 		if len(config.EffortLevels(name)) > 0 {
@@ -114,7 +144,7 @@ func modelSetting(key, s string) (string, error) {
 	}
 	if field == "effort" {
 		s = strings.ToLower(s)
-		return s, config.ValidateModel(name, "", s)
+		return s, config.ValidateEffort(name, s)
 	}
 	return s, config.ValidateModel(name, s, "")
 }
@@ -137,6 +167,8 @@ func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.M
 			options = append(options, fmt.Sprintf("%d. %s", i+1, level))
 		}
 		label = "思考强度 " + strings.Join(options, " / ")
+	} else if name == "dsh" {
+		label = "模型 provider/model（指定推理强度时需同时指定模型）"
 	} else if name == "opencode" {
 		label = "模型 provider/model 或 provider/model#variant（按供应商选择变体，无独立思考强度）"
 	}
@@ -192,6 +224,10 @@ func (w *setupWizard) promptProfile(c *config.Config, name string) (map[string]a
 }
 
 func (w *setupWizard) readProfile(c *config.Config, name string, initial bool) (map[string]any, error) {
+	if !config.SupportsModelOverride(name) {
+		fmt.Fprintln(w.out, "该引擎使用本机 CLI 的模型和推理设置。")
+		return nil, nil
+	}
 	fmt.Fprintln(w.out, "回车保留当前设置，default 清除此项覆盖。输入 back 返回上一步。候选仅供参考，模型权限与强度由供应商决定。")
 	if c.NativeGroupMode() == "" {
 		switch name {
@@ -244,7 +280,7 @@ func (w *setupWizard) readProfile(c *config.Config, name string, initial bool) (
 
 func (w *setupWizard) setupProfile(c *config.Config) error {
 	values, err := w.readProfile(c, c.DefaultAgent, true)
-	if err != nil {
+	if err != nil || len(values) == 0 {
 		return err
 	}
 	switch c.DefaultAgent {
@@ -259,6 +295,12 @@ func (w *setupWizard) setupProfile(c *config.Config) error {
 		}
 	case "opencode":
 		c.Agents.OpenCode.Model = values["agents.opencode.model"].(string)
+	default:
+		if cli := c.Agents.NativeCLI(c.DefaultAgent); cli != nil {
+			prefix := "agents." + c.DefaultAgent + "."
+			cli.Model = values[prefix+"model"].(string)
+			cli.Effort = values[prefix+"effort"].(string)
+		}
 	}
 	return nil
 }

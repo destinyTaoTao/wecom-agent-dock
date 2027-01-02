@@ -1230,64 +1230,32 @@ function Test-WeComAgentDockScheduledBackgroundProcess {
         $Task,
         [hashtable]$ParentMap = @{}
     )
-    $taskRunning = ($null -ne $Task) -and ([string]$Task.State -eq 'Running')
-    $visited = @{}
-    $cur = $Target.Process
-    $hasHeadlessConhost = $false
-    $hasNonInteractiveRunPs = $false
+    # Only the installed headless action and its direct PowerShell child
+    # identify a background instance. A missing ancestor is not evidence.
+    $keep = [pscustomobject]@{ IsScheduledBackground = $false; Kind = 'Foreground'; Reason = '无法确认进程由后台登录计划任务启动' }
+    if ($null -eq $Task -or $Task.State -ne 'Running' -or @($Task.Actions).Count -ne 1) { return $keep }
+    $action = $Task.Actions[0]
+    if (-not (Test-IsConhostName -Executable $action.Execute)) { return $keep }
+    $expected = Split-WindowsCommandLine -CommandLine $action.Arguments
+    if ($expected.Count -lt 3 -or $expected[0] -ine '--headless' -or
+        -not (Test-IsPowerShellHostName -Executable $expected[1])) { return $keep }
 
-    while ($null -ne $cur -and $null -ne $cur.ParentProcessId) {
-        $pidCur = [int]$cur.ProcessId
-        if ($visited.ContainsKey($pidCur)) { break }
-        $visited[$pidCur] = $true
-        $ppid = [int]$cur.ParentProcessId
-        if (-not $ParentMap.ContainsKey($ppid)) { break }
-        $parent = $ParentMap[$ppid]
-        if (-not (Test-ParentCreatedBeforeOrWithChild -ParentCreation $parent.CreationDate -ChildCreation $cur.CreationDate)) {
-            break
+    $child = $Target.Process
+    foreach ($offset in @(2, 0)) {
+        if ($null -eq $child.ParentProcessId) { return $keep }
+        $parent = $ParentMap[[int]$child.ParentProcessId]
+        if ($null -eq $parent -or -not $parent.CreationDate -or -not $child.CreationDate -or
+            -not (Test-ParentCreatedBeforeOrWithChild -ParentCreation $parent.CreationDate -ChildCreation $child.CreationDate)) { return $keep }
+        $exe = if ($offset -eq 2) { $expected[1] } else { $action.Execute }
+        if ($parent.Name -ine [System.IO.Path]::GetFileName($exe)) { return $keep }
+        $tokens = Split-WindowsCommandLine -CommandLine ([string]$parent.CommandLine)
+        if ($tokens.Count -ne ($expected.Count - $offset + 1)) { return $keep }
+        for ($i = 1; $i -lt $tokens.Count; $i++) {
+            if ($tokens[$i] -ine $expected[$offset + $i - 1]) { return $keep }
         }
-        $pName = [string]$parent.Name
-        $pTokens = Split-WindowsCommandLine -CommandLine ([string]$parent.CommandLine)
-        if (Test-IsPowerShellHostName -Executable $pName) {
-            foreach ($tok in $pTokens) {
-                if ($tok -imatch '^-InteractiveStart(?::\$?true)?$' -or $tok -imatch '^-SetupOnly(?::\$?true)?$') {
-                    return [pscustomobject]@{ IsScheduledBackground = $false; Kind = 'Foreground'; Reason = '由前台交互脚本（-InteractiveStart）启动' }
-                }
-            }
-            $workDir = Get-RunScriptWorkDirFromCommandLine -CommandLine ([string]$parent.CommandLine)
-            if (-not [string]::IsNullOrWhiteSpace($workDir)) {
-                foreach ($tok in $pTokens) {
-                    if ($tok -imatch '^-(?:NonInteractive|noni)$') {
-                        $hasNonInteractiveRunPs = $true
-                    }
-                }
-            }
-        } elseif (Test-IsConhostName -Executable $pName) {
-            foreach ($tok in $pTokens) {
-                if ($tok -ieq '--headless') {
-                    $hasHeadlessConhost = $true
-                }
-            }
-        }
-        $cur = $parent
+        $child = $parent
     }
-
-    if (-not $taskRunning) {
-        return [pscustomobject]@{ IsScheduledBackground = $false; Kind = 'Foreground'; Reason = '登录计划任务当前未在后台运行' }
-    }
-    if ($hasHeadlessConhost -or $hasNonInteractiveRunPs) {
-        return [pscustomobject]@{ IsScheduledBackground = $true; Kind = 'ScheduledBackground'; Reason = '' }
-    }
-    $directParentId = $Target.Process.ParentProcessId
-    if ($null -eq $directParentId -or -not $ParentMap.ContainsKey([int]$directParentId)) {
-        return [pscustomobject]@{ IsScheduledBackground = $true; Kind = 'ScheduledBackground'; Reason = '' }
-    }
-    $directParent = $ParentMap[[int]$directParentId]
-    if ((Test-IsPowerShellHostName -Executable ([string]$directParent.Name)) -and
-        (-not [string]::IsNullOrWhiteSpace((Get-RunScriptWorkDirFromCommandLine -CommandLine ([string]$directParent.CommandLine))))) {
-        return [pscustomobject]@{ IsScheduledBackground = $true; Kind = 'ScheduledBackground'; Reason = '' }
-    }
-    return [pscustomobject]@{ IsScheduledBackground = $false; Kind = 'Foreground'; Reason = '无法确认进程由后台登录计划任务启动' }
+    return [pscustomobject]@{ IsScheduledBackground = $true; Kind = 'ScheduledBackground'; Reason = '' }
 }
 
 function Invoke-WeComAgentDockAutostartCore {
@@ -1555,10 +1523,10 @@ function Invoke-WeComAgentDockAutostartCore {
             }
 
             if ($stoppedBgPids.Count -gt 0 -or $taskStopCalled) {
-                $stdout.Add("已停止后台登录自启实例（任务 $TaskName" + ($(if ($stoppedBgPids.Count -gt 0) { "，PID $($stoppedBgPids -join ', ')" } else { '' })) + "）。")
+                $stdout.Add("已停止登录计划任务（任务 $TaskName" + ($(if ($stoppedBgPids.Count -gt 0) { "，PID $($stoppedBgPids -join ', ')" } else { '' })) + "）。")
             }
             if ($preservedForegroundPids.Count -gt 0) {
-                $stdout.Add("提示：检测到手动前台运行的实例（PID $($preservedForegroundPids -join ', ')）并非由登录任务在后台拉起，已保留该前台进程不予停止。")
+                $stdout.Add("提示：已保留手动启动或来源未确认的进程（PID $($preservedForegroundPids -join ', ')）。")
             }
         }
 

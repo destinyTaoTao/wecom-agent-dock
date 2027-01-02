@@ -29,7 +29,7 @@ import (
 // A wrapper may print arbitrary text, including configuration, to --version.
 // Keep only a recognizable version number in the interactive report.
 var (
-	cliVersion        = regexp.MustCompile(`(?i)^(?:codex-cli |claude |opencode )?v?([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?:\s|$)`)
+	cliVersion        = regexp.MustCompile(`(?i)^(?:codex-cli |claude |opencode |pi |dsh |codebuddy |zcode )?v?([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}(?:-rc\.[0-9]{1,5})?)(?:\s|$)`)
 	gitVersionPattern = regexp.MustCompile(`(?i)\bgit version ([0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9a-z._-]{1,24})?)`)
 )
 
@@ -469,7 +469,7 @@ func runSmokeChecks(ctx context.Context, out io.Writer, cfgPath string, cfg *con
 	case statusProbe.Matched:
 		smoke.InstanceRunning = true
 		syncState := inspectRunningConfigSync(cfgPath, cfg, statusProbe.State)
-		verified := syncState.Verified()
+		verified := syncState.Verified() && !cfg.BotCredentialsFromEnv
 		smoke.ConfigSynced = verified
 		if !verified {
 			smoke.WeComSkipped = true
@@ -493,6 +493,8 @@ func runSmokeChecks(ctx context.Context, out io.Writer, cfgPath string, cfg *con
 					msg = "当前旧连接在线，但磁盘凭据或需重启配置尚未生效（未执行新握手；请确认空闲后重启再验收）。"
 				case syncState.BotsChanged:
 					msg = "当前旧连接在线，但机器人列表有变更尚未重启生效（未执行新握手；请确认空闲后重启再验收）。"
+				case cfg.BotCredentialsFromEnv && !syncState.ConfigChanged:
+					msg = "当前连接在线。配置中有凭据来自环境变量，文件版本一致也无法核实运行实例的变量值，未重复握手。请在实例停用后运行 check -smoke 验证当前环境。"
 				default:
 					msg = "当前旧连接在线，但磁盘配置文件有变更尚未重载或重启生效（未执行新握手；请先发 /reload 或空闲重启后再验收）。"
 				}
@@ -589,7 +591,7 @@ func runSmokeChecks(ctx context.Context, out io.Writer, cfgPath string, cfg *con
 	plannedCalls := 0
 	planParts := make([]string, 0, len(targets))
 	for _, t := range targets {
-		if defaults[t.agentName] {
+		if defaults[t.agentName] && eng.Capabilities(t.agentName).SupportsDraft {
 			plannedCalls++
 		}
 		planParts = append(planParts, fmt.Sprintf("%s (机器人 %s)", t.agentName, formatBotRefs(t.bots)))
@@ -605,6 +607,13 @@ func runSmokeChecks(ctx context.Context, out io.Writer, cfgPath string, cfg *con
 			item := checkAgentSmoke{Agent: t.agentName, Bots: slices.Clone(t.bots), OK: false, Summary: msg}
 			smoke.Agents = append(smoke.Agents, item)
 			fmt.Fprintf(out, "[FAIL] 模型冒烟 (%s · 机器人 %s): %s\n", t.agentName, refs, msg)
+			agentOK = false
+			continue
+		}
+		if !eng.Capabilities(t.agentName).SupportsDraft {
+			msg := "该引擎没有隔离的无工具模式，已跳过模型调用。请在授权的测试会话中验证。"
+			smoke.Agents = append(smoke.Agents, checkAgentSmoke{Agent: t.agentName, Bots: slices.Clone(t.bots), Summary: msg})
+			fmt.Fprintf(out, "[WARN] 模型冒烟 (%s · 机器人 %s) %s\n", t.agentName, refs, msg)
 			agentOK = false
 			continue
 		}
@@ -630,25 +639,15 @@ func runSmokeChecks(ctx context.Context, out io.Writer, cfgPath string, cfg *con
 	}
 
 	if len(smoke.Agents) > 0 {
-		chosen := smoke.Agents[0]
-		foundFailed := false
-		for _, a := range smoke.Agents {
-			if !a.OK {
-				chosen = a
-				foundFailed = true
+		// Keep the legacy field tied to the configured default when tested.
+		// Failures are reported by Agents and the overall result.
+		smoke.DefaultAgent = &smoke.Agents[0]
+		for i := range smoke.Agents {
+			if cfg != nil && smoke.Agents[i].Agent == cfg.DefaultAgent {
+				smoke.DefaultAgent = &smoke.Agents[i]
 				break
 			}
 		}
-		if !foundFailed && cfg != nil {
-			for _, a := range smoke.Agents {
-				if a.Agent == cfg.DefaultAgent {
-					chosen = a
-					break
-				}
-			}
-		}
-		copyChosen := chosen
-		smoke.DefaultAgent = &copyChosen
 	}
 
 	return smoke, wecomOK && agentOK
@@ -773,7 +772,7 @@ func collectConfigSensitiveTokens(cfg *config.Config, cfgPath string) []string {
 			}
 		}
 	}
-	for _, envMap := range []map[string]string{cfg.Agents.Codex.Env, cfg.Agents.Claude.Env, cfg.Agents.OpenCode.Env} {
+	for _, envMap := range []map[string]string{cfg.Agents.Codex.Env, cfg.Agents.Claude.Env, cfg.Agents.OpenCode.Env, cfg.Agents.Pi.Env, cfg.Agents.DSH.Env, cfg.Agents.WorkBuddy.Env, cfg.Agents.ZCode.Env} {
 		for _, val := range envMap {
 			add(val)
 		}

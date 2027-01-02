@@ -32,6 +32,7 @@ type roomState struct {
 	syncSeq    uint64
 	syncUserID string
 	syncCancel context.CancelFunc
+	pins       map[*wecom.IncomingMessage]context.CancelFunc // guarded by syncMu, independent of the Git sync
 }
 
 // sync.RWMutex has no cancellable wait. Avoid a helper goroutine that would

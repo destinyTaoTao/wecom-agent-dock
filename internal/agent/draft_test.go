@@ -188,6 +188,7 @@ func fixtureAgents(t *testing.T, home string) config.AgentsConfig {
 	}
 	cfg := config.DefaultConfig().Agents
 	cfg.Codex.Binary, cfg.Claude.Binary, cfg.OpenCode.Binary = bin, bin, bin
+	cfg.Pi.Binary, cfg.DSH.Binary, cfg.ZCode.Binary, cfg.WorkBuddy.Binary = bin, bin, bin, bin
 	cfg.Codex.SandboxMode, cfg.Claude.PermissionMode = "yolo", "bypassPermissions"
 	return cfg
 }
@@ -223,23 +224,24 @@ func TestCheckScopesSeparatesAdminMemberAndGroup(t *testing.T) {
 	for _, policy := range []string{"admin_only", "open"} {
 		cfg.DMPolicy = policy
 		checks := eng.CheckScopes(t.Context(), cfg)
-		if len(checks) != 3 {
+		if len(checks) != 7 {
 			t.Fatal("missing adapter")
 		}
 		for _, c := range checks {
 			name := c.Group.Name
-			if c.Group.Available != (name != "opencode") || c.AdminDM.Available != (name == "opencode") {
+			nativeFixture := name == "claude" || name == "codex"
+			if c.Group.Available != nativeFixture || c.AdminDM.Available != (name == "opencode") {
 				t.Fatalf("wrong native or DM probe for %s: %+v", name, c)
 			}
 			if c.MemberDM == nil != (policy == "admin_only") || c.MemberDM != nil && c.MemberDM.Available {
 				t.Fatalf("wrong member DM probe for %s", name)
 			}
-			if c.ReadyForDefault() != (name != "opencode" && policy == "admin_only") {
+			if c.ReadyForDefault() != (nativeFixture && policy == "admin_only") {
 				t.Fatalf("incorrect default eligibility: %+v", c)
 			}
 			if name == "codex" && !strings.Contains(c.AdminDM.Hint(), "--config") ||
 				name == "claude" && !strings.Contains(c.AdminDM.Hint(), "--permission-mode") ||
-				name == "opencode" && !strings.Contains(c.Group.Hint(), "不支持") {
+				name == "opencode" && !strings.Contains(c.Group.Hint(), "--standalone") {
 				t.Fatalf("missing role-specific explanation: %+v", c)
 			}
 		}

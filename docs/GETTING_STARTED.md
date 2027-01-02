@@ -33,7 +33,7 @@
 
 网关主动连接 `wss://openws.work.weixin.qq.com`。请使用智能机器人的凭据，普通群机器人 Webhook 地址不能填在这里。确认网络能访问企业微信和所用模型服务。[企微长连接协议](https://developer.work.weixin.qq.com/document/path/101463)
 
-选择一个引擎，按官方指南安装并登录。可选 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)、[Claude Code](https://code.claude.com/docs/zh-CN/quickstart) 或 [OpenCode v2](https://opencode.ai/docs/)。用将来运行网关的系统账号在终端发一个简单问题，确认能正常回答。
+选择一个引擎，按官方指南安装并登录。可选 [Codex CLI](https://learn.chatgpt.com/docs/codex/cli)、[Claude Code](https://code.claude.com/docs/zh-CN/quickstart)、[OpenCode v2](https://opencode.ai/docs/) 或[其他原生 CLI](#原生引擎对照)。用将来运行网关的系统账号在终端发一个简单问题，确认能正常回答。
 
 读取指定分支、查看本地历史还需要 Git。Windows 上，受控工具使用的隔离登录和技能镜像需要创建符号链接的权限。仅用原生群和管理员私聊时，网关无需创建这些链接。
 
@@ -41,7 +41,7 @@
 
 只想先试用问答，第 3 步输入 `none`，保存时自动创建空目录。也可以选已建好的演示目录，之后随时[更改扫描位置](#安装后修改设置)。凭据仅在本机输入，请勿发进聊天。
 
-**没找到可用引擎时**，按屏幕上的安装链接准备一种 CLI，用 `codex --version`、`claude --version` 或 `opencode --version` 检查能否找到命令。输入 `retry` 重新检测当前模式，`back` 重选权限。只装了 OpenCode v2 时可以回车改用受控模式。若刚修改 PATH，请退出向导，重新打开启动入口。
+**没找到可用引擎时**，按屏幕上的安装链接准备一种 CLI，用相应命令的 `--version` 和 `--help` 检查能否找到 CLI。输入 `retry` 重新检测当前模式，`back` 重选权限。若刚修改 PATH，请退出向导，重新打开启动入口。
 
 **只需双击一个文件。** 从 `v0.12.0` 起，Windows 双击解压根目录下的 `start.cmd`，macOS 双击 `start.command`。首次设置完成后自动自检并在前台启动。再次双击会沿用已有配置，若自检失败则先按提示修复。保持窗口打开，按 Ctrl+C 停止。后台自启已在运行时，请勿重复启动。
 
@@ -58,7 +58,7 @@
 
 | 向导步骤 | 初次试用怎么选 | 后续可调整的内容 |
 | --- | --- | --- |
-| 1. 群权限和 Agent | **回车选 `native-full`**，再选已登录的 Codex 或 Claude Code。使用 OpenCode v2 或需要限制工具时选 `restricted` | 回车选首个可用的 CLI。没有可用原生引擎时，按提示回车切换到 `restricted` 重新检测。模型和思考强度可留空，或选择[本机模型和第三方路由](#模型与思考强度) |
+| 1. 群权限和 Agent | **回车选 `native-full`**，再选已登录的 CLI。需要限制工具时选 `restricted` | 回车选首个可用的 CLI。没有可用原生引擎时，按提示回车切换到 `restricted` 重新检测。模型和思考强度可留空，或选择[本机模型和第三方路由](#模型与思考强度) |
 | 2. 新群偏好 | 沿用 `dev` 和仅管理员私聊 | `qa` 偏测试，`pm` 偏产品。视角不改变授权。输入 `edit` 可改私聊策略、执行和排队超时（秒）、分支刷新间隔（分钟） |
 | 3. 扫描范围 | 输入 `none` 暂不接入项目 | 可填多个仓库的共同父目录。首次直接回车会自动扫描常用开发目录，未绑定项目的群也可能查到这些仓库 |
 | 4. 机器人信息 | 如果检测到 `wecom-cli`，普通问答回车跳过。用机器人在企微中的完整昵称作显示名，保留昵称里的空格。管理员 UserID 不清楚可留空或输入 `pair`，实际账号叫 pair 时填 `id:pair` | 显示名默认 `main`。Bot ID 和 Secret 隐藏输入，回车后提示已收到。保存在新数据目录的 `secrets/primary.yaml`，主配置只记录路径 |
@@ -101,7 +101,9 @@ if ($LASTEXITCODE -eq 0) { .\wecom-agent-dock.exe run -config .\config.yaml }
 
 `check -smoke` 会按各机器人实际生效的 `default_agent` 与有效模型配置去重后发起隔离无工具最小推理。离线探测企微长连接期间会在 `<data_dir>/wecom-agent-dock.lock` 上持有排他实例锁，**该目录锁仅约束本机共用同一 `data_dir` 的进程，不能防止其他机器或其他数据目录同时使用同一套企微凭据**。遇到状态端口身份冲突、仅持锁而无 `/status` 响应，或磁盘配置与独立凭据变更尚未重载/重启生效时，命令不会发起新握手，并以非零退出码（JSON `ok: false`、`smoke.wecom_skipped: true`）标记为未验证，避免虚报新凭据已通过。
 
-**按场景看自检结果。** 每个引擎分别显示群聊、管理员私聊和普通成员私聊的支持情况。机器人默认引擎必须满足群聊及已开放的成员私聊。管理员私聊问答缺参数时会单独提示，`/pair` 和 `/whoami` 等管理命令仍能用。未使用的引擎可以缺失。例如 `native-full` 下 OpenCode v2 可用于管理员私聊时，群聊一栏仍会显示不支持原生群。
+若 `bot_id` 或 `bot_secret` 来自环境变量，运行中的实例只能确认当前连接在线，无法通过文件版本核实进程环境。此时 `check -smoke` 同样返回未验证和非零退出码，即使变量没有变化。需要验证当前环境凭据时，请在实例停用后运行检查。多引擎结果请查看 `smoke.agents` 和整体 `ok`。兼容字段 `smoke.default_agent` 优先展示参与检查的全局默认引擎，否则展示首个实际检查的引擎。
+
+**按场景看自检结果。** 每个引擎分别显示群聊、管理员私聊和普通成员私聊的支持情况。机器人默认引擎必须满足群聊及已开放的成员私聊。管理员私聊问答缺参数时会单独提示，`/pair` 和 `/whoami` 等管理命令仍能用。未使用的引擎可以缺失。例如开放普通成员私聊时，Pi 可以单独用于原生群，但不能设为同时服务成员私聊的默认引擎。
 
 1. **检查连接。** 保持前台窗口打开，等“企微长连接订阅成功”。失败时按窗口或 `<data_dir>/status.txt` 提示检查。默认[健康检查](http://127.0.0.1:18900/healthz)成功表示至少一个机器人在线，多个机器人要在[本机状态页](http://127.0.0.1:18900/status)逐项核对 `bots`。
 2. **确认管理员身份。** 没有静态或已配对管理员时，从**首个机器人订阅成功**起 15 分钟内，打开机器人单聊会收到迎新提示，按提示私聊发送前台控制台给出的整条 `/pair` 命令（包含六位码，配对码本身绝不会通过企微下发）。多机器人共用这段时间，断线重连不会续期。勿在群里发送。已指定管理员时跳过配对。私聊发 `/whoami` 核实身份。
@@ -210,7 +212,7 @@ git -C payments -c user.name=Demo -c user.email=demo@example.invalid commit -m "
 
 也可以从[本机管理中心](#运行目录和更新)进入分组，或使用 `configure -section agent`（引擎与模型）、`configure -section access`（权限与目录）、`configure -section wecom`（企微工具）。分组菜单从 1 开始编号，输入 `all` 展开完整菜单。编辑时用 `back` 返回。以下序号以不带参数的 `configure` 为准。
 
-**切换权限后怎么选引擎？** 改群权限（`3`）或私聊策略（`6`）时，程序会重新检测本机 CLI。例如默认引擎是 OpenCode，群权限改为 `native-full` 后，选 `1` 指定可用的 Codex 或 Claude Code。原引擎不可用时，回车只返回菜单。没有兼容引擎时，可调整权限，或安装 CLI 后选 `1` 重新检测。
+**切换权限后怎么选引擎？** 改群权限（`3`）或私聊策略（`6`）时，程序会重新检测本机 CLI。例如默认引擎是 Pi，群权限改为 `restricted` 后，选 `1` 指定可用的 Codex、Claude Code 或 OpenCode v2。原引擎不可用时，回车只返回菜单。没有兼容引擎时，可调整权限，或安装 CLI 后选 `1` 重新检测。
 
 如果提示某个机器人单独指定了 `default_agent`，按提示的序号检查 `config.yaml` 中的 `bots` 列表。可以保留兼容的群权限，也可以取消本轮编辑，修改或删除对应机器人的 `default_agent` 后再试。保存前发现引擎冲突时，`configure` 会保留本轮修改供继续调整。单条 `config set` 校验失败时不会写入文件。
 
@@ -226,7 +228,7 @@ git -C payments -c user.name=Demo -c user.email=demo@example.invalid commit -m "
 | `config set dm_policy admin_only` | 限制为仅管理员私聊。选择 `open` 会允许可见成员私聊，普通成员仍走受控工具。先在 `configure` 第 13 项保存 `allowed_dm_users`，再选择 `allowlist` 即可只对指定成员开放 |
 | `config set access.wecom_cli wecom-cli` | 同 `configure` 第 10 项。也可填程序绝对路径，`off` 关闭。启用后仍需[初始化和授权](#通讯录和扫码) |
 
-命令仅修改本机配置文件，保留凭据引用和其他字段。复杂 YAML 写法无法安全修改时会提示手动编辑。保存后先运行 `check`，再由管理员发送 `/reload` 并核对 `/status`。修改权限可能取消在途请求。原来指定 OpenCode 的群切换到原生模式后，需要改为支持的引擎。机器人身份、凭据和数据目录等其他配置请按[运行目录和更新](#运行目录和更新)处理。
+命令仅修改本机配置文件，保留凭据引用和其他字段。复杂 YAML 写法无法安全修改时会提示手动编辑。保存后先运行 `check`，再由管理员发送 `/reload` 并核对 `/status`。修改权限可能取消在途请求。原生群切回受控模式前，若群内单独指定了 Pi、DSH、WorkBuddy Code 或 ZCode，请先用 `/agent` 切换到 Codex、Claude Code 或 OpenCode v2。机器人身份、凭据和数据目录等其他配置请按[运行目录和更新](#运行目录和更新)处理。
 
 `none` 会在主目录下新建专用空目录，避免扫描常用开发目录。它不清除已有群绑定和手写的 `repos`，也不能限制原生工具能访问的路径。
 
@@ -236,7 +238,7 @@ git -C payments -c user.name=Demo -c user.email=demo@example.invalid commit -m "
 
 **第一次设置**只需配置所选的 Agent。**日后调整**时用 `configure` 第 `9` 项，选任意引擎，设置模型和该引擎支持的强度。可以接着再选 `9` 配置其他引擎，无需改变默认 Agent。首次回车沿用 CLI 默认值，编辑时回车保留当前值，输入 `default` 单独清除该项覆盖。向导、模板和省略 `agents` 的配置都不再预设 Codex 模型或强度。
 
-**已有第三方模型**时，输入 `1` 或 `#1` 选择第一项，也能直接填 CLI 使用的模型 ID、别名或路由。有候选时，纯数字按序号处理，越界会要求重选。填写字面 ID 用 `id 1`、`id default`。单独输入 `default` 清除覆盖。命令行 `config set` 无需选择序号。向导参考 Codex 的 `config.toml`、Claude 的 `settings.json` 和 OpenCode 的 `opencode.json`，最多列出 8 个候选。识别到 Codex 的 `model_reasoning_effort`、Claude 的 `effortLevel` 或 OpenCode 模型的可用变体时也会提示。回车不会把候选写入配置。
+**已有第三方模型**时，输入 `1` 或 `#1` 选择第一项，也能直接填 CLI 使用的模型 ID、别名或路由。有候选时，纯数字按序号处理，越界会要求重选。填写字面 ID 用 `id 1`、`id default`。单独输入 `default` 清除覆盖。命令行 `config set` 无需选择序号。向导参考 Codex 的 `config.toml`、Claude 的 `settings.json`、OpenCode 的 `opencode.json`、Pi 和 WorkBuddy Code 的 `models.json`，最多列出 8 个候选。识别到 Codex 的 `model_reasoning_effort`、Claude 的 `effortLevel` 或 OpenCode 模型的可用变体时也会提示。回车不会把候选写入配置。
 
 候选旁标注了来源。Codex 优先读取显式指定的 `agents.codex.codex_home`。原生群还会参考运行账号及引擎环境中的 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`。OpenCode 的 `provider` 和 `providers` 中声明的模型会合并去重。标有“仅供参考”的来源不代表当前 CLI 已采用其中的设置。配置放在别处、使用 JSONC 或通过插件提供时可能没有候选。这里不会联网查询账号权限，也不会把服务地址、密钥或插件复制到网关配置。不要在模型栏填写凭据。
 
@@ -245,6 +247,10 @@ git -C payments -c user.name=Demo -c user.email=demo@example.invalid commit -m "
 | Codex | `config set agents.codex.model vendor/route.v1`、`config set agents.codex.effort high` | `none`、`minimal`、`low`、`medium`、`high`、`xhigh` |
 | Claude Code | `config set agents.claude.model sonnet[1m]`、`config set agents.claude.effort medium` | `low`、`medium`、`high`、`xhigh`、`max` |
 | OpenCode v2 | `config set agents.opencode.model "vendor/model#deep"` | 用 `provider/model`，若供应商提供变体可加 `#variant`。不另设 `effort` |
+| Pi | `config set agents.pi.model "provider/model"` | 用 `agents.pi.effort` 设置推理强度，对应 CLI 的 `--thinking` |
+| DSH | `config set agents.dsh.model "deepseek-official/deepseek-flash"` | 可再设 `agents.dsh.effort`。覆盖值通过临时配置传入，保留本机 headless 默认设置 |
+| WorkBuddy Code | `config set agents.workbuddy.model "vendor/model"` | 用 `agents.workbuddy.effort` 设置推理强度 |
+| ZCode | 在本机 CLI 中选择 | 该版本的单轮命令沿用本机模型和推理设置 |
 
 表内模型和变体是示例。修改全局或机器人默认引擎使用的模型、强度时，保存前会核对所需的 CLI 参数。`configure` 检查失败后保留本轮输入，选 `9` 修正。`config set` 检查失败时不写文件。可预先配置尚未启用的其他引擎。具体模型支持哪些档位由 CLI 版本和供应商决定，不确定时先留空。要恢复默认，例如依次运行 `config set agents.codex.model default` 和 `config set agents.codex.effort default`。每条命令保存前都会要求确认。
 
@@ -714,21 +720,36 @@ access:
 适合已经能在本机终端完成排查、希望群里沿用同一套工具的团队。**这会把运行账号的工具权限开放给所有已准入的群成员。** 新增技能和 MCP 也会随之开放。如果有成员只能查不能改，请保留 `restricted` 或使用下文的 `trusted`。
 
 1. 确认所有已开群都可以使用这个账号的工具。需要区分信任范围时，分开运行实例、账号和数据目录。用 `/allow userid` 限制谁能提问，注意回复仍然全群可见。
-2. 选择 `codex` 或 `claude`。在实际运行账号和项目目录里，用对应 CLI 验证登录、技能和 MCP。先用虚构数据测试，确认不依赖桌面点击或交互授权。
+2. 用 `/agent list` 查看当前可用的引擎，按[原生引擎对照](#原生引擎对照)选择。在实际运行账号和项目目录里，用对应 CLI 验证登录、技能和 MCP。先用虚构数据测试，确认不依赖桌面点击或交互授权。
 3. 首次向导已选 `native-full` 时可直接用 `/status` 核对模式和引擎。后续调整用 `configure` 第 `3` 项，执行 `check`，再启动或由管理员 `/reload`。
 
 | 选择 | 后台启动方式 |
 | --- | --- |
-| `group_mode: native` | 网关不传沙箱或审批参数。按本机非交互 CLI 的规则执行，需要现场批准的步骤可能失败 |
-| `group_mode: native-full` | Codex 首次提问和续聊都加 `--dangerously-bypass-approvals-and-sandbox`。Claude Code 加 `--dangerously-skip-permissions`。组织策略、系统权限、服务端授权仍然有效 |
+| `group_mode: native` | 保留本机非交互权限，ZCode 显式用 `guarded` 避免默认全权限。需要现场批准的工具可能失败 |
+| `group_mode: native-full` | Codex 首次提问和续聊都加 `--dangerously-bypass-approvals-and-sandbox`。Claude Code 和 WorkBuddy Code 加 `--dangerously-skip-permissions`。其他引擎见下表。组织策略、系统权限、服务端授权仍然有效 |
 
 **两种模式都不保证只读。** 网关会提示模型按工作问题排查，避免构建、修改业务数据或代码、提交和部署。命令、技能、插件、钩子和 MCP 仍可使用运行账号拥有的权限。即使把本机文件设为只读，联网工具也可能写入远端。引用消息、附件或仓库中的内容可能误导模型。高权限账号的文件、令牌和历史记录都可能暴露给工具。回复过滤只能降低误发风险，不能限制工具本身对外发送内容。
+
+#### 原生引擎对照
+
+管理员可直接发 `/agent opencode`、`/agent pi`、`/agent dsh`、`/agent workbuddy` 或 `/agent zcode`，切换后照常提问、续聊、发附件和用 `/stop` 停止。每位成员在每个引擎中保留独立会话。只安装要用的端。`/agent list` 检查命令与参数，实际登录、模型权限和工具可用性需在对应账号下验证。
+
+| 引擎 | 运行命令和本机设置 | 原生模式注意事项 |
+| --- | --- | --- |
+| Codex、Claude Code | `codex`、`claude` | 沿用各自的技能、MCP 和审批策略，`native-full` 的参数见上表 |
+| [OpenCode v2](https://opencode.ai/docs/cli/commands) | `opencode run --standalone` | 使用本机配置和插件，`native-full` 追加 `--auto`。切回受控群时仅使用网关本地只读工具 |
+| [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) | `pi --mode json --print`，用户配置在 `~/.pi/agent` | CLI 的本机工具本身可能有写权限。`native-full` 追加 `--approve` 信任本次运行的项目配置 |
+| [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.md) | `dsh --profile headless` | 使用 headless 下启用的技能和 MCP。需要人工审批的步骤会被拒绝，`native-full` 使用 `danger-full-access` |
+| [WorkBuddy Code](https://www.workbuddy.ai/docs/zh/cli/reference) | `codebuddy --print`，`/agent codebuddy` 也可切换 | 需要可独立工作的命令行版。普通 `native` 需提前在本机授权所需工具，尤其注意延迟加载的 MCP 工具 |
+| [ZCode](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/13-automation.md) | `zcode --prompt`，也可将 `agents.zcode.binary` 指向桌面版随附的 `zcode.cjs` 绝对路径，用 Node 运行 | 请求通过临时文本附件传入。`native-full` 使用 `yolo`。仅返回最终结果，没有逐个工具的进度和计数 |
+
+Pi、DSH、WorkBuddy Code、ZCode 仅用于原生群和管理员会话。设为机器人默认引擎时使用 `dm_policy: admin_only`。需要普通成员私聊时，默认引擎选 Codex、Claude Code 或 OpenCode v2，再在原生群单独切换。受控群不会退回本机全权限。隔离无工具整理时，Pi 仅使用标准目录的静态登录，不执行取密命令。WorkBuddy Code 需要运行账号的 API 认证环境变量。两者均不加载个人模型文件。DSH 和 ZCode 暂不提供隔离整理，`check -smoke` 会提示跳过并报告未通过，日常 `check` 仍可检测 CLI。
 
 #### 工具从哪里来
 
 - **技能和脚本**按原位置加载。网关不镜像技能，不重写 `SKILL.md`，不代理原生 MCP，不注入 `dock_read`。不需要 `trusted_skill_packs`、`trusted_queries`、`trusted_lark_*`、技能触发词或脚本摘要。飞书查询沿用本机技能和登录身份。`/grant`、`/revoke` 及受控工具的白名单不限制原生调用。
 - **CLI 配置**以运行账号、工作目录和环境为准。可用 `agents.codex.codex_home` 指定 Codex 主目录，留空时由 CLI 处理 `CODEX_HOME`。Claude Code 沿用本机 `CLAUDE_CONFIG_DIR` 等环境。`agents.<引擎>.env` 仍生效。模型和推理强度可由 `/agent` 或配置指定。管理员专用的 `sandbox_mode`、`permission_mode`、`extra_args` 不传给原生群。
-- **项目设置**跟随 CLI 的实际启动目录。分支工作树的路径可能和原仓库不同。用户级、项目级和仅在本机某个项目启用的 MCP 可见范围不同。Codex 和 Claude Code 也各自管理 MCP，网关不会在两个引擎间复制配置。[Claude Code 的 MCP 配置范围](https://code.claude.com/docs/en/mcp) · [Claude Code 的权限模式](https://code.claude.com/docs/en/permissions)
+- **项目设置**跟随 CLI 的实际启动目录。分支工作树的路径可能和原仓库不同。用户级、项目级和仅在本机某个项目启用的 MCP 可见范围不同。每个 CLI 各自管理 MCP，网关不会在引擎间复制配置。[Claude Code 的 MCP 配置范围](https://code.claude.com/docs/en/mcp) · [Claude Code 的权限模式](https://code.claude.com/docs/en/permissions)
 - **群背景**仍包含绑定项目、分支、环境、引用和群资料。`/env` 提供默认环境，不筛选原生工具。查了哪个环境，请以实际工具返回的信息为准。普通成员私聊继续受限。如果开启普通私聊或管理员额外注入，则仍需保证它们用到的 `read_only_mcp` 配置有效。
 
 #### 新装技能后如何确认生效
@@ -797,7 +818,7 @@ trusted_drop_env_vars: ["INTERNAL_ADMIN_SECRET"]
 1. `trusted_skill_exclude_prefixes` 按前缀排除，不能委派。
 2. `privileged_skills` 只留给管理员原生环境，不能委派。
 3. `delegable_skills` 默认隐藏。管理员发 `/grant ticket-read 30m dev_user` 可授权指定 UserID，省略成员则对本群授权。有效期可用 `30m`、`2h`、`1d` 或 `on`，后者持续到撤销。用 `/grants` 查看，`/revoke ticket-read dev_user` 撤销该成员的授权，`/revoke ticket-read` 或 `/revoke all` 撤销对应范围的授权。授权失效会取消受影响的执行。
-4. 其余技能可供受信群成员使用。开放技能不会放开任意命令，也不会将群授权带进普通私聊。OpenCode v2 可通过同一套本地工具读取代码与群资料，暂不接入外部 MCP 和原生技能镜像。受限会话使用 [v2 权限规则](https://opencode.ai/docs/permissions/) 和 [MCP 配置](https://opencode.ai/docs/mcp-servers/)，不支持 v1。
+4. 其余技能可供受信群成员使用。开放技能不会放开任意命令，也不会将群授权带进普通私聊。受控模式下，OpenCode v2 可通过同一套本地工具读取代码与群资料，不接入外部 MCP 和原生技能镜像。受限会话使用 [v2 权限规则](https://opencode.ai/docs/permissions/) 和 [MCP 配置](https://opencode.ai/docs/mcp-servers/)，不支持 v1。
 
 ### 飞书文档
 
@@ -889,7 +910,7 @@ trusted_queries:
 
 技能包可以在 `code_sha256` 同级设置 `journal: state/learning/notes.md`。默认关闭。只适用于自带独立 `scripts/knowledge_store.py` 的技能。该脚本须仅依赖 Python 标准库，并接受 `目标文件 草稿文件 --expected-sha 原摘要或missing`。确认目标文件在原脚本支持的路径内。已安装技能的脚本和共享知识文件保持原样。配置为 `journal` 的宿主笔记不会通过 `read_text`、`list_files` 或 `search_text` 开放。其他可见的 Markdown 指南仍会供群内排查使用，安装前请核对内容。
 
-- `read_skill_notes` 按本群、本成员、技能动作、唯一查询环境、查询数据来源及展示权限绑定个人笔记：同一群、同一成员在相同权限与相同查询数据源下切换引擎（例如从 Codex 切到 Claude Code）可共享个人排查线索，读取到的脱敏笔记内容会发往当前所选引擎的模型服务；切换群、成员、环境、查询数据源或收窄展示权限后会严格隔离到不同笔记，未授权的查询也不会因存在历史笔记而恢复访问。旧版按引擎分开的笔记仍兼容只读回退，经审核更新 `code_sha256` 后保留原笔记，未审核的脚本变更仍会拒绝写入。跨环境对比时不开放需要唯一环境的笔记。每次调用只取最近的内容，笔记只作为线索。
+- `read_skill_notes` 按本群、本成员、技能动作、唯一查询环境、查询数据来源及展示权限绑定个人笔记：同一群、同一成员在相同权限与相同查询数据源下切换引擎（例如从 Codex 切到 Claude Code）可共享个人排查线索，读取到的脱敏笔记内容会发往当前所选引擎的模型服务；切换群、成员、环境、查询数据源或收窄展示权限后会严格隔离到不同笔记，未授权的查询也不会因存在历史笔记而恢复访问。同名 MCP 的地址、环境范围或工具授权配置变化后会使用独立笔记。旧版共享笔记若缺少脚本路径或 MCP 来源信息，文件会保留，但不会自动导入，请在对应环境重新核实后记录。旧版按引擎分开且来源一致的笔记仍兼容只读回退，经审核更新 `code_sha256` 后保留原笔记，未审核的脚本变更仍会拒绝写入。跨环境对比时不开放需要唯一环境的笔记。每次调用只取最近的内容，笔记只作为线索。
 - 只用 MCP 的技能也能绑定笔记来源。在技能包的 `actions` 下写 `metadata: {mcp_source: test-db}`，其中 `test-db` 必须是已授权的 `read_only_mcp` 名称。这个动作不新增工具权限，也不执行 Python 查询。仅当前轮允许的服务实际返回匹配请求编号的成功结果，才可用 `action=mcp_test-db` 记笔记。工具报错、连接中断及超过 1 MiB 的响应不作为依据。MCP 内容原样转发，笔记中只有摘要和模型提炼的线索。
 - `record_skill_note` 明确标为本地写入操作。仅在本轮成功查询后，可记录触发条件、观察和下一步核验。每次查询最多一条，每轮最多三条。不得写入业务原文、链接、个人标识或凭据。工具会拦截常见的敏感格式，无法判断所有业务秘密。
 - 网关在 `data_dir/private/skill-journals` 下分开存储，按技能原有目录结构运行经校验的脚本副本，追加前核对旧摘要，写完读回验证。笔记上限 128 KiB，达到上限后保留原内容并停止追加。升级技能、修改动作或权限后可能切换到新笔记。管理员可用 `/pin` 或 `/review pin <id>` 把核实过的结论写入群 FAQ。
@@ -1014,7 +1035,7 @@ wecom-cli auth init
 | 完整构建 | 将 `check` 改为 `all`。项目使用 `CGO_ENABLED=0` 和纯 Go SQLite |
 | 本机 CLI 回环 | 安装两套 CLI，在临时终端设置 `WECOM_AGENT_DOCK_LOOPBACK_SMOKE=1`，执行 `go test -count=1 -run 'TestScopedCLIWithLoopbackProvider\|TestHostToolsWithLoopback\|TestGateway.*InstalledCLIs' ./internal/agent ./internal/bot`。需 Python。本机模拟模型与企微服务，验证两种 CLI 的五路并发、同人排队、重复回调、线程隔离、技能更新和共享笔记 |
 | 原生飞书命令预演 | 安装 lark-cli，在回环开关基础上再设 `WECOM_AGENT_DOCK_LARK_DRY_RUN=1`，执行 `go test -count=1 -run 'TestHostLarkCLIDryRun\|TestLarkCLI.*DryRun' ./internal/agent`。两套 CLI 通过原生 Shell 调用 lark-cli，检查文档和表格的请求参数与进度。使用虚构身份和 `--dry-run`，不读取真实文档 |
-| OpenCode 可选回环 | 安装 v2，沿用回环开关，执行 `go test -count=1 -run TestOpenCodeInstalledLoopback ./internal/agent`。验证只开放本地工具，拒绝其他用户的附件，允许读取当前项目 |
+| OpenCode 可选回环 | 安装 v2，沿用回环开关，执行 `go test -count=1 -run '^TestOpenCode(Native)?InstalledLoopback$' ./internal/agent`。受控模式验证项目读取与附件隔离。原生模式验证技能加载、MCP 实际调用和原会话续问 |
 | 受控工具真实模型抽测 | 仅在同意消耗额度后，在独立终端设置 `WECOM_AGENT_DOCK_NATIVE_SMOKE=1`，执行 `go test -count=1 -run '^TestNativeSkillAndMCP$' ./internal/agent`。使用本机模型登录、虚构技能、Python、回环 MCP 和模拟飞书 CLI，验证双引擎按技能参考文档完成多步查询和原会话续问。不向企微发消息 |
 | 原生工具真实模型抽测 | 仅在允许执行真实 Shell 和消耗模型额度的专用测试环境设置 `WECOM_AGENT_DOCK_HOST_SMOKE=1`，执行 `go test -count=1 -run '^TestHostSkillWithLiveModels$' ./internal/agent`。使用临时配置、本机模型登录、虚构技能、回环 MCP 和测试笔记。Claude 用模型设置登录时另设 `WECOM_AGENT_DOCK_TEST_MODEL_SETTINGS=1`。临时目录不限制系统权限 |
 | 打包 | Windows 执行 `.\scripts\package.ps1`，macOS 执行 `CGO_ENABLED=0 go run ./scripts` |

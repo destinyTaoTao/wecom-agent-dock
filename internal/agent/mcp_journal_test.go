@@ -128,3 +128,54 @@ func TestOverlappingMCPJournalRefresh(t *testing.T) {
 		t.Error("a late response replaced a newer failed check")
 	}
 }
+
+func TestMCPJournalBindsEffectiveSource(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".agents", "skills", "guide")
+	putFixture(t, filepath.Join(dir, "SKILL.md"), "guide")
+	putFixture(t, filepath.Join(dir, journalScript), fixtureStore)
+	hash, err := skillCodeHash(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := config.TrustedQuery{Skill: "guide", CodeSHA256: hash, Journal: "state/journal.md", MCPSource: "data-a"}
+	server := config.ReadOnlyServer{URL: "http://127.0.0.1:1111", Scopes: []string{"sit3"}, Tools: []string{"list_tables"}}
+	req := TurnRequest{TrustedGroup: true, UserID: "alice", SessionKey: "group:alice:claude", GroupDir: filepath.Join(home, "data", "groups", "demo"), PromptInput: PromptInput{IsGroup: true}, ReadOnlyMCP: map[string]config.ReadOnlyServer{"data-a": server}, TrustedQueries: map[string]config.TrustedQuery{"metadata": q}}
+	const tool = "mcp_data-a"
+	read := func(s config.ReadOnlyServer) string {
+		req.ReadOnlyMCP[q.MCPSource] = s
+		active := &turnResources{}
+		active.set(req)
+		tools := localTools{}
+		req.addTrustedQueries(tools, "", active)
+		if _, ok := tools["read_skill_notes"]; !ok {
+			t.Fatal("missing read tool")
+		}
+		out, e := tools["read_skill_notes"].run(t.Context(), map[string]string{"action": tool})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return out
+	}
+	j, ok := req.journalBinding(dir, tool, q, nil)
+	if !ok {
+		t.Fatal("missing binding")
+	}
+	putFixture(t, j.path(), "SIT3-note")
+	req.SessionKey = "group:alice:codex"
+	if !strings.Contains(read(server), "SIT3-note") {
+		t.Fatal("lost same-source notes")
+	}
+	other := server
+	other.URL = "http://127.0.0.1:2222"
+	if !strings.Contains(read(other), "暂无") {
+		t.Error("notes crossed endpoint")
+	}
+	other = server
+	other.Scopes = []string{"sit6"}
+	if !strings.Contains(read(other), "暂无") {
+		t.Error("notes crossed scope")
+	}
+}

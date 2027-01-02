@@ -249,6 +249,10 @@ func TestManagePowerTaskCountStates(t *testing.T) {
 			switch mode {
 			case "mismatch":
 				fmt.Fprintf(w, `{"instance":"foreign-id","bots":{"main":true},"scheduler":{"active_global":0,"queued_global":0}}`)
+			case "empty_scheduler":
+				fmt.Fprintf(w, `{"instance":%q,"bots":{"main":true},"scheduler":{}}`, instanceID(path, dir))
+			case "partial_scheduler":
+				fmt.Fprintf(w, `{"instance":%q,"bots":{"main":true},"scheduler":{"active_global":0}}`, instanceID(path, dir))
 			case "missing_scheduler":
 				fmt.Fprintf(w, `{"instance":%q,"bots":{"main":true}}`, instanceID(path, dir))
 			case "timeout":
@@ -274,7 +278,7 @@ func TestManagePowerTaskCountStates(t *testing.T) {
 		statusHTTPTimeout = 100 * time.Millisecond
 		t.Cleanup(func() { statusHTTPTimeout = origTimeout })
 
-		for _, m := range []string{"mismatch", "missing_scheduler", "timeout"} {
+		for _, m := range []string{"mismatch", "missing_scheduler", "empty_scheduler", "partial_scheduler", "timeout"} {
 			mode = m
 			called := false
 			w, out := newTestWizard(t, "\n")

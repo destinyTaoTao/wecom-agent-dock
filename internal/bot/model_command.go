@@ -63,8 +63,10 @@ func (b *Bot) checkGroupSelection(ctx context.Context, cfg *config.Config, msg *
 		group.DMPolicy = config.DefaultDMPolicy
 		cfg = &group
 	}
-	if cfg.NativeGroupMode() != "" && !b.engine.Capabilities(s.Agent).SupportsNativeGroup {
-		return "该引擎不支持原生群模式。发 /agent list 查看可用引擎。未修改群配置。"
+	if msg.ChatType == "group" {
+		if issue := b.engine.Capabilities(s.Agent).GroupIssue(cfg.NativeGroupMode()); issue != "" {
+			return issue + "。发 /agent list 查看可用引擎。未修改群配置。"
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -135,6 +137,9 @@ func (b *Bot) handleModelCommand(ctx context.Context, msg *wecom.IncomingMessage
 			}
 			return status + "\n" + choices + "\n`/agent <引擎> [模型] [强度]` 切换。同一引擎省略的设置保持不变，`/agent default` 恢复跟随。单独修改用 /model 或 /effort。"
 		}
+		if !config.SupportsModelOverride(current) {
+			return status + "\n该引擎使用本机 CLI 的模型和推理设置，请在运行机器上切换。"
+		}
 		profile := agent.ResolveProfile(cfg.Agents, current, prior.Model, prior.Effort)
 		describeField := func(label, override, effective string) string {
 			source := "当前会话指定"
@@ -181,7 +186,8 @@ func (b *Bot) handleModelCommand(ctx context.Context, msg *wecom.IncomingMessage
 		} else {
 			next.Effort = strings.ToLower(arg)
 		}
-		if err := config.ValidateModel(current, next.Model, next.Effort); err != nil {
+		effective := b.engine.ResolveProfile(current, next.Model, next.Effort)
+		if err := config.ValidateModel(current, effective.Model, effective.Effort); err != nil {
 			return "❌ " + err.Error()
 		}
 	}

@@ -38,10 +38,10 @@ func TestSectionConflictAutoExpandsFullMenu(t *testing.T) {
 		// Then global item 1 -> default_agent -> claude -> Enter -> native-full confirm.
 		w, out := newTestWizard(t, wizardLines("1", "native-full", "1", "claude", "", "native-full"))
 		w.section = "access"
-		w.detect = func(_ context.Context, _ *config.Config) []agent.CheckStatus {
+		w.detect = func(_ context.Context, c *config.Config) []agent.CheckStatus {
 			return []agent.CheckStatus{
 				{Name: "claude", Available: true},
-				{Name: "opencode", Available: true},
+				{Name: "opencode", Available: c.NativeGroupMode() == ""},
 			}
 		}
 		if err := w.settings(path, "configure", nil); err != nil {
@@ -638,7 +638,7 @@ agents:
 		defer eng.Close()
 		defaults := map[string]bool{"codex": true}
 
-		entered := make(chan struct{})
+		entered := make(chan struct{}, 1)
 		releaseProbe := make(chan struct{})
 		var activeProbes atomic.Int32
 		var maxActive atomic.Int32
@@ -681,6 +681,7 @@ agents:
 		select {
 		case <-entered:
 		case <-time.After(5 * time.Second):
+			close(releaseProbe)
 			t.Fatal("timed out waiting for first smoke probe to enter handshake")
 		}
 
@@ -892,6 +893,27 @@ agents:
 		if strings.Contains(jsonOut, "brand-new-unverified-secret-xyz") || strings.Contains(jsonOut, "orig-id") {
 			t.Fatalf("check -smoke -json leaked credential:\n%s", jsonOut)
 		}
+		// File stamps cannot prove which inline environment values the running process loaded.
+		envYAML := strings.Replace(yaml, fmt.Sprintf("credentials_file: %q", filepath.ToSlash(credFile)), "bot_id: demo-id\n    bot_secret: '${DOCK_TEST_SECRET}'", 1)
+		if err := os.WriteFile(cfgFile, []byte(envYAML), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("DOCK_TEST_SECRET", "before-value")
+		withEnv, err := config.Load(cfgFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		statusHandler.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"instance": instanceID(cfgFile, dataDir), "bots": map[string]bool{"main": true}, "loaded_files": withEnv.LoadedFiles,
+			})
+		}))
+		t.Setenv("DOCK_TEST_SECRET", "after-value")
+		out, _, c := captureOutput(t, func() int { return cmdCheck([]string{"-smoke", "-json", "-config", cfgFile}) })
+		var report checkReport
+		if json.Unmarshal([]byte(out), &report) != nil || c == 0 || probeCalls.Load() != 0 || report.Smoke == nil || report.Smoke.ConfigSynced || !report.Smoke.WeComSkipped || len(report.Smoke.Bots) != 1 || report.Smoke.Bots[0].OK || !report.Smoke.Bots[0].Online || !strings.Contains(report.Smoke.Bots[0].Summary, "环境变量") || strings.Contains(out, "after-value") {
+			t.Fatal("environment-based credentials must remain unverified without reconnecting or leaking values")
+		}
 	})
 }
 
@@ -1016,6 +1038,11 @@ agents:
 		}
 		if !strings.Contains(stdout, "#1") || !strings.Contains(stdout, "#2") || !strings.Contains(stdout, "#3") {
 			t.Fatalf("expected bot index references #1, #2, #3 in smoke output:\n%s", stdout)
+		}
+		raw, _, code := captureOutput(t, func() int { return cmdCheck([]string{"-smoke", "-json", "-config", cfgFile}) })
+		var report checkReport
+		if json.Unmarshal([]byte(raw), &report) != nil || code == 0 || report.Smoke == nil || report.Smoke.DefaultAgent == nil || report.Smoke.DefaultAgent.Agent != "claude" || !report.Smoke.DefaultAgent.OK || len(report.Smoke.Agents) != 2 || report.Smoke.Agents[1].OK {
+			t.Fatalf("default agent must remain Claude when Codex fails: %s", raw)
 		}
 	})
 }

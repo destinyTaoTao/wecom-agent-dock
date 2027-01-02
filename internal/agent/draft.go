@@ -68,7 +68,7 @@ func (e *Engine) DraftTurn(ctx context.Context, selection Selection, instruction
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	if result != nil && (result.observedTool || result.ToolCalls != 0 || result.ToolReturns != 0 || result.ToolFailures != 0 || len(result.Tools) != 0 || len(result.Grants) != 0 || result.ForcedExit) {
+	if result != nil && (result.hasToolActivity() || result.ForcedExit) {
 		slog.Warn("discarding unsafe draft result", "agent", a.Name(), "tools", result.ToolCalls, "forced_exit", result.ForcedExit)
 		return nil, errDraftUnavailable
 	}

@@ -11,6 +11,8 @@ import (
 // ErrStaleSession indicates the stored thread/session ID can no longer be resumed.
 var ErrStaleSession = errors.New("agent: stale or missing session")
 
+var errSessionMismatch = errors.New("CLI 返回的会话不匹配，已停止续接。请核对上次操作结果，再使用 /new 开启新会话。")
+
 // ErrNotSent is the only safe fallback signal after acquiring a session.
 var ErrNotSent = errors.New("agent: prompt not sent")
 var ErrOutcomeUnknown = errors.New("执行结果未确认，请先核对工具执行情况，未自动重试")
@@ -23,8 +25,20 @@ type Capabilities struct {
 	PersistentSession    bool // supports long-lived bidirectional session reuse
 	SupportsWorkspaceMCP bool // mounts loopback dock_read workspace MCP in scoped turns
 	SupportsScopedMCP    bool // mounts controlled read-only MCP via loopback mcp_guard in scoped turns
+	RequiresNativeGroup  bool // cannot isolate native tools in a controlled group or member DM
 	SupportsNativeGroup  bool // loads the CLI’s own skills, MCP and shared state without the controlled tool stack
 	SupportsTrustedGroup bool // supports trusted-group local troubleshooting skills/tools in group chats
+}
+
+// GroupIssue also covers a saved room override after the global policy changes.
+func (c Capabilities) GroupIssue(mode config.NativeMode) string {
+	if mode != "" && !c.SupportsNativeGroup {
+		return "当前引擎不支持原生群模式"
+	}
+	if mode == "" && c.RequiresNativeGroup {
+		return "当前引擎不支持受控群模式"
+	}
+	return ""
 }
 
 type EventKind string
@@ -77,7 +91,7 @@ type TurnRequest struct {
 	GrantedSkills        []string // active delegated skill names granted for this scoped turn
 	DocNames             []string // optional archived docs/ filenames (synced to PromptInput.DocNames when empty)
 	OnPreview            func(text string)
-	Agent                string // codex | claude | opencode | future adapters
+	Agent                string // canonical CLI name
 	UserID               string // optional explicit user ID; falls back to SessionKey user segment
 	SessionKey           string // "<chat_id>:<user_id>:<agent>" for warm pool lookup
 	ThreadID             string // empty for fresh session, non-empty to resume
@@ -110,6 +124,24 @@ type TurnResult struct {
 	ForcedExit                           bool // confirmed answer, but the CLI hung during shutdown
 	confirmedResult                      bool // explicit successful terminal event with nonempty content
 	observedTool                         bool // includes incomplete events without a usable audit ID
+}
+
+// Check before emitting events. Interrupted turns can be saved for /continue,
+// so rejecting a mismatched ID only after a successful final frame is too late.
+func (r *TurnResult) bindThread(id, requested string) bool {
+	if id == "" {
+		return true
+	}
+	if requested != "" && id != requested || r.ThreadID != "" && id != r.ThreadID {
+		return false
+	}
+	r.ThreadID = id
+	return true
+}
+
+// A tool may already have run without a usable call ID or a progress event.
+func (r *TurnResult) hasToolActivity() bool {
+	return r != nil && (r.observedTool || r.ToolCalls != 0 || r.ToolReturns != 0 || r.ToolFailures != 0 || len(r.Tools) != 0 || r.hasGrants())
 }
 
 type CheckStatus struct {

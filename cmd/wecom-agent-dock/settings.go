@@ -39,6 +39,8 @@ func (w *setupWizard) availableAgents(cfg *config.Config) []string {
 	}
 	for _, check := range detect(context.Background(), cfg) {
 		switch {
+		case eng.Capabilities(check.Name).RequiresNativeGroup && (cfg.NativeGroupMode() == "" || cfg.DMPolicy != config.DefaultDMPolicy):
+			fmt.Fprintf(w.out, "  -  %s  设为默认引擎需要原生群和仅管理员私聊\n", check.Name)
 		case cfg.NativeGroupMode() != "" && !eng.Capabilities(check.Name).SupportsNativeGroup:
 			fmt.Fprintf(w.out, "  -  %s  不支持原生群\n", check.Name)
 		case !check.Available:
@@ -53,7 +55,7 @@ func (w *setupWizard) availableAgents(cfg *config.Config) []string {
 
 func (w *setupWizard) chooseAgent(available []string, current string) (string, error) {
 	if len(available) == 0 {
-		return "", errors.New("未发现兼容引擎。请安装并登录 Codex、Claude Code 或 OpenCode v2，把命令加入 PATH 后重试。")
+		return "", errors.New("未发现兼容引擎。请安装并登录与当前权限兼容的 CLI，加入 PATH 后重试。")
 	}
 	if current == "" {
 		return w.choose("默认 Agent", available)
@@ -153,10 +155,10 @@ func (w *setupWizard) expandSectionOnConflict() {
 }
 
 func (w *setupWizard) chooseMode(current string) (string, error) {
-	fmt.Fprintln(w.out, "  1. restricted   仅使用受控工具。使用 OpenCode 或限制工具权限时可选。")
+	fmt.Fprintln(w.out, "  1. restricted   仅使用受控工具。")
 	fmt.Fprintln(w.out, "  2. trusted      受控工具和经授权的技能。")
 	fmt.Fprintln(w.out, "  3. native       沿用本机 CLI 权限，可能写入。需要确认的操作可能失败。")
-	fmt.Fprintln(w.out, "  4. native-full  Codex / Claude Code。使用本机技能和 MCP，请求跳过 CLI 审批和 Codex 沙箱，可写入本地和远端。")
+	fmt.Fprintln(w.out, "  4. native-full  使用本机技能和 MCP，请求跳过 CLI 支持的审批和沙箱，可写入本地和远端。")
 	return w.chooseDefault("群权限", groupModes, current)
 }
 
@@ -325,12 +327,12 @@ func (w *setupWizard) confirmSave(cfg, prior *config.Config, firstSetup bool) er
 	}
 }
 
-var settingKeys = []string{
+// The first eight entries are also the numbered shortcuts in configure.
+var settingKeys = append([]string{
 	"default_agent", "default_role", "group_mode", "project_root", "sync.ttl_minutes", "dm_policy",
 	"concurrency.turn_timeout_seconds", "concurrency.queue_timeout_seconds",
-	"agents.codex.model", "agents.codex.effort", "agents.claude.model", "agents.claude.effort",
-	"agents.opencode.model", "access.wecom_cli", "agents.claude.use_model_settings",
-}
+	"access.wecom_cli", "agents.claude.use_model_settings",
+}, modelKeys...)
 
 func cmdSettings(args []string, input io.Reader, out io.Writer) int {
 	if len(args) == 0 {
@@ -596,14 +598,15 @@ func (w *setupWizard) reviewSettings(path string, next, prior *config.Config) {
 }
 
 func settingValue(cfg *config.Config, key, s string) (any, error) {
+	if slices.Contains(modelKeys, key) {
+		return modelSetting(key, s)
+	}
 	switch key {
 	case "agents.claude.use_model_settings":
 		if s == "true" || s == "false" {
 			return s == "true", nil
 		}
 		return nil, errors.New("agents.claude.use_model_settings 仅接受 true 或 false。")
-	case "agents.codex.model", "agents.codex.effort", "agents.claude.model", "agents.claude.effort", "agents.opencode.model":
-		return modelSetting(key, s)
 	case "access.wecom_cli":
 		return wecomCLISetting(s)
 	case "default_role":

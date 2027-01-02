@@ -25,14 +25,38 @@ type Engine struct {
 	pool     *SessionPool
 }
 
-func builtinAdapters(cfg config.AgentsConfig) []Adapter {
-	cl := NewClaudeAdapter(cfg.Claude)
-	cl.ApplyConfig(cfg)
-	return []Adapter{
+func builtinAdapters(cfg config.AgentsConfig) []DescribedAdapter {
+	return []DescribedAdapter{
 		NewCodexAdapter(cfg.Codex),
-		cl,
+		&ClaudeAdapter{cfg: cfg.Claude, codexHome: cfg.Codex.CodexHome},
 		NewOpenCodeAdapter(cfg.OpenCode),
+		newNativeCLI("pi", "Pi", cfg.Pi),
+		newNativeCLI("dsh", "DSH", cfg.DSH),
+		newNativeCLI("workbuddy", "WorkBuddy Code", cfg.WorkBuddy),
+		newNativeCLI("zcode", "ZCode", cfg.ZCode),
 	}
+}
+
+// BuiltinNames keeps the setup menu in the same order as /agent list.
+func BuiltinNames() []string {
+	list := builtinAdapters(config.AgentsConfig{})
+	names := make([]string, len(list))
+	for i, a := range list {
+		names[i] = a.Name()
+	}
+	return names
+}
+
+// Resolve a configuration snapshot without creating a session pool or a
+// second live engine on every policy comparison.
+func configuredAdapter(cfg config.AgentsConfig, name string) DescribedAdapter {
+	name = config.NormalizeAgent(name)
+	for _, a := range builtinAdapters(cfg) {
+		if name == a.Name() {
+			return a
+		}
+	}
+	return nil
 }
 
 func NewEngine(cfg config.AgentsConfig, poolOpts PoolOptions) *Engine {
@@ -110,12 +134,13 @@ func (e *Engine) Names() []string {
 // ValidateGroupDefaults uses adapter declarations, including newly registered
 // adapters. A missing native path must never silently switch to another policy.
 func (e *Engine) ValidateGroupDefaults(cfg *config.Config) error {
-	if cfg.NativeGroupMode() == "" {
-		return nil
-	}
 	for _, bot := range cfg.Bots {
 		name := override(bot.DefaultAgent, cfg.DefaultAgent)
-		if !e.Capabilities(name).SupportsNativeGroup {
+		caps := e.Capabilities(name)
+		if caps.RequiresNativeGroup && (cfg.NativeGroupMode() == "" || cfg.DMPolicy != config.DefaultDMPolicy) {
+			return fmt.Errorf("默认引擎 %s 需要原生群模式和仅管理员私聊，请更改 default_agent", name)
+		}
+		if cfg.NativeGroupMode() != "" && !caps.SupportsNativeGroup {
 			return fmt.Errorf("默认引擎 %s 不支持本机原生群模式，请更改 default_agent", name)
 		}
 	}
@@ -428,7 +453,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 			if perr == nil || ctx.Err() != nil || errors.Is(perr, ErrStaleSession) {
 				return res, perr
 			}
-			if !errors.Is(perr, ErrNotSent) || progressed || res.hasGrants() {
+			if !errors.Is(perr, ErrNotSent) || progressed || res.hasToolActivity() {
 				return res, fmt.Errorf("%w: %w", ErrOutcomeUnknown, perr)
 			}
 			slog.Warn("warm session unavailable before dispatch, falling back to one-shot",
@@ -441,7 +466,7 @@ func (e *Engine) RunTurn(ctx context.Context, req TurnRequest, onProgress Progre
 	renderPrompts(&req, isResume, req.PromptInput.ContextChanged)
 
 	res, err := execOnce(req)
-	if err != nil && errors.Is(err, ErrStaleSession) && isResume && !progressed && !res.hasGrants() && ctx.Err() == nil && !req.NoReplay {
+	if err != nil && errors.Is(err, ErrStaleSession) && isResume && !progressed && !res.hasToolActivity() && ctx.Err() == nil && !req.NoReplay {
 		slog.Warn("stale session detected in engine, retrying fresh",
 			"agent", adapter.Name(), "session_key", req.SessionKey)
 		e.EvictSession(req.SessionKey)
