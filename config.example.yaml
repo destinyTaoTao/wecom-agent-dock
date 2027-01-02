@@ -39,8 +39,8 @@ allowed_dm_users: []
 # - trusted 附加获准的技能、飞书读取和经过审查的查询脚本。
 # - native 直接使用运行账号的本机技能和 MCP，工具权限取决于所选 CLI。
 # - native-full 还请求跳过 CLI 审批和 Codex 沙箱。仅限完全可信的团队。
-# 两种原生模式都可能写入本地和远端。技能按自身流程共享经验，网关不筛选工具。
-# 原生模式不用配置 trusted_*、技能包、脚本或群 MCP。项目绑定和 /env 仅提供背景。
+# 两种原生模式都可能写入本地和远端。技能按自身流程共享经验。
+# 原生模式不用配置 trusted_*、技能包、脚本或群 MCP。Pi 会按当前 SIT 编号排除其他环境的 Toolbox 工具。
 group_mode: "restricted"
 
 # 可选。仅在 trusted 群为已安装的 lark-doc 开通文档读取。空值关闭。

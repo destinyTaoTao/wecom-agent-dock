@@ -154,7 +154,7 @@ func (w *setupWizard) promptModelField(c *config.Config, key string) (string, er
 	return w.readModelField(c, key, agent.LocalModelHints(c, name), nil)
 }
 
-func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.ModelHints, previous any) (string, error) {
+func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.ModelHints, pending map[string]any) (string, error) {
 	name, field, _ := strings.Cut(strings.TrimPrefix(key, "agents."), ".")
 	levels := config.EffortLevels(name)
 	label := "模型 ID（可填第三方模型或路由名）"
@@ -182,7 +182,7 @@ func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.M
 	}
 	current := currentSetting(c, key).(string)
 	display := w.modelLabel(c, key)
-	if v, ok := previous.(string); ok && v != current {
+	if v, ok := pending[key].(string); ok && v != current {
 		current, display = v, v
 		if v == "" {
 			display = "无覆盖"
@@ -194,10 +194,7 @@ func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.M
 		if err != nil {
 			return "", err
 		}
-		if s == "" {
-			return current, nil
-		}
-		if field == "model" && (strings.HasPrefix(s, "#") || len(hints.Models) > 0 && strings.Trim(s, "0123456789") == "") {
+		if field == "model" && s != "" && (strings.HasPrefix(s, "#") || len(hints.Models) > 0 && strings.Trim(s, "0123456789") == "") {
 			n, err := strconv.Atoi(strings.TrimPrefix(s, "#"))
 			if err != nil || n < 1 || n > len(hints.Models) {
 				fmt.Fprintln(w.out, "候选序号无效。请输入列表中的序号，纯数字模型 ID 请用 id 加空格和数字。")
@@ -211,11 +208,27 @@ func (w *setupWizard) readModelField(c *config.Config, key string, hints agent.M
 				s = levels[n-1]
 			}
 		}
-		value, err := modelSetting(key, s)
+		value := current
+		if s != "" {
+			value, err = modelSetting(key, s)
+		}
+		// Validate the pair once both fields are known, including when Enter
+		// keeps an old effort or a single setting was edited by key.
+		if err == nil && field == "effort" {
+			modelKey := "agents." + name + ".model"
+			model, ok := pending[modelKey].(string)
+			if !ok {
+				model, _ = currentSetting(c, modelKey).(string)
+			}
+			err = config.ValidateModel(name, model, value)
+		} else if err == nil && pending == nil {
+			effort, _ := currentSetting(c, "agents."+name+".effort").(string)
+			err = config.ValidateModel(name, value, effort)
+		}
 		if err == nil {
 			return value, nil
 		}
-		fmt.Fprintln(w.out, err)
+		fmt.Fprintln(w.out, err, "请重填，或输入 back 返回。")
 	}
 }
 
@@ -263,7 +276,7 @@ func (w *setupWizard) readProfile(c *config.Config, name string, initial bool) (
 			fmt.Fprintln(w.out, "检测到 ~/.claude/settings.json 中的模型认证。仅在允许受控会话使用该服务和账号时开启，凭据不会写入网关配置。")
 			v, err = w.promptSetting(c, key)
 		} else {
-			v, err = w.readModelField(c, key, hints, values[key])
+			v, err = w.readModelField(c, key, hints, values)
 		}
 		if errors.Is(err, errWizardBack) && i > 0 {
 			i--
@@ -299,7 +312,9 @@ func (w *setupWizard) setupProfile(c *config.Config) error {
 		if cli := c.Agents.NativeCLI(c.DefaultAgent); cli != nil {
 			prefix := "agents." + c.DefaultAgent + "."
 			cli.Model = values[prefix+"model"].(string)
-			cli.Effort = values[prefix+"effort"].(string)
+			if effort, ok := values[prefix+"effort"].(string); ok {
+				cli.Effort = effort
+			}
 		}
 	}
 	return nil

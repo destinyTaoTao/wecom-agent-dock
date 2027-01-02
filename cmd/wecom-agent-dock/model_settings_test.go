@@ -339,6 +339,29 @@ func TestClaudeProviderSettingsRequireExplicitOptIn(t *testing.T) {
 	}
 }
 
+func TestDSHProfileValidatesEffortAgainstPendingModel(t *testing.T) {
+	testcli.Isolate(t, t.TempDir())
+	cfg := config.DefaultConfig()
+	// A single setting key must fail at the input prompt, just like menu 9.
+	single, prompt := newTestWizard(t, wizardLines("high", "default"))
+	if v, err := single.promptSetting(cfg, "agents.dsh.effort"); err != nil || v != "" || !strings.Contains(prompt.String(), "DSH 覆盖模型") {
+		t.Fatalf("invalid single-field override accepted: %v, %v", v, err)
+	}
+	cfg.GroupMode, cfg.DefaultAgent = "native-full", "dsh"
+	w, out := newTestWizard(t, wizardLines("", "3", "back", "fixture/model", "high"))
+	w.navigating = true
+	if err := w.setupProfile(cfg); err != nil || cfg.Agents.DSH.Model != "fixture/model" || cfg.Agents.DSH.Effort != "high" || !strings.Contains(out.String(), "DSH 覆盖模型") {
+		t.Fatalf("could not correct the profile in place: %v, %s", err, out)
+	}
+	// Clearing the model while retaining the old effort must allow clearing
+	// that effort at the same prompt, without losing other wizard changes.
+	w, out = newTestWizard(t, wizardLines("default", "", "default"))
+	v, err := w.promptProfile(cfg, "dsh")
+	if err != nil || v["agents.dsh.model"] != "" || v["agents.dsh.effort"] != "" || !strings.Contains(out.String(), "DSH 覆盖模型") {
+		t.Fatalf("could not clear the profile in place: %v, %s", err, out)
+	}
+}
+
 func TestNativeModelSettingsRoundTrip(t *testing.T) {
 	home := t.TempDir()
 	testcli.Isolate(t, home)

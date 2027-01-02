@@ -19,6 +19,67 @@ import (
 
 const sampleNativeID = "00000000-0000-4000-8000-000000000001"
 
+func TestPiFiltersOtherToolboxEnvironments(t *testing.T) {
+	dir, work := t.TempDir(), t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", dir)
+	putFixture(t, filepath.Join(dir, "mcp.json"), `{"mcpServers":{"toolbox-sit6":{},"docs":{}}}`)
+	a := newNativeCLI("pi", "Pi", config.NativeCLIConfig{})
+	r := TurnRequest{WorkDir: work, NativeMode: config.NativeFull, PromptInput: PromptInput{IsGroup: true}}
+	check := func(want ...string) {
+		t.Helper()
+		args := a.args(r, "")
+		var blocked []string
+		if i := slices.Index(args, "--exclude-tools"); i >= 0 {
+			blocked = strings.Split(args[i+1], ",")
+		}
+		slices.Sort(want)
+		if !slices.Equal(blocked, want) {
+			t.Fatalf("targets %v, excluded %v, want %v", r.NativeEnvs, blocked, want)
+		}
+	}
+	check()
+	r.NativeEnvs = []string{}
+	// Pi keeps the case of server names and matches patterns case-sensitively.
+	putFixture(t, filepath.Join(work, ".pi", "mcp.json"), `{"mcpServers":{"Toolbox-SIT8":{},"docs":{}}}`)
+	check("mcp__toolbox_sit6__*", "mcp__Toolbox_SIT8__*")
+	r.NativeEnvs = []string{"sit2"}
+	check("mcp__toolbox_sit6__*", "mcp__Toolbox_SIT8__*")
+	putFixture(t, filepath.Join(work, ".pi", "mcp.json"), `{"mcpServers":{"toolbox-sit2":{},"toolbox_sit60":{},"toolbox-sit6":{}}}`)
+	r.ThreadID = sampleNativeID
+	check("mcp__toolbox_sit6__*", "mcp__toolbox_sit60__*")
+	r.NativeEnvs = []string{"sit6"}
+	check("mcp__toolbox_sit2__*", "mcp__toolbox_sit60__*")
+	r.NativeEnvs = []string{"sit2", "sit6"}
+	check("mcp__toolbox_sit60__*")
+	putFixture(t, filepath.Join(work, ".pi", "mcp.json"), `{"mcpServers":{"toolbox-pre-test":{}}}`)
+	r.NativeEnvs = []string{"pre-test"}
+	check("mcp__toolbox_sit6__*")
+	putFixture(t, filepath.Join(work, ".pi", "mcp.json"), `{"mcpServers":{"toolbox-sit4,read,*":{}}}`)
+	check("mcp__toolbox_*")
+	putFixture(t, filepath.Join(work, ".pi", "mcp.json"), "{")
+	check("mcp__toolbox_*")
+	r.draftRoot = t.TempDir()
+	check()
+}
+
+func TestPiCustomHomeAndWindowsJSON(t *testing.T) {
+	home := t.TempDir()
+	testcli.Isolate(t, home)
+	dir := filepath.Join(home, "pi-custom")
+	putFixture(t, filepath.Join(dir, "mcp.json"), "\ufeff"+`{"mcpServers":{"toolbox-sit3":{"headers":{"Authorization":"Bearer fixture-pi-profile"}}}}`)
+	req := TurnRequest{NativeEnvs: []string{"sit2"}, WorkDir: t.TempDir()}
+	for _, p := range []string{"~/pi-custom", dir} {
+		cfg := config.DefaultConfig()
+		cfg.Agents.Pi.Env = map[string]string{"PI_CODING_AGENT_DIR": p}
+		if got := piExcludedTools(cfg.Agents.Pi, req); got != "mcp__toolbox_sit3__*" {
+			t.Errorf("excluded %q, want only SIT3", got)
+		}
+		if !slices.Contains(ProviderSecrets(cfg.Agents), "fixture-pi-profile") {
+			t.Error("custom Pi MCP token missing from reply redaction")
+		}
+	}
+}
+
 func TestNativeCLINodeShimDoesNotShadowExecutable(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows npm shims")
@@ -233,6 +294,9 @@ func fakeNativeCLI(args []string) int {
 	}
 	if slices.Contains(args, "--help") {
 		fmt.Println("--profile --json --approval-policy --patch --permission-mode --session-id --mode --print --session --model --thinking --approve --resume --output-format --verbose --include-partial-messages --effort --dangerously-skip-permissions --prompt --attach --standalone --format --auto --file --add-dir")
+		if _, err := os.Stat(os.Args[0] + ".legacy-pi"); os.IsNotExist(err) {
+			fmt.Println("--exclude-tools")
+		}
 		return 0
 	}
 	name := os.Getenv("FAKE_NAME")
@@ -273,6 +337,11 @@ func fakeNativeCLI(args []string) int {
 	}
 	if !strings.Contains(string(raw), "fixture-question") {
 		return 3
+	}
+	if name == "pi" && strings.Contains(string(raw), "fixture-switch") {
+		if !slices.Contains(args, "mcp__toolbox_sit6__*") || !strings.Contains(string(raw), "本轮 Toolbox 仅限 SIT2") {
+			return 13
+		}
 	}
 	if strings.Contains(string(raw), "fixture-stale") {
 		switch name {
@@ -357,8 +426,20 @@ func TestNativeCLITurnAndCancellation(t *testing.T) {
 			if st := eng.CheckSelection(t.Context(), cfg, Selection{Agent: name}); !st.Available {
 				t.Fatal(st.Hint())
 			}
+			if name == "pi" {
+				marker := putFixture(t, bin+".legacy-pi", "")
+				t.Cleanup(func() { os.Remove(marker) })
+				if st := eng.CheckSelection(t.Context(), cfg, Selection{Agent: name}); st.Available || !strings.Contains(st.Hint(), "--exclude-tools") {
+					t.Fatal("missing Pi tool filter not detected", st.Hint())
+				}
+			}
 			work := t.TempDir()
 			req := TurnRequest{Agent: name, WorkDir: work, GroupDir: work, NativeMode: config.NativeFull, PromptInput: PromptInput{IsGroup: true, Question: "fixture-question"}}
+			if name == "pi" {
+				putFixture(t, filepath.Join(work, ".pi", "mcp.json"), `{"mcpServers":{"toolbox-sit6":{}}}`)
+				req.NativeEnvs = []string{"sit2"}
+				req.PromptInput.Question += " fixture-switch"
+			}
 			for range 2 {
 				res, err := eng.RunTurn(t.Context(), req, nil)
 				if err != nil || res.Answer != "done" || res.ThreadID == "" || res.WarmHit || req.ThreadID != "" && req.ThreadID != res.ThreadID {
@@ -457,7 +538,14 @@ func TestNativeCLIConfigAndRedaction(t *testing.T) {
 	}
 	home := t.TempDir()
 	testcli.Isolate(t, home)
+	t.Setenv("ZCODE_DATA_BASE_DIR", "~/user-profile")
+	putFixture(t, filepath.Join(home, "user-profile", ".zcode", "v2", "credential-secret"), "fixture-zcode-home-relative-secret")
 	cfg.Agents.ZCode.Env = map[string]string{"ZCODE_DATA_BASE_DIR": filepath.Join(home, "custom")}
+	cfg.Agents.ZCode.Env["ZCODE_CREDENTIAL_SECRET_FILE"] = putFixture(t, filepath.Join(home, "private", "store-key"), "fixture-zcode-managed-store-secret\n")
+	cfg.Agents.ZCode.Env["ZCODE_CREDENTIALS_FILE"] = putFixture(t, filepath.Join(home, "private", "assigned.json"), `{"refreshToken":"fixture-zcode-refresh","zcodejwttoken":"fixture-zcode-legacy"}`)
+	putFixture(t, filepath.Join(home, ".zcode", "v2", "credential-secret"), "fixture-default-zcode-credential-secret")
+	putFixture(t, filepath.Join(home, "private", "credential-secret"), "fixture-alternate-zcode-credential-secret")
+	putFixture(t, filepath.Join(home, ".zcode", "cli", "config.json"), `{"mcp":{"servers":{"demo":{"headers":{"Authorization":"Bearer fixture-zcode-mcp"}}}}}`)
 	cfg.Agents.DSH.Env["DSH_HOME"] = filepath.Join(home, "custom-dsh")
 	putFixture(t, filepath.Join(home, "custom", ".zcode", "v2", "provider_config.json"), `{"apiKey":"fixture-zcode-custom-key"}`)
 	putFixture(t, filepath.Join(home, "custom-dsh", ".credentials.yaml"), "version: 1\nrefs:\n  alias: fixture-dsh-file-key\nrecords:\n  sample:\n    payload:\n      access: fixture-dsh-access\n      refresh: fixture-dsh-refresh\n")
@@ -473,7 +561,11 @@ func TestNativeCLIConfigAndRedaction(t *testing.T) {
 		}
 	}
 	secrets := ProviderSecrets(cfg.Agents)
-	for _, secret := range []string{"fixture-zcode-custom-key", "fixture-dsh-file-key", "fixture-dsh-access", "fixture-dsh-refresh", "fixture-mcp-bearer", "fixture-mcp-api-key"} {
+	for _, secret := range []string{
+		"fixture-zcode-custom-key", "fixture-zcode-managed-store-secret", "fixture-zcode-refresh", "fixture-zcode-mcp",
+		"fixture-default-zcode-credential-secret", "fixture-alternate-zcode-credential-secret", "fixture-zcode-legacy", "fixture-zcode-home-relative-secret",
+		"fixture-dsh-file-key", "fixture-dsh-access", "fixture-dsh-refresh", "fixture-mcp-bearer", "fixture-mcp-api-key",
+	} {
 		if !slices.Contains(secrets, secret) {
 			t.Error("missing redaction for", secret)
 		}

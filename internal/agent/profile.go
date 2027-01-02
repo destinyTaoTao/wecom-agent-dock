@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -146,6 +147,11 @@ func ProviderSecrets(cfg config.AgentsConfig) []string {
 		for key, value := range spec.Env {
 			add(key, value)
 		}
+		for _, path := range spec.SecretFiles {
+			if filepath.IsAbs(path) {
+				add("secret", string(readModelFile(path)))
+			}
+		}
 		for _, p := range spec.Paths {
 			norm := normalizePathForCompare(p)
 			if norm != "" && !seenPaths[norm] {
@@ -186,7 +192,7 @@ func isSecretKeyName(key string) bool {
 	}
 	// Handle camelCase JSON credential keys such as accessToken, refreshToken, apiKey, clientSecret.
 	for _, suffix := range []string{
-		"ACCESSTOKEN", "REFRESHTOKEN", "IDTOKEN", "OAUTHTOKEN", "SESSIONTOKEN",
+		"ACCESSTOKEN", "REFRESHTOKEN", "IDTOKEN", "OAUTHTOKEN", "SESSIONTOKEN", "JWTTOKEN",
 		"APIKEY", "SECRETKEY", "CLIENTSECRET", "PRIVATEKEY", "ACCESSKEY",
 	} {
 		if strings.HasSuffix(upper, suffix) {
@@ -225,7 +231,7 @@ func collectProviderSecrets(path string, add func(key, value string)) {
 			add("token", value)
 		}
 		root, providerAuth = doc.Records, true
-	} else if json.Unmarshal(raw, &root) != nil {
+	} else if json.Unmarshal(bytes.TrimPrefix(raw, []byte("\ufeff")), &root) != nil {
 		return
 	}
 	var walk func(v any, depth int)

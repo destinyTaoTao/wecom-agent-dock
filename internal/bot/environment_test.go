@@ -7,6 +7,36 @@ import (
 	"github.com/destinyTaoTao/wecom-agent-dock/internal/config"
 )
 
+func TestNativeTargetsDoNotSubstituteAnEarlierEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		text, group string
+		want        []string
+	}{
+		{"群里默认是 SIT6，只查 SIT2 的订单", "sit6", []string{"sit2"}},
+		{"只在二套核实，SIT6 数据不适用", "sit6", []string{"sit2"}},
+		{"对比 SIT2 与第六套", "", []string{"sit2", "sit6"}},
+		{"只查 SIT2 和 SIT6 的日志", "sit5", []string{"sit2", "sit6"}},
+		{"查 SIT2，不要查 SIT6", "sit6", []string{"sit2"}},
+		{"从 SIT6 切回默认环境", "sit3", []string{"sit3"}},
+		{"从 SIT6 切换到 SIT2 查订单", "sit6", []string{"sit2"}},
+		{"分别查 SIT2 和 SIT6", "sit5", []string{"sit2", "sit6"}},
+		{"不用默认环境，继续查刚才的单", "sit2", []string{"sit6"}},
+		{"别查 SIT6，改查二套的流水", "sit6", []string{"sit2"}},
+		{"查二套优惠券发放记录", "sit6", []string{"sit2"}},
+		{"二套发券失败，帮忙查下", "sit6", []string{"sit2"}},
+		{"只看 SIT2abc 的变更", "sit5", []string{"sit6"}},
+		{"切回默认环境", "sit-12", []string{"sit12"}},
+		{"切回默认环境", "staging", []string{"staging"}},
+		{"切回默认环境", "", nil},
+		{"再看一套方案", "sit2", []string{"sit6"}},
+		{"查 1 套餐", "sit2", []string{"sit6"}},
+	} {
+		if got := nativeTargets(tc.text, tc.group, []string{"sit6"}); !slices.Equal(got, tc.want) {
+			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
 func TestEnvironmentScopesAndNumberedGaps(t *testing.T) {
 	c := config.DefaultConfig()
 	c.ReadOnlyMCP = map[string]config.ReadOnlyServer{

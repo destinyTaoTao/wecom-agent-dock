@@ -161,12 +161,11 @@ func (w *setupWizard) managePairing(path, op string, cfg *config.Config) error {
 		fmt.Fprintln(w.out, "未修改配对。")
 		return nil
 	}
-	guard, err := os.OpenFile(path+".edit-lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	unlock, err := acquireEditLock(path)
 	if err != nil {
-		return errEditChanged
+		return err
 	}
-	defer os.Remove(guard.Name())
-	defer guard.Close()
+	defer unlock()
 	now, e := os.ReadFile(path)
 	if e != nil || !bytes.Equal(now, before) {
 		return errEditChanged

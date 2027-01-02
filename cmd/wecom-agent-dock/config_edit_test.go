@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,24 @@ sync:
 		t.Fatal(err)
 	}
 	return path, raw
+}
+
+func TestEditLockConflictNamesLockAndPreservesWriter(t *testing.T) {
+	path, raw := editFixture(t)
+	lock := path + ".edit-lock"
+	if err := os.WriteFile(lock, []byte("writer"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := editConfigFile(path, raw, map[string]any{"default_agent": "claude"})
+	if !errors.Is(err, errEditChanged) || !strings.Contains(err.Error(), filepath.Base(lock)) {
+		t.Fatalf("missing lock diagnostic: %v", err)
+	}
+	if b, _ := os.ReadFile(lock); string(b) != "writer" {
+		t.Fatal("removed another writer's lock")
+	}
+	if b, _ := os.ReadFile(path); !bytes.Equal(b, raw) {
+		t.Fatal("changed a locked configuration")
+	}
 }
 
 func TestEditConfigFilePreservesRawReferences(t *testing.T) {

@@ -17,6 +17,42 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestNativeTargetFollowsTheConversation(t *testing.T) {
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+		c.GroupMode, c.DMPolicy = "native-full", "open"
+		s := c.ReadOnlyMCP["toolbox-sit3"]
+		s.Scopes = append(s.Scopes, "三套")
+		c.ReadOnlyMCP["toolbox-sit3"] = s
+	})
+	send := func(user, id, text string) { sendMsg(b, tr, "room", "group", user, id, text, "") }
+	send("admin1", "init", "/init")
+	send("admin1", "default", "/env 六套")
+	send("alice", "explicit", "查 SIT-2 的订单")
+	if _, err := b.ws.AppendFAQ("room", "常见问题", "历史信息提到了 SIT6", "管理员"); err != nil {
+		t.Fatal(err)
+	}
+	send("alice", "follow", "看看对应的流水")
+	send("alice", "no-default", "别用默认环境，继续查这笔订单")
+	send("bob", "separate", "查数据库")
+	send("bob", "exclude", "不要查 SIT6")
+	send("bob", "still-excluded", "再看看流水")
+	send("alice", "reset", "切回默认环境")
+	send("alice", "change", "查三套日志")
+	send("alice", "both", "对比测试2和 SIT6")
+	send("admin1", "rebind", "/env 五套")
+	send("alice", "after", "再查数据库")
+	calls := a.snapshotCalls()
+	want := []string{"sit2", "sit2", "sit2", "sit6", "", "", "sit6", "sit3", "sit2,sit6", "sit5"}
+	if len(calls) != len(want) {
+		t.Fatalf("got %d native turns", len(calls))
+	}
+	for i, r := range calls {
+		if got := strings.Join(r.NativeEnvs, ","); got != want[i] || r.NativeEnvs == nil || len(r.ReadOnlyMCP) > 0 {
+			t.Errorf("turn %d targets %q, want %q", i+1, got, want[i])
+		}
+	}
+}
+
 func TestNativeGroupAdmissionAndResume(t *testing.T) {
 	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
 		c.GroupMode = "native-full"

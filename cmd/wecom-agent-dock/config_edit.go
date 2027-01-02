@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -179,19 +180,36 @@ func replaceConfigFile(path string, before, data []byte) error {
 	})
 }
 
+func editLockError(path string, err error) error {
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%w。发现同目录锁文件 %s.edit-lock，请先确认没有其他编辑进程，再清理残留锁", errEditChanged, filepath.Base(path))
+	}
+	return errEditChanged
+}
+
+// Keep the writer lock through replacement even on Windows, where the old
+// file has to be closed before the rename. Never reclaim another writer's lock.
+func acquireEditLock(path string) (func(), error) {
+	guard, err := os.OpenFile(path+".edit-lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, editLockError(path, err)
+	}
+	return func() {
+		guard.Close()
+		os.Remove(guard.Name())
+	}, nil
+}
+
 func replaceCheckedFile(path string, before, data []byte, validate func(string) error) error {
 	original, err := os.Lstat(path)
 	if err != nil || !original.Mode().IsRegular() || original.Mode().Perm()&0200 == 0 {
 		return errEditChanged
 	}
-	// Windows requires closing the old file before replacement. Keep a
-	// separate writer lock across that last check and the rename.
-	guard, err := os.OpenFile(path+".edit-lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	unlock, err := acquireEditLock(path)
 	if err != nil {
-		return errEditChanged
+		return err
 	}
-	defer os.Remove(guard.Name())
-	defer guard.Close()
+	defer unlock()
 	current, err := lockEditConfig(path)
 	if err != nil {
 		return errEditChanged

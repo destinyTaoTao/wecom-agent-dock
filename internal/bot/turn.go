@@ -683,6 +683,10 @@ func (b *Bot) executeTurn(
 			contextChanged = storedHash != curHash
 			if storedHash == curBaseHash || strings.HasPrefix(storedHash, curBaseHash+":") {
 				previous = last.turnRoute
+			} else if !workspaceChanged {
+				// A FAQ or role change refreshes the prompt, not the target of
+				// the open investigation. Changing /env changes workspaceKey.
+				previous.NativeEnvs = last.NativeEnvs
 			}
 		} else {
 			log.Info("auto-rotating session for freshness",
@@ -706,9 +710,12 @@ func (b *Bot) executeTurn(
 	var turnMCP map[string]config.ReadOnlyServer
 	var dropEnvVars []string
 	var skillDirs []string
+	if !scopedTurn {
+		meta.NativeEnvs = nativeTargets(msg.Text, g.DefaultEnv, previous.NativeEnvs)
+	}
 	if nativeMode != "" {
-		// Keep the user's text and the CLI's own tool catalog intact. A default
-		// environment is a hint, not a restriction or evidence of a connection.
+		// The requested environment is not proof of a connection. Only the
+		// native adapter knows whether its own tool catalog can be filtered.
 		if g.DefaultEnv != "" {
 			activeEnvNote = fmt.Sprintf("群默认环境为 %s。优先按本轮明确指定的环境查询，续问沿用该问题的目标环境。未明确时再参考群默认值。", strings.ToUpper(g.DefaultEnv))
 			if workspaceChanged {
@@ -777,6 +784,7 @@ func (b *Bot) executeTurn(
 	curHash += "\n" + string(raw)
 	req := agent.TurnRequest{
 		NativeMode:           nativeMode,
+		NativeEnvs:           meta.NativeEnvs,
 		ReadOnlyMCP:          turnMCP,
 		DropEnvVars:          dropEnvVars,
 		TrustedGroup:         trustedGroup,

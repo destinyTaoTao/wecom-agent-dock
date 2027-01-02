@@ -15,6 +15,7 @@ import (
 type turnRoute struct {
 	Servers     []string `json:"Servers,omitempty"`
 	MissingEnvs []string `json:"MissingEnvs,omitempty"` // normalized env IDs only (e.g. "SIT2")
+	NativeEnvs  []string `json:"NativeEnvs,omitzero"`   // nil: no preference; []: no target left after exclusions
 	Skill       string   `json:"Skill,omitempty"`
 }
 
@@ -28,7 +29,11 @@ type routeDecision struct {
 
 // A NUL represents a known, configured scope during comparison parsing only.
 // Missing explicit numbered environments are still reported, without fallback.
-const envSpan = `(?:sit-?\d+|测试\d+|\x00)`
+const (
+	envSpan         = `(?:sit-?\d+|测试\d+|\x00)`
+	exclusiveEnvCue = `(?:只在|仅在|只看|仅看|只查|仅查|只对比|仅对比|只比较|仅比较|局限在|限定在)`
+	nativeEnvList   = `(?:默认环境|` + envSpan + `(?:\s*(?:和|与|跟|及|、|/|vs\.?)\s*` + envSpan + `)*)`
+)
 
 var (
 	reExplicitSITRaw       = regexp.MustCompile(`(?i)sit-?\d+`)
@@ -37,7 +42,9 @@ var (
 	reNormalizedSITEnv     = regexp.MustCompile(`^SIT\d+$`)
 	reCrossEnvPreposition  = regexp.MustCompile(`(?i)(?:和|与|跟|同|拿)\s*` + envSpan + `\s*(?:做?对比|做?比较|比一下|对比|比较)`)
 	reCrossEnvAfterCompare = regexp.MustCompile(`(?i)(?:对比|比较)(?:一下|下)?(?:和|与|跟)\s*` + envSpan)
-	reExclusiveSingleEnv   = regexp.MustCompile(`(?i)(?:只在|仅在|只看|仅看|只查|仅查|只对比|仅对比|只比较|仅比较|局限在|限定在)\s*` + envSpan)
+	reExclusiveSingleEnv   = regexp.MustCompile(`(?i)` + exclusiveEnvCue + `\s*` + envSpan)
+	reNativeSelection      = regexp.MustCompile(`(?i)(?:` + exclusiveEnvCue + `|切换到|切到|切回|换到|改查)\s*` + nativeEnvList)
+	reExcludedEnv          = regexp.MustCompile(`(?i)(?:不要|不许|禁止|不|(?:^|[\s，,。；;请])别)(?:再)?(?:使用|用|去|查询|查|看|访问|在|改查|切回|切换到|切到)?\s*` + nativeEnvList)
 	reInEnvCompareScope    = regexp.MustCompile(`(?i)在\s*` + envSpan + `\s*(?:环境)?(?:内|内部|中|里|里面|下)\s*(?:[^，,。！？!?;；]{0,6})(?:对比|比较)`)
 	reCompareInEnv         = regexp.MustCompile(`(?i)(?:对比|比较)(?:一下|下)?\s*` + envSpan + `\s*(?:环境)?(?:内部?|中|里|里面|下)`)
 	reNonEnvPairConj       = regexp.MustCompile(`(?i)(?:以及|及其|和|与|跟|同|及|、|，|,|\s+/\s+|\bvs\.?\b)`)
@@ -102,7 +109,7 @@ var (
 	setDigits   = map[string]string{"一": "1", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"}
 	numberedSet = regexp.MustCompile(`(?:第\s*)?([1-9][0-9]*|[一二三四五六七八九])\s*套`)
 	setPrefix   = regexp.MustCompile(`(?:查|看|查下|看下|查一下|看一下|对比|比较|核对|切到|换到|切回|切换到|去|在|用|从|和|与|跟|环境|[，,：:、。？！])$`)
-	setSuffix   = regexp.MustCompile(`(?i)^(?:$|redis|mysql|sql|k8s|pod|[a-z][a-z0-9]*-[a-z0-9]|[，,：:、。？！?!]|环境|日志|订单|服务|接口|数据库?|配置|请求|问题|结果|异常|错误|测试|对比|比较|做对比|做比较|排查|的|看|查|上|里|中|下|和|与|跟|呢)`)
+	setSuffix   = regexp.MustCompile(`(?i)^(?:$|redis|mysql|sql|k8s|pod|[a-z][a-z0-9]*-[a-z0-9]|[，,：:、。？！?!]|环境|日志|订单|流水|优惠券|发券|服务|接口|数据库?|配置|请求|问题|结果|异常|错误|测试|对比|比较|做对比|做比较|核实|排查|的|看|查|上|里|中|下|和|与|跟|呢)`)
 	devBranch   = regexp.MustCompile(`(?i)(?:\bdev\b\s*分支|分支\s*[:：]?\s*\bdev\b)`)
 )
 
@@ -127,6 +134,10 @@ func environmentText(cfg *config.Config, text string) string {
 	if !numbered {
 		return text
 	}
+	return expandNumberedSets(text, aliases)
+}
+
+func expandNumberedSets(text string, aliases map[string]bool) string {
 	var out strings.Builder
 	last := 0
 	for _, loc := range numberedSet.FindAllStringSubmatchIndex(text, -1) {
@@ -194,6 +205,49 @@ func numberedEnvironment(raw string) string {
 		return n
 	}
 	return ""
+}
+
+// A native CLI owns its server catalog. Pass it the requested environments,
+// including unavailable targets, without selecting any gateway MCP servers.
+func nativeTargets(text, defaultEnv string, previous []string) []string {
+	text = expandNumberedSets(text, nil)
+	env := numberedEnvironment(defaultEnv)
+	if env == "" {
+		env = nativeEnvironmentName(defaultEnv)
+	}
+	// "不要查 SIT6" cannot select SIT6, even via an earlier turn or /env.
+	var excluded []string
+	text = reExcludedEnv.ReplaceAllStringFunc(text, func(clause string) string {
+		if refersToDefaultEnv(clause) {
+			excluded = append(excluded, env)
+		} else {
+			excluded = append(excluded, extractExplicitEnvTargets(clause)...)
+		}
+		return " "
+	})
+	// Keep the destination of a switch, or the entire list in "只查 SIT2 和 SIT6".
+	if loc := reNativeSelection.FindStringIndex(text); loc != nil && (loc[1] == len(text) || !isASCIIAlphaNumByte(text[loc[1]])) {
+		text = text[loc[0]:loc[1]]
+	}
+	targets := extractExplicitEnvTargets(text)
+	if len(targets) != 0 {
+		sort.Strings(targets)
+	} else if previous != nil && !refersToDefaultEnv(text) {
+		targets = previous
+	} else if env != "" {
+		targets = []string{env}
+	}
+	if len(excluded) == 0 {
+		return targets
+	}
+	// Preserve an explicit empty selection on follow-ups until a new target is given.
+	allowed := make([]string, 0, len(targets))
+	for _, target := range targets {
+		if !slices.Contains(excluded, target) {
+			allowed = append(allowed, target)
+		}
+	}
+	return allowed
 }
 
 // A role such as dev, a repository name or the escalation template may

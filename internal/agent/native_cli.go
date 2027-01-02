@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -70,13 +72,25 @@ func (a *nativeCLI) ExecutionPolicy() any {
 	return c
 }
 
+// The first path is the effective CLI setting. Redaction also covers the
+// inherited path when it is overridden for this engine.
+func nativePaths(env map[string]string, key string) []string {
+	inherited := os.Getenv(key)
+	for k, path := range env {
+		if envKeyNorm(k) == key {
+			return []string{path, inherited}
+		}
+	}
+	return []string{inherited}
+}
+
 func (a *nativeCLI) CredentialSpec(_ *config.Config, home string) CredentialSpec {
 	c := a.cfg.Load()
 	spec := CredentialSpec{Env: c.Env}
 	switch a.name {
 	case "pi":
-		for _, p := range []string{filepath.Join(home, ".pi", "agent"), os.Getenv("PI_CODING_AGENT_DIR"), c.Env["PI_CODING_AGENT_DIR"]} {
-			spec.Paths = appendCredentialFiles(spec.Paths, p, "auth.json", "models.json", "mcp.json")
+		for _, p := range append(nativePaths(c.Env, "PI_CODING_AGENT_DIR"), filepath.Join(home, ".pi", "agent")) {
+			spec.Paths = appendCredentialFiles(spec.Paths, config.ExpandHome(p), "auth.json", "models.json", "mcp.json")
 		}
 	case "dsh":
 		for _, p := range []string{filepath.Join(home, ".dsh"), os.Getenv("DSH_HOME"), c.Env["DSH_HOME"]} {
@@ -85,12 +99,30 @@ func (a *nativeCLI) CredentialSpec(_ *config.Config, home string) CredentialSpec
 	case "workbuddy":
 		spec.Paths = appendCredentialFiles(nil, home, ".codebuddy/models.json", ".codebuddy/settings.json", ".codebuddy/.credentials.json", ".codebuddy/.mcp.json")
 	case "zcode":
-		spec.Paths = appendCredentialFiles(nil, home, ".zcode/v2/provider_config.json", ".zcode/config.json", ".agents/mcp.json")
-		for _, p := range []string{zcodeProviderPath(home, c.Env), os.Getenv("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"), c.Env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"]} {
+		spec.Paths = appendCredentialFiles(nil, home, ".zcode/config.json", ".agents/mcp.json")
+		// ZCode can manage its own secret next to the credentials file.
+		addStore := func(p string) {
+			if filepath.IsAbs(p) {
+				spec.Paths = append(spec.Paths, p)
+				spec.SecretFiles = append(spec.SecretFiles, filepath.Join(filepath.Dir(p), "credential-secret"))
+			}
+		}
+		for _, base := range append(nativePaths(c.Env, "ZCODE_DATA_BASE_DIR"), home) {
+			base = config.ExpandHome(base)
+			if filepath.IsAbs(base) {
+				spec.Paths = appendCredentialFiles(spec.Paths, base, ".zcode/v2/provider_config.json", ".zcode/cli/config.json")
+				addStore(filepath.Join(base, ".zcode", "v2", "credentials.json"))
+			}
+		}
+		for _, p := range nativePaths(c.Env, "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE") {
 			if filepath.IsAbs(p) {
 				spec.Paths = append(spec.Paths, p)
 			}
 		}
+		for _, p := range nativePaths(c.Env, "ZCODE_CREDENTIALS_FILE") {
+			addStore(p)
+		}
+		spec.SecretFiles = append(spec.SecretFiles, nativePaths(c.Env, "ZCODE_CREDENTIAL_SECRET_FILE")...)
 	}
 	return spec
 }
@@ -128,6 +160,10 @@ func (a *nativeCLI) CheckScope(ctx context.Context, surface CheckSurface, cfg *c
 		}
 	}
 	args := a.args(TurnRequest{ThreadID: "probe", GroupDir: "probe", NativeMode: mode, Model: c.Model, Effort: c.Effort}, "")
+	if a.name == "pi" {
+		// Check the conditional flag even when today's catalog has no conflicts.
+		args = append(args, "--exclude-tools")
+	}
 	return checkFlags(ctx, st, cmd, extractCheckFlags(args)...)
 }
 
@@ -147,6 +183,59 @@ func validNativeSession(name, id string) bool {
 	return ok && cliSessionID.MatchString(rest)
 }
 
+// Pi merges the user and project catalogs, normalizing '-' to '_' in tool
+// names. Exclude other Toolbox servers at registration so codemode and
+// resumed sessions cannot call them. Leave unrelated native tools intact.
+func piExcludedTools(c config.NativeCLIConfig, r TurnRequest) string {
+	if r.NativeEnvs == nil {
+		return ""
+	}
+	const all = "mcp__toolbox_*"
+	dir := config.ExpandHome(nativePaths(c.Env, "PI_CODING_AGENT_DIR")[0])
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return all
+		}
+		dir = filepath.Join(home, ".pi", "agent")
+	} else if !filepath.IsAbs(dir) {
+		dir = filepath.Join(r.WorkDir, dir)
+	}
+	var denied []string
+	for _, path := range []string{filepath.Join(dir, "mcp.json"), filepath.Join(r.WorkDir, ".pi", "mcp.json")} {
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			continue
+		}
+		var catalog struct {
+			Servers map[string]json.RawMessage `json:"mcpServers"`
+		}
+		if json.Unmarshal(bytes.TrimPrefix(readModelFile(path), []byte("\ufeff")), &catalog) != nil {
+			return all
+		}
+		for name := range catalog.Servers {
+			server := strings.ReplaceAll(name, "-", "_")
+			env, ok := strings.CutPrefix(strings.ToLower(server), "toolbox_")
+			if !ok {
+				continue
+			}
+			// A project-supplied name must never introduce another CLI pattern.
+			if strings.ContainsAny(server, "*,\x00") {
+				return all
+			}
+			if !slices.ContainsFunc(r.NativeEnvs, func(target string) bool {
+				return strings.ReplaceAll(target, "-", "_") == env
+			}) {
+				denied = append(denied, "mcp__"+server+"__*")
+			}
+		}
+	}
+	if len(r.NativeEnvs) == 0 && len(denied) == 0 {
+		return all
+	}
+	slices.Sort(denied)
+	return strings.Join(slices.Compact(denied), ",")
+}
+
 func (a *nativeCLI) args(r TurnRequest, file string) []string {
 	full := r.NativeMode == config.NativeFull
 	var args []string
@@ -164,6 +253,7 @@ func (a *nativeCLI) args(r TurnRequest, file string) []string {
 		if r.draftRoot != "" {
 			return append(args, "--no-session", "--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-approve", "--offline")
 		}
+		add("--exclude-tools", piExcludedTools(*a.cfg.Load(), r))
 		if full {
 			args = append(args, "--approve")
 		}
@@ -362,6 +452,15 @@ func (a *nativeCLI) RunOneShot(ctx context.Context, r TurnRequest, emit EventFun
 		spec.ExtraEnv, err = a.draftEnv(r)
 		if err != nil {
 			return nil, err
+		}
+	}
+	if a.name == "pi" && slices.Contains(spec.Args, "--exclude-tools") {
+		// A resumed session can remember tools that are absent on this turn.
+		if len(r.NativeEnvs) == 0 {
+			spec.Stdin = "本轮已排除所有 Toolbox 查询。需要查数据时，请先让用户明确目标环境。\n" + spec.Stdin
+		} else {
+			spec.Stdin = "本轮 Toolbox 仅限 " + strings.ToUpper(strings.Join(r.NativeEnvs, "、")) +
+				"。其他环境已排除。以本轮实际发现的工具为准，不引用历史清单。未发现对应工具时请说明不可用并停止查询。\n" + spec.Stdin
 		}
 	}
 	if a.name == "zcode" {

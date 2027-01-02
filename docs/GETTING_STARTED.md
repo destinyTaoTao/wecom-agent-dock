@@ -738,7 +738,7 @@ access:
 | --- | --- | --- |
 | Codex、Claude Code | `codex`、`claude` | 沿用各自的技能、MCP 和审批策略，`native-full` 的参数见上表 |
 | [OpenCode v2](https://opencode.ai/docs/cli/commands) | `opencode run --standalone` | 使用本机配置和插件，`native-full` 追加 `--auto`。切回受控群时仅使用网关本地只读工具 |
-| [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) | `pi --mode json --print`，用户配置在 `~/.pi/agent` | CLI 的本机工具本身可能有写权限。`native-full` 追加 `--approve` 信任本次运行的项目配置 |
+| [Pi](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) | `pi --mode json --print`，用户配置在 `~/.pi/agent` | 需要支持 `--exclude-tools`。CLI 的本机工具本身可能有写权限。`native-full` 追加 `--approve` 信任本次运行的项目配置 |
 | [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/bundle/headless/README.md) | `dsh --profile headless` | 使用 headless 下启用的技能和 MCP。需要人工审批的步骤会被拒绝，`native-full` 使用 `danger-full-access` |
 | [WorkBuddy Code](https://www.workbuddy.ai/docs/zh/cli/reference) | `codebuddy --print`，`/agent codebuddy` 也可切换 | 需要可独立工作的命令行版。普通 `native` 需提前在本机授权所需工具，尤其注意延迟加载的 MCP 工具 |
 | [ZCode](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/13-automation.md) | `zcode --prompt`，也可将 `agents.zcode.binary` 指向桌面版随附的 `zcode.cjs` 绝对路径，用 Node 运行 | 请求通过临时文本附件传入。`native-full` 使用 `yolo`。仅返回最终结果，没有逐个工具的进度和计数 |
@@ -750,7 +750,9 @@ Pi、DSH、WorkBuddy Code、ZCode 仅用于原生群和管理员会话。设为�
 - **技能和脚本**按原位置加载。网关不镜像技能，不重写 `SKILL.md`，不代理原生 MCP，不注入 `dock_read`。不需要 `trusted_skill_packs`、`trusted_queries`、`trusted_lark_*`、技能触发词或脚本摘要。飞书查询沿用本机技能和登录身份。`/grant`、`/revoke` 及受控工具的白名单不限制原生调用。
 - **CLI 配置**以运行账号、工作目录和环境为准。可用 `agents.codex.codex_home` 指定 Codex 主目录，留空时由 CLI 处理 `CODEX_HOME`。Claude Code 沿用本机 `CLAUDE_CONFIG_DIR` 等环境。`agents.<引擎>.env` 仍生效。模型和推理强度可由 `/agent` 或配置指定。管理员专用的 `sandbox_mode`、`permission_mode`、`extra_args` 不传给原生群。
 - **项目设置**跟随 CLI 的实际启动目录。分支工作树的路径可能和原仓库不同。用户级、项目级和仅在本机某个项目启用的 MCP 可见范围不同。每个 CLI 各自管理 MCP，网关不会在引擎间复制配置。[Claude Code 的 MCP 配置范围](https://code.claude.com/docs/en/mcp) · [Claude Code 的权限模式](https://code.claude.com/docs/en/permissions)
-- **群背景**仍包含绑定项目、分支、环境、引用和群资料。`/env` 提供默认环境，不筛选原生工具。查了哪个环境，请以实际工具返回的信息为准。普通成员私聊继续受限。如果开启普通私聊或管理员额外注入，则仍需保证它们用到的 `read_only_mcp` 配置有效。
+- **群背景**仍包含绑定项目、分支、环境、引用和群资料。`/env` 提供默认环境。查了哪个环境，请以实际工具返回的信息为准。普通成员私聊继续受限。如果开启普通私聊或管理员额外注入，则仍需保证它们用到的 `read_only_mcp` 配置有效。
+- **Pi 的 SIT 查询**优先使用本轮点名的环境，续问沿用上轮目标，未指定时再用群默认值。例如群默认 SIT8，发“切到 SIT3 查订单”后追问“对应流水呢”，两轮都排除 `toolbox-sit8`。缺少 SIT3 工具时不能换环境代查。要对比两套环境，请同时写明两个编号。要恢复群设置，可说“切回默认环境”。
+- **Pi 的筛选范围**是用户和项目 `mcp.json` 中按 `toolbox-<环境>` 命名的服务。明确排除当前环境且没有其他目标时，Pi 会停用这些查询工具，直到重新指定环境。管理员私聊也适用。Shell、其他工具和其他引擎仍按各自权限运行。
 
 #### 新装技能后如何确认生效
 

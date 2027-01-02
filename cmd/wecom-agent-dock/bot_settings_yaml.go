@@ -257,7 +257,7 @@ func repairCredential(path, file string, before, data []byte, parent os.FileInfo
 	name := filepath.Base(file)
 	guard, err := dir.OpenFile(name+".edit-lock", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return errEditChanged
+		return editLockError(name, err)
 	}
 	defer dir.Remove(name + ".edit-lock")
 	defer guard.Close()
@@ -389,12 +389,11 @@ func (w *setupWizard) rotateBotCredentials(path string, before []byte, cfg *conf
 		return invalid
 	}
 	// Serialize with both configuration edits and credential rotations.
-	guard, err := os.OpenFile(path+".edit-lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	unlock, err := acquireEditLock(path)
 	if err != nil {
-		return errEditChanged
+		return err
 	}
-	defer os.Remove(guard.Name())
-	defer guard.Close()
+	defer unlock()
 	current, err := lockEditConfig(path)
 	if err != nil {
 		return errEditChanged

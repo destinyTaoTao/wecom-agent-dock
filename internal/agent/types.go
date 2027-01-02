@@ -77,6 +77,7 @@ type TokenUsage struct {
 type TurnRequest struct {
 	draftRoot            string            // set only by Engine.Draft, never by chat or configuration
 	NativeMode           config.NativeMode // explicit local group policy, never sourced from message text
+	NativeEnvs           []string          // nil: no preference; empty: no eligible environment
 	ReadOnlyMCP          map[string]config.ReadOnlyServer
 	DropEnvVars          []string // env var names only (never values) stripped from scoped CLI subprocesses
 	TrustedGroup         bool     // true when config group_mode=trusted grants local troubleshooting skills in company-internal chats
@@ -193,10 +194,11 @@ const (
 )
 
 type CredentialSpec struct {
-	Env       map[string]string
-	Paths     []string
-	Warnings  []string
-	NeedLinks bool
+	Env         map[string]string
+	Paths       []string
+	SecretFiles []string // Each file contains one opaque secret, not a configuration document.
+	Warnings    []string
+	NeedLinks   bool
 }
 
 // DescribedAdapter is the self-describing metadata, profile, surface-probe, and
