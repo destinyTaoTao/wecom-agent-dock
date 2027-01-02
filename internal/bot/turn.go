@@ -711,7 +711,7 @@ func (b *Bot) executeTurn(
 	var dropEnvVars []string
 	var skillDirs []string
 	if !scopedTurn {
-		meta.NativeEnvs = nativeTargets(msg.Text, g.DefaultEnv, previous.NativeEnvs)
+		meta.NativeEnvs = nativeTargets(cfg, msg.Text, g.DefaultEnv, previous.NativeEnvs)
 	}
 	if nativeMode != "" {
 		// The requested environment is not proof of a connection. Only the

@@ -26,6 +26,9 @@ func TestNativeModeRequiresExplicitLocalChoice(t *testing.T) {
 			t.Errorf("invalid mode %q accepted", invalid)
 		}
 	}
+	if _, err := Parse([]byte("native_dev_sit: -1")); err == nil {
+		t.Fatal("accepted negative SIT number")
+	}
 }
 
 func TestNativePolicyNeverInstantiatesUnusedTools(t *testing.T) {

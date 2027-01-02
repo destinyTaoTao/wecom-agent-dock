@@ -343,6 +343,11 @@ func fakeNativeCLI(args []string) int {
 			return 13
 		}
 	}
+	if name == "pi" && strings.Contains(string(raw), "fixture-return") {
+		if slices.Contains(args, "--exclude-tools") || !strings.Contains(string(raw), "本轮 Toolbox 仅限 SIT6") {
+			return 14
+		}
+	}
 	if strings.Contains(string(raw), "fixture-stale") {
 		switch name {
 		case "pi":
@@ -446,6 +451,13 @@ func TestNativeCLITurnAndCancellation(t *testing.T) {
 					t.Fatalf("result %+v err %v", res, err)
 				}
 				req.ThreadID = res.ThreadID
+			}
+			if name == "pi" {
+				req.NativeEnvs = []string{"sit6"}
+				req.PromptInput.Question = "fixture-question fixture-return"
+				if res, err := eng.RunTurn(t.Context(), req, nil); err != nil || res.ThreadID != req.ThreadID {
+					t.Fatalf("resume with only the requested server: %v", err)
+				}
 			}
 			req.PromptInput.Question = "fixture-question fixture-stale"
 			if _, err := eng.RunTurn(t.Context(), req, nil); !errors.Is(err, ErrStaleSession) {

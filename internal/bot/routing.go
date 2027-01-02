@@ -44,7 +44,7 @@ var (
 	reCrossEnvAfterCompare = regexp.MustCompile(`(?i)(?:对比|比较)(?:一下|下)?(?:和|与|跟)\s*` + envSpan)
 	reExclusiveSingleEnv   = regexp.MustCompile(`(?i)` + exclusiveEnvCue + `\s*` + envSpan)
 	reNativeSelection      = regexp.MustCompile(`(?i)(?:` + exclusiveEnvCue + `|切换到|切到|切回|换到|改查)\s*` + nativeEnvList)
-	reExcludedEnv          = regexp.MustCompile(`(?i)(?:不要|不许|禁止|不|(?:^|[\s，,。；;请])别)(?:再)?(?:使用|用|去|查询|查|看|访问|在|改查|切回|切换到|切到)?\s*` + nativeEnvList)
+	reExcludedEnv          = regexp.MustCompile(`(?i)(?:不要|不许|禁止|排除掉?|不|(?:^|[\s，,。；;请])别)(?:再)?(?:使用|用|去|查询|查|看|访问|在|改查|切回|切换到|切到)?\s*` + nativeEnvList)
 	reInEnvCompareScope    = regexp.MustCompile(`(?i)在\s*` + envSpan + `\s*(?:环境)?(?:内|内部|中|里|里面|下)\s*(?:[^，,。！？!?;；]{0,6})(?:对比|比较)`)
 	reCompareInEnv         = regexp.MustCompile(`(?i)(?:对比|比较)(?:一下|下)?\s*` + envSpan + `\s*(?:环境)?(?:内部?|中|里|里面|下)`)
 	reNonEnvPairConj       = regexp.MustCompile(`(?i)(?:以及|及其|和|与|跟|同|及|、|，|,|\s+/\s+|\bvs\.?\b)`)
@@ -108,8 +108,8 @@ func extractExplicitEnvTargets(text string) []string {
 var (
 	setDigits   = map[string]string{"一": "1", "二": "2", "三": "3", "四": "4", "五": "5", "六": "6", "七": "7", "八": "8", "九": "9"}
 	numberedSet = regexp.MustCompile(`(?:第\s*)?([1-9][0-9]*|[一二三四五六七八九])\s*套`)
-	setPrefix   = regexp.MustCompile(`(?:查|看|查下|看下|查一下|看一下|对比|比较|核对|切到|换到|切回|切换到|去|在|用|从|和|与|跟|环境|[，,：:、。？！])$`)
-	setSuffix   = regexp.MustCompile(`(?i)^(?:$|redis|mysql|sql|k8s|pod|[a-z][a-z0-9]*-[a-z0-9]|[，,：:、。？！?!]|环境|日志|订单|流水|优惠券|发券|服务|接口|数据库?|配置|请求|问题|结果|异常|错误|测试|对比|比较|做对比|做比较|核实|排查|的|看|查|上|里|中|下|和|与|跟|呢)`)
+	setPrefix   = regexp.MustCompile(`(?:查|看|查下|看下|查一下|看一下|对比|比较|核对|排除掉?|切到|换到|切回|切换到|去|在|用|从|和|与|跟|环境|[，,：:、。？！])$`)
+	setSuffix   = regexp.MustCompile(`(?i)^(?:$|redis|mysql|sql|k8s|pod|[a-z][a-z0-9]*[-_][a-z0-9]|[，,：:、。？！?!]|环境|日志|活动|订单|流水|优惠券|发券|服务|接口|数据库?|配置|请求|问题|结果|异常|错误|测试|对比|比较|做对比|做比较|核实|排查|的|看|查|上|里|中|下|和|与|跟|呢)`)
 	devBranch   = regexp.MustCompile(`(?i)(?:\bdev\b\s*分支|分支\s*[:：]?\s*\bdev\b)`)
 )
 
@@ -146,7 +146,8 @@ func expandNumberedSets(text string, aliases map[string]bool) string {
 		// when processing long group notes or many comparisons.
 		before := strings.TrimSpace(text[max(0, first-48):first])
 		after := strings.TrimLeftFunc(text[end:], unicode.IsSpace)
-		if aliases[text[first:end]] || before != "" && !setPrefix.MatchString(before) || !setSuffix.MatchString(after) {
+		if aliases[text[first:end]] || before != "" && !setPrefix.MatchString(before) ||
+			!setSuffix.MatchString(after) || strings.HasPrefix(after, "活动方案") {
 			continue
 		}
 		n := text[loc[2]:loc[3]]
@@ -168,6 +169,9 @@ func expandNumberedSets(text string, aliases map[string]bool) string {
 // An ambiguous alias cannot silently become the persisted group default.
 func environmentKey(cfg *config.Config, raw string) string {
 	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "开发环境" && cfg.NativeGroupMode() != "" && cfg.NativeDevSIT > 0 {
+		return fmt.Sprintf("sit%d", cfg.NativeDevSIT)
+	}
 	var key string
 	for _, server := range cfg.ReadOnlyMCP {
 		for _, scope := range server.Scopes {
@@ -209,9 +213,17 @@ func numberedEnvironment(raw string) string {
 
 // A native CLI owns its server catalog. Pass it the requested environments,
 // including unavailable targets, without selecting any gateway MCP servers.
-func nativeTargets(text, defaultEnv string, previous []string) []string {
+func nativeTargets(cfg *config.Config, text, defaultEnv string, previous []string) []string {
 	text = expandNumberedSets(text, nil)
-	env := numberedEnvironment(defaultEnv)
+	// Resolve on the routing copy so switches and exclusions see the same SIT ID.
+	if strings.Contains(text, "开发环境") {
+		dev := numberedEnvironment(environmentKey(cfg, "开发环境"))
+		if dev == "" {
+			return []string{} // An unresolved explicit environment cannot inherit the last one.
+		}
+		text = strings.ReplaceAll(text, "开发环境", " "+dev+" ")
+	}
+	env := environmentKey(cfg, defaultEnv)
 	if env == "" {
 		env = nativeEnvironmentName(defaultEnv)
 	}

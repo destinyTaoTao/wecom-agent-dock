@@ -76,8 +76,9 @@ type Config struct {
 	ProjectRoot                 string                    `yaml:"project_root"`
 	Admins                      []string                  `yaml:"admins"`
 	AdminDisplayName            string                    `yaml:"admin_display_name"`
-	DMPolicy                    string                    `yaml:"dm_policy"`  // admin_only | allowlist | open
-	GroupMode                   string                    `yaml:"group_mode"` // restricted (default) | trusted | native | native-full
+	DMPolicy                    string                    `yaml:"dm_policy"`                // admin_only | allowlist | open
+	GroupMode                   string                    `yaml:"group_mode"`               // restricted (default) | trusted | native | native-full
+	NativeDevSIT                int                       `yaml:"native_dev_sit,omitempty"` // local SIT number for 开发环境, 0 if unset
 	AllowedDMUsers              []string                  `yaml:"allowed_dm_users"`
 	DefaultAgent                string                    `yaml:"default_agent"` // canonical CLI name
 	DefaultRole                 string                    `yaml:"default_role"`  // dev | pm | qa

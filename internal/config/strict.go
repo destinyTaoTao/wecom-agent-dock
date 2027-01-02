@@ -76,6 +76,9 @@ func checkFields(doc *yaml.Node) error {
 }
 
 func (c *Config) checkModes() error {
+	if c.NativeDevSIT < 0 {
+		return errors.New("config: native_dev_sit 应填写正整数，0 表示未设置")
+	}
 	for _, opt := range []struct {
 		name, value string
 		options     []string

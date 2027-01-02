@@ -42,6 +42,8 @@ allowed_dm_users: []
 # 两种原生模式都可能写入本地和远端。技能按自身流程共享经验。
 # 原生模式不用配置 trusted_*、技能包、脚本或群 MCP。Pi 会按当前 SIT 编号排除其他环境的 Toolbox 工具。
 group_mode: "restricted"
+# 原生模式可选。填本机“开发环境”对应的 SIT 编号。只影响环境识别，不会添加 MCP 连接。
+# native_dev_sit: 8
 
 # 可选。仅在 trusted 群为已安装的 lark-doc 开通文档读取。空值关闭。
 # bot 使用应用身份，user 使用本机已登录用户的身份。群成员能看到读取结果。

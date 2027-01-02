@@ -454,8 +454,8 @@ func (a *nativeCLI) RunOneShot(ctx context.Context, r TurnRequest, emit EventFun
 			return nil, err
 		}
 	}
-	if a.name == "pi" && slices.Contains(spec.Args, "--exclude-tools") {
-		// A resumed session can remember tools that are absent on this turn.
+	if a.name == "pi" && r.NativeEnvs != nil {
+		// A resumed session needs the current target even when every server matches.
 		if len(r.NativeEnvs) == 0 {
 			spec.Stdin = "本轮已排除所有 Toolbox 查询。需要查数据时，请先让用户明确目标环境。\n" + spec.Stdin
 		} else {

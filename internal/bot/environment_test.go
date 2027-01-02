@@ -8,6 +8,8 @@ import (
 )
 
 func TestNativeTargetsDoNotSubstituteAnEarlierEnvironment(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.GroupMode = "native"
 	for _, tc := range []struct {
 		text, group string
 		want        []string
@@ -23,16 +25,29 @@ func TestNativeTargetsDoNotSubstituteAnEarlierEnvironment(t *testing.T) {
 		{"不用默认环境，继续查刚才的单", "sit2", []string{"sit6"}},
 		{"别查 SIT6，改查二套的流水", "sit6", []string{"sit2"}},
 		{"查二套优惠券发放记录", "sit6", []string{"sit2"}},
+		{"查二套活动", "sit6", []string{"sit2"}},
+		{"帮我查下 2 套活动库的这条记录", "sit6", []string{"sit2"}},
+		{"看下二套 sample_orders 里有没有这条", "sit6", []string{"sit2"}},
+		{"排除 SIT6，查 SIT2", "sit6", []string{"sit2"}},
+		{"排除掉 SIT6，查二套活动", "sit6", []string{"sit2"}},
+		{"查二套活动，排除六套", "sit6", []string{"sit2"}},
+		{"排除 SIT6", "sit6", []string{}},
+		{"排除默认环境，查二套活动", "sit6", []string{"sit2"}},
+		{"排除 SIT6 和 SIT3，查 SIT2", "sit6", []string{"sit2"}},
+		{"查开发环境这条记录", "sit3", []string{}},
 		{"二套发券失败，帮忙查下", "sit6", []string{"sit2"}},
 		{"只看 SIT2abc 的变更", "sit5", []string{"sit6"}},
 		{"切回默认环境", "sit-12", []string{"sit12"}},
 		{"切回默认环境", "staging", []string{"staging"}},
 		{"切回默认环境", "", nil},
 		{"再看一套方案", "sit2", []string{"sit6"}},
+		{"对比 2 套活动方案", "sit2", []string{"sit6"}},
+		{"给我一套活动配置", "sit2", []string{"sit6"}},
 		{"查 1 套餐", "sit2", []string{"sit6"}},
 	} {
-		if got := nativeTargets(tc.text, tc.group, []string{"sit6"}); !slices.Equal(got, tc.want) {
-			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)
+		got := nativeTargets(cfg, tc.text, tc.group, []string{"sit6"})
+		if !slices.Equal(got, tc.want) || (got == nil) != (tc.want == nil) {
+			t.Errorf("%q: got %#v, want %#v", tc.text, got, tc.want)
 		}
 	}
 }

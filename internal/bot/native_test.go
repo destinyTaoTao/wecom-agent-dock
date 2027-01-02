@@ -53,6 +53,34 @@ func TestNativeTargetFollowsTheConversation(t *testing.T) {
 	}
 }
 
+func TestNativeDevelopmentEnvironment(t *testing.T) {
+	cfg, err := config.Parse([]byte("group_mode: native-full\nnative_dev_sit: 8\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
+		c.GroupMode, c.NativeDevSIT, c.ReadOnlyMCP = cfg.GroupMode, cfg.NativeDevSIT, nil
+	})
+	sendMsg(b, tr, "room", "group", "admin1", "init", "/init", "")
+	sendMsg(b, tr, "room", "group", "admin1", "env", "/env SIT3", "")
+	for _, tc := range []struct{ id, text, want string }{
+		{"first", "查二套活动", "sit2"},
+		{"switch", "查开发环境这条记录", "sit8"},
+		{"follow", "还有对应流水吗", "sit8"},
+		{"exclude", "排除开发环境，查 SIT2", "sit2"},
+		{"branch", "比较 dev 分支的改动", "sit2"},
+	} {
+		sendMsg(b, tr, "room", "group", "alice", tc.id, tc.text, "")
+		calls := a.snapshotCalls()
+		if len(calls) == 0 || calls[len(calls)-1].PromptInput.Question != tc.text {
+			t.Fatalf("missing or changed question %q", tc.text)
+		}
+		if got := strings.Join(calls[len(calls)-1].NativeEnvs, ","); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
 func TestNativeGroupAdmissionAndResume(t *testing.T) {
 	b, a, tr := newScenarioHarness(t, nil, func(c *config.Config) {
 		c.GroupMode = "native-full"
